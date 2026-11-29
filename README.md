@@ -240,6 +240,7 @@ The canonical implementation documentation is in [`docs/`](docs/):
 - [Provider contract](docs/PROVIDERS.md)
 - [Implementation status and roadmap](docs/ROADMAP.md)
 - [Instructions for coding agents](AGENTS.md)
+- [Windows quick start](WINDOWS.md)
 
 [`docs/MVP.md`](docs/MVP.md) is an earlier product specification. The canonical roadmap and current source describe implemented behavior.
 

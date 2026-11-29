@@ -29,9 +29,19 @@ The CLI provides `inspect`, `discover`, `plan`, `prepare`, and `contribute`. The
 
 The project owner selected MIT OR Apache-2.0 and confirmed the copyright attribution. The complete license texts are in the repository root as `LICENSE-MIT` and `LICENSE-APACHE`; Cargo metadata and the README identify the dual license. Dependency license metadata has been inventoried, but this is not a legal compatibility determination. See the License section in [README.md](../README.md).
 
+## Milestone 6B — Terminal experience (implemented)
+
+Milestone 6B.1 added safe plain-text terminal presentation and escaping for untrusted displayed text. Milestone 6B.2 routed the existing typed CLI commands through a shared dispatcher. Milestone 6B.3 added the interactive menu for no-argument launches when both standard input and output are terminals; non-interactive startup retains the existing help behavior. Direct commands remain available, and menu selections use the same dispatcher and command handlers.
+
+## Milestone 6C — Windows binary packaging (implementation present; release verification pending)
+
+Milestone 6C.1 completed the Windows packaging audit. Milestone 6C.2 added a version-tag-only Windows x64 packaging workflow and PowerShell script. The script builds isolated dynamic- and static-CRT candidates, checks version and help output, inspects PE imports, validates the CRT dependency distinction, and creates the allowlisted ZIP plus SHA-256 sidecar. `WINDOWS.md` documents the intended Windows use and runtime prerequisites. Milestone 6C.3 adds the local `dist/` ignore rule, extends CRT DLL recognition, and links the Windows guide from this README.
+
+The candidate builds and package checks have run locally on Windows. The hosted packaging workflow has not yet been verified on GitHub, and no `v0.1.0` tag or GitHub Release has been created. Testing the packaged executable on a clean Windows 10 x64 machine remains a release gate; static CRT linkage does not remove Windows system DLL dependencies or prove clean-machine compatibility.
+
 ## Future work
 
-Milestones 4A through 4D.3, the Milestone 5 engineering review/security hardening/release assessment, and Milestone 6A distribution metadata are complete. CI configures formatting, checking, and tests on Windows, Ubuntu, and macOS; this configuration is not evidence those remote jobs have passed. The in-product independent review/verification report and repository test/command execution are not implemented. Repository command execution still requires a separately reviewed, restricted execution design. See [the Milestone 5 audit and release-readiness report](MILESTONE5_AUDIT.md).
+Milestones 4A through 4D.3, the Milestone 5 engineering review/security hardening/release assessment, Milestone 6A distribution metadata, Milestone 6B terminal work, and Milestone 6C packaging implementation are complete. Hosted packaging workflow verification and clean-Windows-machine testing remain pending release gates. CI configures formatting, checking, and tests on Windows, Ubuntu, and macOS; this configuration is not evidence those remote jobs have passed. The in-product independent review/verification report and repository test/command execution are not implemented. Repository command execution still requires a separately reviewed, restricted execution design. See [the Milestone 5 audit and release-readiness report](MILESTONE5_AUDIT.md).
 
 ### Milestone 4D.2.1 — Approval Foundation (implemented)
 

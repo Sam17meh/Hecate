@@ -79,10 +79,10 @@ foreach ($crt in @('dynamic', 'static')) {
     if ($importedDlls.Count -eq 0) {
         throw "PE dependency inspection found no imported DLL names for the $crt candidate."
     }
-    $msvcCrtDllPattern = '(?i)^(?:VCRUNTIME[^\\/]*\.dll|MSVCP[^\\/]*\.dll|api-ms-win-crt-[^\\/]*\.dll)$'
+    $msvcCrtDllPattern = '(?i)^(?:VCRUNTIME[^\\/]*\.dll|MSVCP[^\\/]*\.dll|MSVCR[^\\/]*\.dll|ucrtbase\.dll|api-ms-win-crt-[^\\/]*\.dll)$'
     $msvcCrtDlls = @($importedDlls | Where-Object { $_ -match $msvcCrtDllPattern })
     if ($crt -eq 'dynamic' -and $msvcCrtDlls.Count -eq 0) {
-        throw 'Dynamic CRT candidate is missing expected MSVC CRT imports (VCRUNTIME*.dll, MSVCP*.dll, or api-ms-win-crt-*.dll).'
+        throw 'Dynamic CRT candidate is missing expected MSVC CRT imports (VCRUNTIME*.dll, MSVCP*.dll, MSVCR*.dll, ucrtbase.dll, or api-ms-win-crt-*.dll).'
     }
     if ($crt -eq 'static' -and $msvcCrtDlls.Count -gt 0) {
         throw "Static CRT candidate unexpectedly imports MSVC CRT DLL(s): $($msvcCrtDlls -join ', ')"
