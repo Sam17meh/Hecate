@@ -200,6 +200,26 @@ pub struct JavaSymbolDetails {
 pub struct PythonSymbolDetails {
     pub decorators: Vec<String>,
     pub is_async: bool,
+    pub parameters: Vec<PythonParameter>,
+    pub return_annotation: Option<String>,
+    pub bases: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PythonParameterKind {
+    PositionalOnly,
+    PositionalOrKeyword,
+    VarArgs,
+    KeywordOnly,
+    VarKeywords,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PythonParameter {
+    pub name: String,
+    pub kind: PythonParameterKind,
+    pub has_default: bool,
+    pub annotation: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -308,7 +328,16 @@ pub struct JavaImportDetails {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PythonImportDetails {
     pub relative_level: usize,
+    pub module: Option<String>,
+    pub is_wildcard: bool,
     pub imported_names: Vec<String>,
+    pub aliases: Vec<PythonImportAlias>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PythonImportAlias {
+    pub name: String,
+    pub alias: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -360,6 +389,10 @@ pub enum LanguageRelationshipDetails {
         module_context: Vec<String>,
     },
     RustImport,
+    PythonContainment {
+        child_name: String,
+    },
+    PythonImport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -382,6 +415,8 @@ pub enum DiagnosticStage {
     TestGapAnalysis,
     ImportResolution,
     Architecture,
+    PythonParsing,
+    PythonExtraction,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -390,6 +425,7 @@ pub enum DiagnosticKind {
     Read,
     Resolution,
     Other,
+    Limit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,6 +446,48 @@ pub struct StructuralAnalysis {
     pub imports: Vec<StructuralImport>,
     pub relationships: Vec<StructuralRelationship>,
     pub diagnostics: Vec<StructuralDiagnostic>,
+}
+
+impl StructuralAnalysis {
+    /// Adds another language projection and restores deterministic ordering.
+    pub fn append(&mut self, mut other: Self) {
+        self.files.append(&mut other.files);
+        self.scopes.append(&mut other.scopes);
+        self.declarations.append(&mut other.declarations);
+        self.symbols.append(&mut other.symbols);
+        self.imports.append(&mut other.imports);
+        self.relationships.append(&mut other.relationships);
+        self.diagnostics.append(&mut other.diagnostics);
+        self.files
+            .sort_by(|a, b| (&a.language, &a.path).cmp(&(&b.language, &b.path)));
+        self.scopes.sort_by(|a, b| a.id.cmp(&b.id));
+        self.declarations.sort_by(|a, b| a.id.cmp(&b.id));
+        self.symbols.sort_by(|a, b| a.id.cmp(&b.id));
+        self.imports.sort_by(|a, b| a.id.cmp(&b.id));
+        self.relationships.sort_by(|a, b| {
+            (&a.source, a.kind, &a.target_path, &a.target).cmp(&(
+                &b.source,
+                b.kind,
+                &b.target_path,
+                &b.target,
+            ))
+        });
+        self.relationships.dedup();
+        self.diagnostics.sort_by(|a, b| {
+            (
+                &a.file,
+                a.stage,
+                a.range.and_then(|range| range.start_byte),
+                &a.message,
+            )
+                .cmp(&(
+                    &b.file,
+                    b.stage,
+                    b.range.and_then(|range| range.start_byte),
+                    &b.message,
+                ))
+        });
+    }
 }
 
 fn identity_component(value: &str) -> String {
@@ -663,7 +741,10 @@ mod tests {
         let LanguageAnalysis::Rust(result) = analyzer_for(LanguageId::Rust)
             .unwrap()
             .analyze(repository)
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("Rust registry returned another analyzer result")
+        };
         result.structural
     }
 
@@ -763,7 +844,10 @@ mod tests {
         let LanguageAnalysis::Rust(result) = analyzer_for(LanguageId::Rust)
             .unwrap()
             .analyze(&repository)
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("Rust registry returned another analyzer result")
+        };
         let projected = &result.structural;
 
         assert_eq!(projected.files[0].parse_status, ParseStatus::Partial);

@@ -3,6 +3,7 @@ use crate::analysis::dependencies::{DependencyGraph, build_dependency_graph};
 use crate::analysis::findings::{Finding, build_findings};
 use crate::analysis::import_resolution::{ImportResolutionAnalysis, build_import_resolution};
 use crate::analysis::module_index::{ModuleIndex, build_module_index};
+use crate::analysis::python::analyze_python_repository;
 use crate::analysis::structural::{StructuralAnalysis, project_rust_analysis};
 use crate::analysis::symbols::{SymbolAnalysis, analyze_repository};
 use crate::analysis::test_gaps::{TestGapAnalysis, analyze_test_gaps};
@@ -123,6 +124,12 @@ impl AnalyzerCapabilities {
         repository_intelligence: CapabilityStatus::Partial,
     };
 
+    pub const PYTHON: Self = Self {
+        detection: CapabilityStatus::Supported,
+        structural: CapabilityStatus::Supported,
+        repository_intelligence: CapabilityStatus::Unsupported,
+    };
+
     pub const fn at(self, level: AnalysisLevel) -> CapabilityStatus {
         match level {
             AnalysisLevel::LanguageAndEcosystemDetection => self.detection,
@@ -132,11 +139,17 @@ impl AnalyzerCapabilities {
     }
 }
 
-/// Results from the registered analyzer. The Rust result keeps its existing
-/// typed analysis structures intact while other languages remain unsupported.
+/// Results from built-in analyzers. Rust retains its legacy typed structures;
+/// Python currently returns the shared structural model only.
 #[derive(Debug)]
 pub enum LanguageAnalysis {
     Rust(RustAnalysis),
+    Python(PythonAnalysis),
+}
+
+#[derive(Debug)]
+pub struct PythonAnalysis {
+    pub structural: StructuralAnalysis,
 }
 
 #[derive(Debug)]
@@ -163,6 +176,24 @@ pub trait LanguageAnalyzer: Sync {
 }
 
 pub struct RustAnalyzer;
+
+pub struct PythonAnalyzer;
+
+impl LanguageAnalyzer for PythonAnalyzer {
+    fn language(&self) -> LanguageId {
+        LanguageId::Python
+    }
+
+    fn capabilities(&self) -> AnalyzerCapabilities {
+        AnalyzerCapabilities::PYTHON
+    }
+
+    fn analyze(&self, repository: &RepositoryInfo) -> Result<LanguageAnalysis, String> {
+        Ok(LanguageAnalysis::Python(PythonAnalysis {
+            structural: analyze_python_repository(repository)?,
+        }))
+    }
+}
 
 impl LanguageAnalyzer for RustAnalyzer {
     fn language(&self) -> LanguageId {
@@ -205,7 +236,8 @@ impl LanguageAnalyzer for RustAnalyzer {
 }
 
 static RUST_ANALYZER: RustAnalyzer = RustAnalyzer;
-static BUILT_IN_ANALYZERS: [&dyn LanguageAnalyzer; 1] = [&RUST_ANALYZER];
+static PYTHON_ANALYZER: PythonAnalyzer = PythonAnalyzer;
+static BUILT_IN_ANALYZERS: [&dyn LanguageAnalyzer; 2] = [&RUST_ANALYZER, &PYTHON_ANALYZER];
 
 /// Returns the compile-time built-in analyzers in deterministic order.
 pub fn built_in_analyzers() -> &'static [&'static dyn LanguageAnalyzer] {
@@ -279,11 +311,12 @@ mod tests {
     }
 
     #[test]
-    fn built_in_registry_contains_only_rust_and_reports_capabilities() {
+    fn built_in_registry_contains_rust_and_python_with_accurate_capabilities() {
         let analyzers = built_in_analyzers();
 
-        assert_eq!(analyzers.len(), 1);
+        assert_eq!(analyzers.len(), 2);
         assert_eq!(analyzers[0].language(), LanguageId::Rust);
+        assert_eq!(analyzers[1].language(), LanguageId::Python);
         assert_eq!(LanguageId::ALL.len(), 18);
         assert_eq!(LanguageId::Rust.as_str(), "rust");
         assert_eq!(LanguageId::Cpp.as_str(), "cpp");
@@ -292,14 +325,17 @@ mod tests {
             analyzer_for(LanguageId::Rust).unwrap().language(),
             LanguageId::Rust
         );
-        assert!(analyzer_for(LanguageId::Python).is_none());
+        assert_eq!(
+            analyzer_for(LanguageId::Python).unwrap().language(),
+            LanguageId::Python
+        );
         assert_eq!(
             capabilities_for(LanguageId::Rust),
             AnalyzerCapabilities::RUST
         );
         assert_eq!(
             capabilities_for(LanguageId::Python),
-            AnalyzerCapabilities::DETECTION_ONLY
+            AnalyzerCapabilities::PYTHON
         );
         assert_eq!(
             capabilities_for(LanguageId::Python).at(AnalysisLevel::LanguageAndEcosystemDetection),
@@ -307,7 +343,7 @@ mod tests {
         );
         assert_eq!(
             capabilities_for(LanguageId::Python).at(AnalysisLevel::Structural),
-            CapabilityStatus::Unsupported
+            CapabilityStatus::Supported
         );
         assert_eq!(
             capabilities_for(LanguageId::Python).at(AnalysisLevel::RepositoryIntelligence),
@@ -341,7 +377,10 @@ mod tests {
         let LanguageAnalysis::Rust(actual) = analyzer_for(LanguageId::Rust)
             .unwrap()
             .analyze(&repository)
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("Rust registry returned another analyzer result")
+        };
 
         // Compare complete values (including diagnostics and metadata), not
         // only selected summaries, to establish adapter parity.
@@ -404,7 +443,10 @@ mod tests {
         let LanguageAnalysis::Rust(analysis) = analyzer_for(LanguageId::Rust)
             .unwrap()
             .analyze(&repository)
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("Rust registry returned another analyzer result")
+        };
 
         assert!(
             analysis

@@ -61,7 +61,22 @@ pub fn analyze_local_repository(path: &Path) -> Result<RepositoryAnalysis, Strin
             language.as_str()
         )
     })?;
-    let LanguageAnalysis::Rust(rust_analysis) = analyzer.analyze(&repository)?;
+    let LanguageAnalysis::Rust(rust_analysis) = analyzer.analyze(&repository)? else {
+        return Err("Rust analyzer returned a non-Rust result".to_string());
+    };
+    let mut structural = rust_analysis.structural;
+    if capabilities_for(LanguageId::Python).at(AnalysisLevel::Structural)
+        == CapabilityStatus::Supported
+    {
+        let python_analyzer = analyzer_for(LanguageId::Python).ok_or_else(|| {
+            "Python structural capability is reported without a registered analyzer".to_string()
+        })?;
+        let LanguageAnalysis::Python(python_analysis) = python_analyzer.analyze(&repository)?
+        else {
+            return Err("Python analyzer returned a non-Python result".to_string());
+        };
+        structural.append(python_analysis.structural);
+    }
     Ok(RepositoryAnalysis {
         repository,
         module_index: rust_analysis.module_index,
@@ -71,7 +86,7 @@ pub fn analyze_local_repository(path: &Path) -> Result<RepositoryAnalysis, Strin
         imports: rust_analysis.imports,
         architecture: rust_analysis.architecture,
         findings: rust_analysis.findings,
-        structural: rust_analysis.structural,
+        structural,
     })
 }
 
