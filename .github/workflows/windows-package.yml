@@ -141,6 +141,7 @@ jobs:
             "$asset_dir/hecate-v0.1.0-x86_64-pc-windows-msvc.zip" \
             "$asset_dir/hecate-v0.1.0-x86_64-pc-windows-msvc.zip.sha256" \
             "$asset_dir/build-inspection.txt" \
+            --repo "$GITHUB_REPOSITORY" \
             --draft \
             --verify-tag \
             --title 'HECATE v0.1.0 for Windows x64' \
