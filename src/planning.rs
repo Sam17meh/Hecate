@@ -528,6 +528,8 @@ mod tests {
             issue: issue.clone(),
             matches,
             ranking,
+            structural_evidence: Vec::new(),
+            structural_evidence_truncated: false,
         };
         let report = DiscoveryReport {
             github_repository: repository,

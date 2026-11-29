@@ -371,16 +371,20 @@ impl<'a> StructuralIndex<'a> {
     }
 
     pub fn files(&self, language: LanguageId, path: &str) -> StructuralQuery<'a, StructuralFile> {
-        self.query(
-            language,
-            self.files_by_path
-                .get(&language)
-                .and_then(|records| records.get(path))
-                .into_iter()
-                .flatten()
-                .map(|position| &self.analysis.files[*position])
-                .collect(),
-        )
+        self.query(language, self.file_records(language, path))
+    }
+
+    /// Lightweight indexed lookup for bounded consumers that already retain
+    /// capability/parse coverage separately. Unlike `files`, this does not
+    /// rebuild the full language coverage view for every candidate query.
+    pub fn file_records(&self, language: LanguageId, path: &str) -> Vec<&'a StructuralFile> {
+        self.files_by_path
+            .get(&language)
+            .and_then(|records| records.get(path))
+            .into_iter()
+            .flatten()
+            .map(|position| &self.analysis.files[*position])
+            .collect()
     }
 
     pub fn files_for_language(&self, language: LanguageId) -> StructuralQuery<'a, StructuralFile> {
@@ -403,14 +407,30 @@ impl<'a> StructuralIndex<'a> {
     ) -> StructuralQuery<'a, StructuralDeclaration> {
         self.query(
             language,
-            self.declarations_by_name
-                .get(&language)
-                .and_then(|records| records.get(name))
-                .into_iter()
-                .flatten()
-                .map(|position| &self.analysis.declarations[*position])
-                .collect(),
+            self.declaration_records_named(language, name, usize::MAX).0,
         )
+    }
+
+    /// Returns at most `limit` indexed declarations and whether more matches
+    /// were present. This form avoids constructing coverage for each lookup.
+    pub fn declaration_records_named(
+        &self,
+        language: LanguageId,
+        name: &str,
+        limit: usize,
+    ) -> (Vec<&'a StructuralDeclaration>, bool) {
+        let positions = self
+            .declarations_by_name
+            .get(&language)
+            .and_then(|records| records.get(name));
+        let count = positions.map_or(0, Vec::len);
+        let matches = positions
+            .into_iter()
+            .flatten()
+            .take(limit)
+            .map(|position| &self.analysis.declarations[*position])
+            .collect();
+        (matches, count > limit)
     }
 
     pub fn declarations_with_id(
@@ -420,14 +440,47 @@ impl<'a> StructuralIndex<'a> {
     ) -> StructuralQuery<'a, StructuralDeclaration> {
         self.query(
             language,
-            self.declarations_by_id
-                .get(id)
-                .into_iter()
-                .flatten()
-                .filter(|position| self.analysis.declarations[**position].language == language)
-                .map(|position| &self.analysis.declarations[*position])
-                .collect(),
+            self.declaration_records_with_id(language, id, usize::MAX).0,
         )
+    }
+
+    pub fn declaration_records_with_id(
+        &self,
+        language: LanguageId,
+        id: &StructuralId,
+        limit: usize,
+    ) -> (Vec<&'a StructuralDeclaration>, bool) {
+        let mut matches = Vec::new();
+        let mut count = 0;
+        for position in self.declarations_by_id.get(id).into_iter().flatten() {
+            if self.analysis.declarations[*position].language == language {
+                count += 1;
+                if matches.len() < limit {
+                    matches.push(&self.analysis.declarations[*position]);
+                }
+            }
+        }
+        (matches, count > limit)
+    }
+
+    pub fn declaration_records_in_file(
+        &self,
+        language: LanguageId,
+        path: &str,
+        limit: usize,
+    ) -> (Vec<&'a StructuralDeclaration>, bool) {
+        let positions = self
+            .declarations_by_file
+            .get(&language)
+            .and_then(|records| records.get(path));
+        let count = positions.map_or(0, Vec::len);
+        let matches = positions
+            .into_iter()
+            .flatten()
+            .take(limit)
+            .map(|position| &self.analysis.declarations[*position])
+            .collect();
+        (matches, count > limit)
     }
 
     pub fn declarations_in_file(
@@ -520,6 +573,25 @@ impl<'a> StructuralIndex<'a> {
             .flatten()
             .map(|position| &self.analysis.symbols[*position])
             .collect()
+    }
+
+    pub fn symbol_records_for_declaration(
+        &self,
+        language: LanguageId,
+        declaration: &StructuralId,
+        limit: usize,
+    ) -> (Vec<&'a StructuralSymbol>, bool) {
+        let positions = self
+            .symbols_by_declaration
+            .get(&(language, declaration.clone()));
+        let count = positions.map_or(0, Vec::len);
+        let symbols = positions
+            .into_iter()
+            .flatten()
+            .take(limit)
+            .map(|position| &self.analysis.symbols[*position])
+            .collect();
+        (symbols, count > limit)
     }
 
     pub fn scopes_in_file(
@@ -640,14 +712,28 @@ impl<'a> StructuralIndex<'a> {
     ) -> StructuralQuery<'a, StructuralImport> {
         self.query(
             language,
-            self.imports_by_file
-                .get(&language)
-                .and_then(|records| records.get(path))
-                .into_iter()
-                .flatten()
-                .map(|position| &self.analysis.imports[*position])
-                .collect(),
+            self.import_records_from(language, path, usize::MAX).0,
         )
+    }
+
+    pub fn import_records_from(
+        &self,
+        language: LanguageId,
+        path: &str,
+        limit: usize,
+    ) -> (Vec<&'a StructuralImport>, bool) {
+        let positions = self
+            .imports_by_file
+            .get(&language)
+            .and_then(|records| records.get(path));
+        let count = positions.map_or(0, Vec::len);
+        let imports = positions
+            .into_iter()
+            .flatten()
+            .take(limit)
+            .map(|position| &self.analysis.imports[*position])
+            .collect();
+        (imports, count > limit)
     }
 
     pub fn relationships_from(&self, source: &StructuralId) -> Vec<&'a StructuralRelationship> {
@@ -657,6 +743,22 @@ impl<'a> StructuralIndex<'a> {
             .flatten()
             .map(|position| &self.analysis.relationships[*position])
             .collect()
+    }
+
+    pub fn relationships_from_limited(
+        &self,
+        source: &StructuralId,
+        limit: usize,
+    ) -> (Vec<&'a StructuralRelationship>, bool) {
+        let positions = self.relationships_by_source.get(source);
+        let count = positions.map_or(0, Vec::len);
+        let relationships = positions
+            .into_iter()
+            .flatten()
+            .take(limit)
+            .map(|position| &self.analysis.relationships[*position])
+            .collect();
+        (relationships, count > limit)
     }
 
     /// Includes direct targets and all explicitly recorded ambiguous target

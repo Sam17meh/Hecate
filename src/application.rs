@@ -10,7 +10,7 @@ use crate::analysis::structural::StructuralAnalysis;
 use crate::analysis::structural_index::StructuralIndex;
 use crate::analysis::symbols::SymbolAnalysis;
 use crate::analysis::test_gaps::TestGapAnalysis;
-use crate::discovery::{ContributionOpportunity, discover_opportunities};
+use crate::discovery::{ContributionOpportunity, discover_opportunities_with_structural};
 use crate::github::{GitHubClient, GitHubIssue, GitHubRepository};
 use crate::inspection::{RepositoryInfo, inspect_local};
 use crate::planning::{ContributionPlan, plan_discovered_issue};
@@ -37,7 +37,7 @@ impl RepositoryAnalysis {
     /// it performs no reads or parsing. Capability and parse-status coverage
     /// remain visible through index queries, including unsupported or empty
     /// structural results.
-    #[allow(dead_code)] // Exposed for application consumers; discovery/planning remain unchanged.
+    #[allow(dead_code)] // Public application API for language-aware consumers.
     pub fn structural_index(&self) -> StructuralIndex<'_> {
         StructuralIndex::with_inventory(&self.structural, &self.repository.inventory)
     }
@@ -151,13 +151,15 @@ pub fn discover_github_contributions(input: &str) -> Result<DiscoveryReport, Str
     let checkout = client.source_checkout(&github_repository)?;
     let analysis = analyze_local_repository(&checkout)?;
     let issues = client.open_issues(&github_repository)?;
-    let opportunities = discover_opportunities(
+    let structural_index = analysis.structural_index();
+    let opportunities = discover_opportunities_with_structural(
         &issues,
         &analysis.repository,
         &analysis.module_index,
         &analysis.symbols,
         &analysis.imports,
         &analysis.architecture,
+        &structural_index,
     );
     Ok(DiscoveryReport {
         github_repository,
