@@ -91,16 +91,26 @@ struct WorkspaceManifest {
 }
 
 pub fn default_workspace_root() -> PathBuf {
-    if let Some(root) = std::env::var_os("HECATE_WORKSPACE_DIR") {
-        return PathBuf::from(root);
-    }
-    let home = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .or_else(|| std::env::var_os("HOME"));
-    home.map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(".hecate")
-        .join("workspaces")
+    let configured = std::env::var_os("HECATE_WORKSPACE_DIR");
+    let home = ["LOCALAPPDATA", "USERPROFILE", "HOME"]
+        .into_iter()
+        .find_map(|name| nonblank_configured_path(std::env::var_os(name)));
+    workspace_root_from_config(configured, home, std::env::temp_dir())
+}
+
+fn workspace_root_from_config(
+    configured: Option<OsString>,
+    home: Option<PathBuf>,
+    temp_dir: PathBuf,
+) -> PathBuf {
+    nonblank_configured_path(configured)
+        .unwrap_or_else(|| home.unwrap_or(temp_dir).join(".hecate").join("workspaces"))
+}
+
+fn nonblank_configured_path(value: Option<OsString>) -> Option<PathBuf> {
+    value
+        .filter(|value| !value.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
 }
 
 pub fn preview_workspace(
@@ -168,13 +178,22 @@ fn create_workspace_from_source(
         .file_name()
         .ok_or_else(|| "Workspace path has no final component".to_string())?
         .to_os_string();
-    fs::create_dir_all(parent_path)
-        .map_err(|error| format!("Could not create workspace parent: {error}"))?;
+    fs::create_dir_all(parent_path).map_err(|error| {
+        format!(
+            "Could not create workspace parent at {}: {error}",
+            parent_path.display()
+        )
+    })?;
     // Keep the selected parent open before creating the issue directory and perform creation
     // relative to this handle. The local-CLI threat model excludes a malicious concurrent actor
     // with write access to this parent; mkdir and subsequent no-follow open are not atomic.
     let workspace_parent_capability = Dir::open_ambient_dir(parent_path, ambient_authority())
-        .map_err(|error| format!("Could not open selected workspace parent: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "Could not open selected workspace parent at {}: {error}",
+                parent_path.display()
+            )
+        })?;
     workspace_parent_capability
         .create_dir(Path::new(&workspace_name))
         .map_err(|error| {
@@ -1288,6 +1307,40 @@ mod tests {
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    #[test]
+    fn blank_workspace_directory_configuration_uses_established_default() {
+        let home = PathBuf::from(r"C:\Users\Test User");
+        let expected = home.join(".hecate").join("workspaces");
+        for blank in [OsString::new(), OsString::from(" \t ")] {
+            assert_eq!(
+                workspace_root_from_config(
+                    Some(blank),
+                    Some(home.clone()),
+                    PathBuf::from(r"C:\Temp")
+                ),
+                expected
+            );
+        }
+        assert_eq!(
+            workspace_root_from_config(None, Some(home.clone()), PathBuf::from(r"C:\Temp")),
+            expected
+        );
+        assert_ne!(expected, std::env::current_dir().unwrap());
+    }
+
+    #[test]
+    fn nonblank_workspace_directory_preserves_spaces_and_unicode() {
+        let configured = PathBuf::from(r"C:\Users\Public\Hecate Workspace-λ");
+        assert_eq!(
+            workspace_root_from_config(
+                Some(configured.clone().into_os_string()),
+                None,
+                PathBuf::from(r"C:\Temp")
+            ),
+            configured
+        );
     }
 
     fn repository() -> GitHubRepository {

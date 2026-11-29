@@ -2,6 +2,7 @@ use flate2::read::GzDecoder;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{ACCEPT, USER_AGENT};
 use serde::Deserialize;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -77,9 +78,7 @@ struct LabelResponse {
 
 impl GitHubClient {
     pub fn new() -> Result<Self, String> {
-        let cache_dir = std::env::var_os("HECATE_CACHE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("hecate-cache"));
+        let cache_dir = cache_dir_from_config(std::env::var_os("HECATE_CACHE_DIR"));
         Self::with_config("https://api.github.com".to_string(), cache_dir)
     }
 
@@ -120,10 +119,10 @@ impl GitHubClient {
             .get(url)
             .header(USER_AGENT, "hecate-repository-intelligence")
             .header(ACCEPT, "application/vnd.github+json");
-        let token = std::env::var("GITHUB_TOKEN")
-            .or_else(|_| std::env::var("GH_TOKEN"))
-            .ok()
-            .filter(|value| !value.trim().is_empty());
+        let token = select_github_token(
+            std::env::var("GITHUB_TOKEN").ok(),
+            std::env::var("GH_TOKEN").ok(),
+        );
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }
@@ -201,8 +200,12 @@ impl GitHubClient {
             report_skipped_links(&cache);
             return repository_root(&cache);
         }
-        fs::create_dir_all(&cache)
-            .map_err(|error| format!("Could not create repository cache: {error}"))?;
+        fs::create_dir_all(&cache).map_err(|error| {
+            format!(
+                "Could not create repository cache at {}: {error}",
+                cache.display()
+            )
+        })?;
         let archive_url = format!(
             "{}/repos/{}/{}/tarball/{}",
             self.api_base.trim_end_matches('/'),
@@ -264,6 +267,23 @@ impl GitHubClient {
         }
         Err("GitHub issue pagination exceeded 1000 pages".to_string())
     }
+}
+
+fn cache_dir_from_config(configured: Option<OsString>) -> PathBuf {
+    nonblank_configured_path(configured)
+        .unwrap_or_else(|| std::env::temp_dir().join("hecate-cache"))
+}
+
+fn nonblank_configured_path(value: Option<OsString>) -> Option<PathBuf> {
+    value
+        .filter(|value| !value.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
+}
+
+fn select_github_token(github_token: Option<String>, gh_token: Option<String>) -> Option<String> {
+    github_token
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| gh_token.filter(|value| !value.trim().is_empty()))
 }
 
 fn read_response_limited(response: Response, limit: u64) -> Result<Vec<u8>, String> {
@@ -415,6 +435,53 @@ mod tests {
                 .map(|(status, body)| (status, body.into_bytes()))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn github_token_selection_handles_missing_and_blank_values() {
+        assert_eq!(select_github_token(None, None), None);
+        assert_eq!(
+            select_github_token(Some("primary-token".into()), None),
+            Some("primary-token".into())
+        );
+        assert_eq!(
+            select_github_token(Some("primary-token".into()), Some("fallback-token".into())),
+            Some("primary-token".into())
+        );
+        assert_eq!(
+            select_github_token(None, Some("fallback-token".into())),
+            Some("fallback-token".into())
+        );
+        assert_eq!(
+            select_github_token(Some(String::new()), Some("fallback-token".into())),
+            Some("fallback-token".into())
+        );
+        assert_eq!(
+            select_github_token(Some(" \t ".into()), Some("fallback-token".into())),
+            Some("fallback-token".into())
+        );
+        assert_eq!(
+            select_github_token(Some(" ".into()), Some("\t".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn blank_cache_directory_configuration_uses_temp_default() {
+        let expected = std::env::temp_dir().join("hecate-cache");
+        for blank in [OsString::new(), OsString::from(" \t ")] {
+            assert_eq!(cache_dir_from_config(Some(blank)), expected);
+        }
+        assert_eq!(cache_dir_from_config(None), expected);
+    }
+
+    #[test]
+    fn nonblank_cache_directory_preserves_spaces_and_unicode() {
+        let configured = PathBuf::from(r"C:\Users\Public\Hecate Cache-λ");
+        assert_eq!(
+            cache_dir_from_config(Some(configured.clone().into_os_string())),
+            configured
+        );
     }
 
     fn mock_byte_server(responses: Vec<(u16, Vec<u8>)>) -> String {

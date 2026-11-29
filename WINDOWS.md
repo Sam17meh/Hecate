@@ -9,4 +9,12 @@ The archive's `hecate.exe` is built with static MSVC CRT linkage. It still uses 
 
 GitHub discovery uses network access. A GitHub token is optional. Provider configuration is needed only for `contribute --generate`; `contribute --proposal FILE` uses a supplied proposal and does not require model-provider configuration. See [README.md](README.md) and [PROVIDERS.md](docs/PROVIDERS.md) for command and configuration details.
 
+## Cache configuration
+
+Repository source archives are cached by default under `%TEMP%\hecate-cache`. HECATE creates the cache directory when it is needed. To use a different location in PowerShell, set `HECATE_CACHE_DIR`; paths containing spaces are supported:
+
+```powershell
+$env:HECATE_CACHE_DIR = "C:\Users\Public\Hecate Cache"
+```
+
 The ZIP contains the MIT and Apache-2.0 license texts. HECATE is dual-licensed under either license, at your option.
