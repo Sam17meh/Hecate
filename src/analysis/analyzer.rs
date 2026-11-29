@@ -108,6 +108,14 @@ impl AnalyzerCapabilities {
         repository_intelligence: CapabilityStatus::Unsupported,
     };
 
+    /// Language inventory can identify these languages, but no structural
+    /// analyzer or repository-intelligence implementation is registered.
+    pub const DETECTION_ONLY: Self = Self {
+        detection: CapabilityStatus::Supported,
+        structural: CapabilityStatus::Unsupported,
+        repository_intelligence: CapabilityStatus::Unsupported,
+    };
+
     pub const RUST: Self = Self {
         detection: CapabilityStatus::Supported,
         structural: CapabilityStatus::Partial,
@@ -198,7 +206,7 @@ pub fn analyzer_for(language: LanguageId) -> Option<&'static dyn LanguageAnalyze
         .find(|analyzer| analyzer.language() == language)
 }
 
-/// Languages without a registered analyzer have no analysis capability yet.
+/// Reports inventory detection separately from registered structural analysis.
 pub fn capabilities_for(language: LanguageId) -> AnalyzerCapabilities {
     if !LanguageId::ALL.contains(&language) {
         return AnalyzerCapabilities::UNSUPPORTED;
@@ -206,7 +214,7 @@ pub fn capabilities_for(language: LanguageId) -> AnalyzerCapabilities {
 
     analyzer_for(language)
         .map(|analyzer| analyzer.capabilities())
-        .unwrap_or(AnalyzerCapabilities::UNSUPPORTED)
+        .unwrap_or(AnalyzerCapabilities::DETECTION_ONLY)
 }
 
 #[cfg(test)]
@@ -278,7 +286,19 @@ mod tests {
         );
         assert_eq!(
             capabilities_for(LanguageId::Python),
-            AnalyzerCapabilities::UNSUPPORTED
+            AnalyzerCapabilities::DETECTION_ONLY
+        );
+        assert_eq!(
+            capabilities_for(LanguageId::Python).at(AnalysisLevel::LanguageAndEcosystemDetection),
+            CapabilityStatus::Supported
+        );
+        assert_eq!(
+            capabilities_for(LanguageId::Python).at(AnalysisLevel::Structural),
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            capabilities_for(LanguageId::Python).at(AnalysisLevel::RepositoryIntelligence),
+            CapabilityStatus::Unsupported
         );
         assert_eq!(
             AnalyzerCapabilities::RUST.at(AnalysisLevel::Structural),
@@ -310,23 +330,104 @@ mod tests {
             .analyze(&repository)
             .unwrap();
 
-        assert_eq!(actual.module_index.modules, expected_module_index.modules);
-        assert_eq!(actual.symbols.symbols, expected_symbols.symbols);
-        assert_eq!(actual.test_gaps.gaps, expected_test_gaps.gaps);
-        assert_eq!(actual.findings, expected_findings);
+        // Compare complete values (including diagnostics and metadata), not
+        // only selected summaries, to establish adapter parity.
         assert_eq!(
-            actual.architecture.summary.total_source_files,
-            expected_architecture.summary.total_source_files
+            format!("{:#?}", actual.module_index),
+            format!("{:#?}", expected_module_index)
         );
         assert_eq!(
-            actual.architecture.summary.total_symbols,
-            expected_architecture.summary.total_symbols
+            format!("{:#?}", actual.dependency_graph),
+            format!("{:#?}", expected_dependency_graph)
         );
         assert_eq!(
-            actual.dependency_graph.dependencies.len(),
-            expected_dependency_graph.dependencies.len()
+            format!("{:#?}", actual.symbols),
+            format!("{:#?}", expected_symbols)
         );
-        assert_eq!(actual.imports.imports.len(), expected_imports.imports.len());
+        assert_eq!(
+            format!("{:#?}", actual.test_gaps),
+            format!("{:#?}", expected_test_gaps)
+        );
+        assert_eq!(
+            format!("{:#?}", actual.imports),
+            format!("{:#?}", expected_imports)
+        );
+        assert_eq!(
+            format!("{:#?}", actual.architecture),
+            format!("{:#?}", expected_architecture)
+        );
+        assert_eq!(
+            format!("{:#?}", actual.findings),
+            format!("{:#?}", expected_findings)
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn non_rust_detection_is_not_routed_through_rust_structural_analysis() {
+        let root = std::env::temp_dir().join(format!(
+            "hecate_mixed_language_analyzer_{}_{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "pub fn rust_entry() {}\n").unwrap();
+        fs::write(
+            root.join("app.py"),
+            "def python_entry():\n    return True\n",
+        )
+        .unwrap();
+
+        let repository = crate::inspection::inspect_local(&root).unwrap();
+        assert!(repository.source_files.iter().any(|path| path == "app.py"));
+        assert!(
+            repository
+                .source_files
+                .iter()
+                .any(|path| path == "src/main.rs")
+        );
+
+        let LanguageAnalysis::Rust(analysis) = analyzer_for(LanguageId::Rust)
+            .unwrap()
+            .analyze(&repository)
+            .unwrap();
+
+        assert!(
+            analysis
+                .module_index
+                .modules
+                .iter()
+                .all(|module| module.file.ends_with(".rs"))
+        );
+        assert!(
+            analysis
+                .dependency_graph
+                .dependencies
+                .iter()
+                .all(|edge| edge.source.ends_with(".rs") && edge.target.ends_with(".rs"))
+        );
+        assert!(
+            analysis
+                .symbols
+                .symbols
+                .iter()
+                .all(|symbol| symbol.file.ends_with(".rs"))
+        );
+        assert!(
+            !analysis
+                .symbols
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.file == "app.py")
+        );
+        assert!(
+            !analysis
+                .imports
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.file == "Cargo.toml")
+        );
 
         fs::remove_dir_all(root).unwrap();
     }

@@ -402,6 +402,7 @@ pub fn build_import_resolution(
                 Vec::new()
             }
         },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => {
             analysis.diagnostics.push(ImportResolutionDiagnostic {
                 file: "Cargo.toml".to_string(),
@@ -562,6 +563,45 @@ cc = "1"
         assert!(dependencies.iter().any(|dependency| {
             dependency.crate_name == "cc" && dependency.kind == CargoDependencyKind::Build
         }));
+    }
+
+    #[test]
+    fn missing_cargo_manifest_does_not_create_a_cargo_diagnostic() {
+        let root = std::env::temp_dir().join(format!(
+            "hecate_import_resolution_no_cargo_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "use external_crate::Thing;\n").unwrap();
+        let repository = RepositoryInfo {
+            root: root.clone(),
+            is_git_repository: false,
+            entries: vec!["src".to_string()],
+            project_markers: Vec::new(),
+            source_files: vec!["src/main.rs".to_string()],
+            language_counts: vec![("Rust".to_string(), 1)],
+            inventory: crate::inspection::RepositoryInventory::default(),
+        };
+        let index = ModuleIndex {
+            modules: vec![module(Vec::new(), "src/main.rs")],
+            unresolved_modules: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let symbols = SymbolAnalysis {
+            symbols: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+
+        let analysis = build_import_resolution(&repository, &index, &symbols);
+
+        assert!(analysis.diagnostics.is_empty());
+        assert_eq!(analysis.imports.len(), 1);
+        assert_eq!(
+            analysis.imports[0].kind,
+            ImportResolutionKind::ExternalCandidate
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
