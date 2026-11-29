@@ -1205,6 +1205,21 @@ mod tests {
         let fixture = Fixture::new();
         fixture.put("main.rs", "pub fn rust_only() {}\n");
         fixture.put("app.py", "def python_only():\n    pass\n");
+        fixture.put("app.js", "export function js_entry() { return true; }\n");
+        fixture.put("app.java", "class JavaEntry {}\n");
+        fixture.put("app.ts", "export interface TypeEntry {}\n");
+        fixture.put("app.c", "int c_entry(void) { return 0; }\n");
+        fixture.put("app.cpp", "namespace demo { class CppEntry {}; }\n");
+        fixture.put("app.cs", "class CSharpEntry {}\n");
+        fixture.put("app.php", "<?php class PhpEntry {}\n");
+        fixture.put("app.rb", "class RubyEntry\nend\n");
+        fixture.put("app.kt", "class KotlinEntry\n");
+        fixture.put("app.swift", "struct SwiftEntry {}\n");
+        fixture.put("app.dart", "class DartEntry {}\n");
+        fixture.put("app.sh", "shell_entry() { :; }\n");
+        fixture.put("app.lua", "local function lua_entry() end\n");
+        fixture.put("app.scala", "object ScalaEntry\n");
+        fixture.put("app.R", "r_entry <- function() 1\n");
         let repository = inspect_local(&fixture.0).unwrap();
         let LanguageAnalysis::Python(python) = PythonAnalyzer.analyze(&repository).unwrap() else {
             panic!()
@@ -1264,6 +1279,41 @@ mod tests {
                 .iter()
                 .any(|file| { file.path == "main.rs" && file.language == LanguageId::Rust })
         );
+        assert!(
+            combined
+                .structural
+                .files
+                .iter()
+                .any(|file| { file.path == "app.js" && file.language == LanguageId::JavaScript })
+        );
+        for language in [
+            LanguageId::Rust,
+            LanguageId::Python,
+            LanguageId::Java,
+            LanguageId::JavaScript,
+            LanguageId::TypeScript,
+            LanguageId::C,
+            LanguageId::Cpp,
+            LanguageId::CSharp,
+            LanguageId::Php,
+            LanguageId::Ruby,
+            LanguageId::Kotlin,
+            LanguageId::Swift,
+            LanguageId::Dart,
+            LanguageId::Shell,
+            LanguageId::Lua,
+            LanguageId::Scala,
+            LanguageId::R,
+        ] {
+            assert!(
+                combined
+                    .structural
+                    .files
+                    .iter()
+                    .any(|file| file.language == language),
+                "missing aggregated {language:?} structures"
+            );
+        }
         assert!(
             combined
                 .symbols

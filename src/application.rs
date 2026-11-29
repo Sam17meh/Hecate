@@ -77,6 +77,38 @@ pub fn analyze_local_repository(path: &Path) -> Result<RepositoryAnalysis, Strin
         };
         structural.append(python_analysis.structural);
     }
+    for language in [
+        LanguageId::Java,
+        LanguageId::JavaScript,
+        LanguageId::TypeScript,
+        LanguageId::C,
+        LanguageId::Cpp,
+        LanguageId::CSharp,
+        LanguageId::Php,
+        LanguageId::Ruby,
+        LanguageId::Kotlin,
+        LanguageId::Swift,
+        LanguageId::Dart,
+        LanguageId::Shell,
+        LanguageId::Lua,
+        LanguageId::Scala,
+        LanguageId::R,
+    ] {
+        if capabilities_for(language).at(AnalysisLevel::Structural) == CapabilityStatus::Unsupported
+        {
+            continue;
+        }
+        let analyzer = analyzer_for(language).ok_or_else(|| {
+            format!("{language:?} structural capability is reported without a registered analyzer")
+        })?;
+        let LanguageAnalysis::Structural(language_analysis) = analyzer.analyze(&repository)? else {
+            return Err(format!(
+                "{} analyzer returned an incompatible result",
+                language.as_str()
+            ));
+        };
+        structural.append(language_analysis);
+    }
     Ok(RepositoryAnalysis {
         repository,
         module_index: rust_analysis.module_index,

@@ -145,6 +145,7 @@ impl AnalyzerCapabilities {
 pub enum LanguageAnalysis {
     Rust(RustAnalysis),
     Python(PythonAnalysis),
+    Structural(StructuralAnalysis),
 }
 
 #[derive(Debug)]
@@ -178,6 +179,28 @@ pub trait LanguageAnalyzer: Sync {
 pub struct RustAnalyzer;
 
 pub struct PythonAnalyzer;
+
+pub struct TreeSitterLanguageAnalyzer(pub LanguageId);
+
+impl LanguageAnalyzer for TreeSitterLanguageAnalyzer {
+    fn language(&self) -> LanguageId {
+        self.0
+    }
+
+    fn capabilities(&self) -> AnalyzerCapabilities {
+        AnalyzerCapabilities {
+            detection: CapabilityStatus::Supported,
+            structural: CapabilityStatus::Partial,
+            repository_intelligence: CapabilityStatus::Unsupported,
+        }
+    }
+
+    fn analyze(&self, repository: &RepositoryInfo) -> Result<LanguageAnalysis, String> {
+        Ok(LanguageAnalysis::Structural(
+            crate::analysis::tree_sitter_languages::analyze_repository(self.0, repository)?,
+        ))
+    }
+}
 
 impl LanguageAnalyzer for PythonAnalyzer {
     fn language(&self) -> LanguageId {
@@ -237,7 +260,42 @@ impl LanguageAnalyzer for RustAnalyzer {
 
 static RUST_ANALYZER: RustAnalyzer = RustAnalyzer;
 static PYTHON_ANALYZER: PythonAnalyzer = PythonAnalyzer;
-static BUILT_IN_ANALYZERS: [&dyn LanguageAnalyzer; 2] = [&RUST_ANALYZER, &PYTHON_ANALYZER];
+static JAVA_ANALYZER: TreeSitterLanguageAnalyzer = TreeSitterLanguageAnalyzer(LanguageId::Java);
+static JAVASCRIPT_ANALYZER: TreeSitterLanguageAnalyzer =
+    TreeSitterLanguageAnalyzer(LanguageId::JavaScript);
+static TYPESCRIPT_ANALYZER: TreeSitterLanguageAnalyzer =
+    TreeSitterLanguageAnalyzer(LanguageId::TypeScript);
+static C_ANALYZER: TreeSitterLanguageAnalyzer = TreeSitterLanguageAnalyzer(LanguageId::C);
+static CPP_ANALYZER: TreeSitterLanguageAnalyzer = TreeSitterLanguageAnalyzer(LanguageId::Cpp);
+static CSHARP_ANALYZER: TreeSitterLanguageAnalyzer = TreeSitterLanguageAnalyzer(LanguageId::CSharp);
+static PHP_ANALYZER: TreeSitterLanguageAnalyzer = TreeSitterLanguageAnalyzer(LanguageId::Php);
+static RUBY_ANALYZER: TreeSitterLanguageAnalyzer = TreeSitterLanguageAnalyzer(LanguageId::Ruby);
+static KOTLIN_ANALYZER: TreeSitterLanguageAnalyzer = TreeSitterLanguageAnalyzer(LanguageId::Kotlin);
+static SWIFT_ANALYZER: TreeSitterLanguageAnalyzer = TreeSitterLanguageAnalyzer(LanguageId::Swift);
+static DART_ANALYZER: TreeSitterLanguageAnalyzer = TreeSitterLanguageAnalyzer(LanguageId::Dart);
+static SHELL_ANALYZER: TreeSitterLanguageAnalyzer = TreeSitterLanguageAnalyzer(LanguageId::Shell);
+static LUA_ANALYZER: TreeSitterLanguageAnalyzer = TreeSitterLanguageAnalyzer(LanguageId::Lua);
+static SCALA_ANALYZER: TreeSitterLanguageAnalyzer = TreeSitterLanguageAnalyzer(LanguageId::Scala);
+static R_ANALYZER: TreeSitterLanguageAnalyzer = TreeSitterLanguageAnalyzer(LanguageId::R);
+static BUILT_IN_ANALYZERS: [&dyn LanguageAnalyzer; 17] = [
+    &RUST_ANALYZER,
+    &PYTHON_ANALYZER,
+    &JAVA_ANALYZER,
+    &JAVASCRIPT_ANALYZER,
+    &TYPESCRIPT_ANALYZER,
+    &C_ANALYZER,
+    &CPP_ANALYZER,
+    &CSHARP_ANALYZER,
+    &PHP_ANALYZER,
+    &RUBY_ANALYZER,
+    &KOTLIN_ANALYZER,
+    &SWIFT_ANALYZER,
+    &DART_ANALYZER,
+    &SHELL_ANALYZER,
+    &LUA_ANALYZER,
+    &SCALA_ANALYZER,
+    &R_ANALYZER,
+];
 
 /// Returns the compile-time built-in analyzers in deterministic order.
 pub fn built_in_analyzers() -> &'static [&'static dyn LanguageAnalyzer] {
@@ -311,12 +369,27 @@ mod tests {
     }
 
     #[test]
-    fn built_in_registry_contains_rust_and_python_with_accurate_capabilities() {
+    fn built_in_registry_contains_only_integrated_analyzers_with_accurate_capabilities() {
         let analyzers = built_in_analyzers();
 
-        assert_eq!(analyzers.len(), 2);
+        assert_eq!(analyzers.len(), 17);
         assert_eq!(analyzers[0].language(), LanguageId::Rust);
         assert_eq!(analyzers[1].language(), LanguageId::Python);
+        assert_eq!(analyzers[2].language(), LanguageId::Java);
+        assert_eq!(analyzers[3].language(), LanguageId::JavaScript);
+        assert_eq!(analyzers[4].language(), LanguageId::TypeScript);
+        assert_eq!(analyzers[5].language(), LanguageId::C);
+        assert_eq!(analyzers[6].language(), LanguageId::Cpp);
+        assert_eq!(analyzers[7].language(), LanguageId::CSharp);
+        assert_eq!(analyzers[8].language(), LanguageId::Php);
+        assert_eq!(analyzers[9].language(), LanguageId::Ruby);
+        assert_eq!(analyzers[10].language(), LanguageId::Kotlin);
+        assert_eq!(analyzers[11].language(), LanguageId::Swift);
+        assert_eq!(analyzers[12].language(), LanguageId::Dart);
+        assert_eq!(analyzers[13].language(), LanguageId::Shell);
+        assert_eq!(analyzers[14].language(), LanguageId::Lua);
+        assert_eq!(analyzers[15].language(), LanguageId::Scala);
+        assert_eq!(analyzers[16].language(), LanguageId::R);
         assert_eq!(LanguageId::ALL.len(), 18);
         assert_eq!(LanguageId::Rust.as_str(), "rust");
         assert_eq!(LanguageId::Cpp.as_str(), "cpp");
@@ -337,6 +410,40 @@ mod tests {
             capabilities_for(LanguageId::Python),
             AnalyzerCapabilities::PYTHON
         );
+        for language in [
+            LanguageId::Java,
+            LanguageId::JavaScript,
+            LanguageId::TypeScript,
+            LanguageId::C,
+            LanguageId::Cpp,
+            LanguageId::CSharp,
+            LanguageId::Php,
+            LanguageId::Ruby,
+            LanguageId::Kotlin,
+            LanguageId::Swift,
+            LanguageId::Dart,
+            LanguageId::Shell,
+            LanguageId::Lua,
+            LanguageId::Scala,
+            LanguageId::R,
+        ] {
+            assert_eq!(
+                capabilities_for(language).structural,
+                CapabilityStatus::Partial
+            );
+            assert_eq!(
+                capabilities_for(language).repository_intelligence,
+                CapabilityStatus::Unsupported
+            );
+            assert_eq!(analyzer_for(language).unwrap().language(), language);
+        }
+        for language in [LanguageId::Go] {
+            assert!(analyzer_for(language).is_none());
+            assert_eq!(
+                capabilities_for(language).structural,
+                CapabilityStatus::Unsupported
+            );
+        }
         assert_eq!(
             capabilities_for(LanguageId::Python).at(AnalysisLevel::LanguageAndEcosystemDetection),
             CapabilityStatus::Supported
@@ -353,6 +460,54 @@ mod tests {
             AnalyzerCapabilities::RUST.at(AnalysisLevel::Structural),
             CapabilityStatus::Partial
         );
+    }
+
+    #[test]
+    fn capability_matrix_separates_detection_structure_and_repository_intelligence() {
+        use CapabilityStatus::{Partial, Supported, Unsupported};
+
+        let expected = [
+            (LanguageId::Rust, Supported, Partial, Partial),
+            (LanguageId::C, Supported, Partial, Unsupported),
+            (LanguageId::Cpp, Supported, Partial, Unsupported),
+            (LanguageId::Java, Supported, Partial, Unsupported),
+            (LanguageId::Python, Supported, Supported, Unsupported),
+            (LanguageId::JavaScript, Supported, Partial, Unsupported),
+            (LanguageId::TypeScript, Supported, Partial, Unsupported),
+            (LanguageId::Go, Supported, Unsupported, Unsupported),
+            (LanguageId::CSharp, Supported, Partial, Unsupported),
+            (LanguageId::Php, Supported, Partial, Unsupported),
+            (LanguageId::Ruby, Supported, Partial, Unsupported),
+            (LanguageId::Kotlin, Supported, Partial, Unsupported),
+            (LanguageId::Swift, Supported, Partial, Unsupported),
+            (LanguageId::Dart, Supported, Partial, Unsupported),
+            (LanguageId::Shell, Supported, Partial, Unsupported),
+            (LanguageId::Lua, Supported, Partial, Unsupported),
+            (LanguageId::Scala, Supported, Partial, Unsupported),
+            (LanguageId::R, Supported, Partial, Unsupported),
+        ];
+
+        assert_eq!(
+            LanguageId::ALL,
+            &expected.map(|(language, _, _, _)| language)
+        );
+        for (language, detection, structural, repository_intelligence) in expected {
+            let capabilities = capabilities_for(language);
+            assert_eq!(capabilities.detection, detection, "{language:?} detection");
+            assert_eq!(
+                capabilities.structural, structural,
+                "{language:?} structural"
+            );
+            assert_eq!(
+                capabilities.repository_intelligence, repository_intelligence,
+                "{language:?} repository intelligence"
+            );
+            assert_eq!(
+                analyzer_for(language).is_some(),
+                structural != Unsupported,
+                "{language:?} registry membership"
+            );
+        }
     }
 
     #[test]

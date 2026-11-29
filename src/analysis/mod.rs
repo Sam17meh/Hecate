@@ -9,3 +9,4 @@ pub mod python;
 pub mod structural;
 pub mod symbols;
 pub mod test_gaps;
+pub mod tree_sitter_languages;

@@ -1,3 +1,4 @@
+use crate::analysis::analyzer::capabilities_for;
 use crate::{agent, application, contribution_cli, github, planning, terminal, workspace};
 use clap::{CommandFactory, Parser};
 use std::path::Path;
@@ -487,9 +488,7 @@ fn print_analysis(
             .join(", ")
     );
     safe_line!("Source files: {}", analysis.repository.source_files.len());
-    safe_line!(
-        "Language inventory (extension detection; text verification; structural analysis remains Rust-only):"
-    );
+    safe_line!("Language inventory (extension detection and text verification):");
     if analysis.repository.inventory.language_counts.is_empty() {
         safe_line!("  No catalog languages detected.");
     } else {
@@ -502,6 +501,20 @@ fn print_analysis(
                 count.unverified_files
             );
         }
+        safe_line!("Analyzer capabilities (detection does not imply structural support):");
+        for count in &analysis.repository.inventory.language_counts {
+            let capabilities = capabilities_for(count.language);
+            safe_line!(
+                "  {}: detection={:?}, structural={:?}, repository_intelligence={:?}",
+                count.language.as_str(),
+                capabilities.detection,
+                capabilities.structural,
+                capabilities.repository_intelligence
+            );
+        }
+        safe_line!(
+            "  Partial structural support is a bounded syntax projection, not full language understanding."
+        );
     }
     let content_limited = analysis
         .repository
@@ -514,7 +527,7 @@ fn print_analysis(
         .count();
     if content_limited > 0 {
         safe_line!(
-            "Content inspection incomplete for {content_limited} candidate(s); they were excluded from Rust analysis."
+            "Content inspection incomplete for {content_limited} candidate(s); they were excluded from analyzer inputs."
         );
     }
     if !analysis.repository.inventory.traversal_warnings.is_empty() {

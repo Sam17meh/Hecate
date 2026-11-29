@@ -29,6 +29,46 @@ fn cli_errors_render_terminal_controls_as_visible_text() {
     let _ = fs::remove_dir_all(root);
 }
 
+#[test]
+fn inspection_reports_detection_and_analysis_capabilities_separately() {
+    let root = temp_root("capability-matrix");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("main.rs"), "pub fn rust_entry() {}\n").unwrap();
+    fs::write(
+        root.join("module.py"),
+        "def python_entry():\n    return True\n",
+    )
+    .unwrap();
+    fs::write(root.join("module.java"), "class Example {}\n").unwrap();
+    fs::write(root.join("main.go"), "package main\nfunc main() {}\n").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_hecate"))
+        .args(["inspect", "."])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Analyzer capabilities (detection does not imply structural support):")
+    );
+    assert!(stdout.contains(
+        "rust: detection=Supported, structural=Partial, repository_intelligence=Partial"
+    ));
+    assert!(stdout.contains(
+        "python: detection=Supported, structural=Supported, repository_intelligence=Unsupported"
+    ));
+    assert!(stdout.contains(
+        "java: detection=Supported, structural=Partial, repository_intelligence=Unsupported"
+    ));
+    assert!(stdout.contains(
+        "go: detection=Supported, structural=Unsupported, repository_intelligence=Unsupported"
+    ));
+    assert!(stdout.contains("Partial structural support is a bounded syntax projection, not full language understanding."));
+    assert!(!stdout.contains("structural analysis remains Rust-only"));
+    let _ = fs::remove_dir_all(root);
+}
+
 #[cfg(unix)]
 #[test]
 fn repository_inspection_renders_hostile_path_text_visibly() {

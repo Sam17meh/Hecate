@@ -84,6 +84,16 @@ pub enum SourceUnitKind {
     TypeScriptModule,
     TsxModule,
     GoSourceFile,
+    CSharpSourceFile,
+    PhpSourceFile,
+    RubySourceFile,
+    KotlinSourceFile,
+    SwiftSourceFile,
+    DartSourceFile,
+    ShellSourceFile,
+    LuaSourceFile,
+    ScalaSourceFile,
+    RSourceFile,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +122,9 @@ pub enum ScopeKind {
     JavaScriptModule,
     TypeScriptModule,
     GoPackage,
+    SourceFile,
+    Namespace,
+    Module,
     Type,
     Function,
     Block,
@@ -167,6 +180,7 @@ pub enum LanguageSymbolDetails {
     JavaScript(JavaScriptSymbolDetails),
     TypeScript(TypeScriptSymbolDetails),
     Go(GoSymbolDetails),
+    Other(OtherSymbolDetails),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +195,8 @@ pub struct RustSymbolDetails {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CSymbolDetails {
     pub linkage: Option<String>,
+    pub parameters: Vec<StructuralParameter>,
+    pub return_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -188,12 +204,18 @@ pub struct CppSymbolDetails {
     pub namespace_path: Vec<String>,
     pub template_parameters: Vec<String>,
     pub overload_signature: Option<String>,
+    pub parameters: Vec<StructuralParameter>,
+    pub return_type: Option<String>,
+    pub bases: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct JavaSymbolDetails {
     pub modifiers: Vec<String>,
     pub annotations: Vec<String>,
+    pub parameters: Vec<StructuralParameter>,
+    pub return_type: Option<String>,
+    pub bases: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -226,12 +248,35 @@ pub struct PythonParameter {
 pub struct JavaScriptSymbolDetails {
     pub is_exported: bool,
     pub is_async: bool,
+    pub parameters: Vec<StructuralParameter>,
+    pub return_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TypeScriptSymbolDetails {
     pub is_exported: bool,
     pub is_type_only: bool,
+    pub parameters: Vec<StructuralParameter>,
+    pub return_type: Option<String>,
+    pub bases: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuralParameter {
+    pub name: String,
+    pub type_annotation: Option<String>,
+    pub has_default: bool,
+    pub is_variadic: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OtherSymbolDetails {
+    pub language: Option<LanguageId>,
+    pub modifiers: Vec<String>,
+    pub parameters: Vec<StructuralParameter>,
+    pub return_type: Option<String>,
+    pub bases: Vec<String>,
+    pub is_exported: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -296,6 +341,7 @@ pub enum LanguageImportDetails {
     JavaScript(JavaScriptImportDetails),
     TypeScript(TypeScriptImportDetails),
     Go(GoImportDetails),
+    Other(OtherImportDetails),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -354,6 +400,12 @@ pub struct TypeScriptImportDetails {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GoImportDetails {
+    pub alias: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OtherImportDetails {
+    pub syntax: String,
     pub alias: Option<String>,
 }
 
@@ -417,6 +469,8 @@ pub enum DiagnosticStage {
     Architecture,
     PythonParsing,
     PythonExtraction,
+    TreeSitterParsing,
+    TreeSitterExtraction,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
