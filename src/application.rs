@@ -7,6 +7,7 @@ use crate::analysis::findings::Finding;
 use crate::analysis::import_resolution::ImportResolutionAnalysis;
 use crate::analysis::module_index::ModuleIndex;
 use crate::analysis::structural::StructuralAnalysis;
+use crate::analysis::structural_index::StructuralIndex;
 use crate::analysis::symbols::SymbolAnalysis;
 use crate::analysis::test_gaps::TestGapAnalysis;
 use crate::discovery::{ContributionOpportunity, discover_opportunities};
@@ -28,6 +29,18 @@ pub struct RepositoryAnalysis {
     /// Shared structural projection for future language-aware consumers.
     #[allow(dead_code)] // Added as a parallel result; current consumers stay Rust-compatible.
     pub structural: StructuralAnalysis,
+}
+
+impl RepositoryAnalysis {
+    /// Builds a borrowed index over the current aggregated structural results.
+    /// The index includes the bounded inventory as separate coverage context;
+    /// it performs no reads or parsing. Capability and parse-status coverage
+    /// remain visible through index queries, including unsupported or empty
+    /// structural results.
+    #[allow(dead_code)] // Exposed for application consumers; discovery/planning remain unchanged.
+    pub fn structural_index(&self) -> StructuralIndex<'_> {
+        StructuralIndex::with_inventory(&self.structural, &self.repository.inventory)
+    }
 }
 
 #[derive(Debug)]
@@ -165,4 +178,140 @@ pub fn investigate_github_issue(
     let report = discover_github_contributions(input)?;
     let plan = plan_discovered_issue(&report, issue_number)?;
     Ok((report.github_repository, plan))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::analyzer::{LanguageAnalyzer, RustAnalyzer};
+    use crate::analysis::structural::{ParseStatus, StructuralAnalysis};
+    use crate::analysis::structural_index::DiagnosticAttribution;
+    use std::fmt::Debug;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static FIXTURE_ID: AtomicUsize = AtomicUsize::new(0);
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let id = FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "hecate-application-structural-index-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir(&root).expect("create isolated application test fixture");
+            Self(root)
+        }
+
+        fn put(&self, path: &str, contents: &str) {
+            let path = self.0.join(path);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, contents).unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn assert_debug_eq<T: Debug, U: Debug>(expected: &T, actual: &U) {
+        assert_eq!(format!("{expected:?}"), format!("{actual:?}"));
+    }
+
+    fn mixed_language_fixture() -> Fixture {
+        let fixture = Fixture::new();
+        fixture.put("src/lib.rs", "pub fn rust_api() -> u8 { 1 }\n");
+        fixture.put(
+            "src/app.py",
+            "def python_api(value: int) -> int:\n    return value\n",
+        );
+        fixture.put("web/app.js", "function broken( {\n");
+        fixture.put("src/App.java", "package sample; public class App {}\n");
+        fixture.put("cmd/main.go", "package main\nfunc main() {}\n");
+        fixture
+    }
+
+    #[test]
+    fn application_exposes_aggregated_index_inventory_and_diagnostics_without_changing_rust_outputs()
+     {
+        let fixture = mixed_language_fixture();
+        let repository = inspect_local(&fixture.0).unwrap();
+        let LanguageAnalysis::Rust(expected_rust) = RustAnalyzer.analyze(&repository).unwrap()
+        else {
+            panic!("Rust analyzer returned an incompatible result");
+        };
+        let analysis = analyze_local_repository(&fixture.0).unwrap();
+
+        assert_debug_eq(&expected_rust.module_index, &analysis.module_index);
+        assert_debug_eq(&expected_rust.dependency_graph, &analysis.dependency_graph);
+        assert_debug_eq(&expected_rust.symbols, &analysis.symbols);
+        assert_debug_eq(&expected_rust.test_gaps, &analysis.test_gaps);
+        assert_debug_eq(&expected_rust.imports, &analysis.imports);
+        assert_debug_eq(&expected_rust.architecture, &analysis.architecture);
+        assert_debug_eq(&expected_rust.findings, &analysis.findings);
+
+        let index = analysis.structural_index();
+        for (language, path) in [
+            (LanguageId::Rust, "src/lib.rs"),
+            (LanguageId::Python, "src/app.py"),
+            (LanguageId::JavaScript, "web/app.js"),
+            (LanguageId::Java, "src/App.java"),
+        ] {
+            let query = index.files(language, path);
+            assert_eq!(query.matches.len(), 1, "missing {language:?} file {path}");
+            assert_eq!(query.matches[0].language, language);
+            assert!(query.coverage.inventory_available);
+            assert_eq!(query.coverage.files[0].path, path);
+            assert_eq!(query.coverage.files[0].inventory_records.len(), 1);
+        }
+
+        let javascript = index.files(LanguageId::JavaScript, "web/app.js");
+        assert_eq!(javascript.matches[0].parse_status, ParseStatus::Partial);
+        let diagnostics =
+            index.diagnostics_for_file_in_language(LanguageId::JavaScript, "web/app.js");
+        assert!(!diagnostics.diagnostics.is_empty());
+        assert_eq!(
+            diagnostics.attribution,
+            DiagnosticAttribution::Unique(LanguageId::JavaScript)
+        );
+    }
+
+    #[test]
+    fn empty_structural_results_keep_inventory_candidates_and_unsupported_status_explicit() {
+        let fixture = mixed_language_fixture();
+        let mut analysis = analyze_local_repository(&fixture.0).unwrap();
+        analysis.structural = StructuralAnalysis::default();
+
+        let index = analysis.structural_index();
+        let partial = index.coverage(LanguageId::JavaScript);
+        assert_eq!(partial.capabilities.structural, CapabilityStatus::Partial);
+        assert!(partial.inventory_available);
+        assert!(partial.files.iter().any(|file| {
+            file.path == "web/app.js"
+                && file.structural_files.is_empty()
+                && file.inventory_records.len() == 1
+        }));
+
+        let unsupported = index.coverage(LanguageId::Go);
+        assert_eq!(
+            unsupported.capabilities.detection,
+            CapabilityStatus::Supported
+        );
+        assert_eq!(
+            unsupported.capabilities.structural,
+            CapabilityStatus::Unsupported
+        );
+        assert!(unsupported.files.iter().any(|file| {
+            file.path == "cmd/main.go"
+                && file.structural_files.is_empty()
+                && file.inventory_records.len() == 1
+        }));
+    }
 }
