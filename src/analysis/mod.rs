@@ -7,6 +7,7 @@ pub mod imports;
 pub mod module_index;
 pub mod python;
 pub mod structural;
+pub mod structural_index;
 pub mod symbols;
 pub mod test_gaps;
 pub mod tree_sitter_languages;

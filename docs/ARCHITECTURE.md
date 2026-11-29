@@ -9,7 +9,7 @@ HECATE is a modular Rust CLI application. Deterministic repository access and an
 | `src/main.rs`, `src/cli.rs` | Minimal executable entry point; Clap command parsing, workflow selection, terminal prompts, and report rendering. |
 | `src/application.rs` | Orchestrates inspection, analysis, discovery, and issue planning. |
 | `src/inspection/` | Bounded, deterministic local repository inventory: file roles, language-extension detections, nested ecosystem manifest evidence, and visible directory/file exclusions. Detection is separate from structural analyzer support. |
-| `src/analysis/` | Shared language identifiers, capability levels, analyzer contract, compile-time registry, owned structural result model, and syntax adapters for registered structural languages; Go remains detection-only. |
+| `src/analysis/` | Shared language identifiers, capability levels, analyzer contract, compile-time registry, structural result model and borrowed query index, and syntax adapters for registered structural languages; Go remains detection-only. |
 | `src/github.rs` | Parses public GitHub targets; retrieves repository metadata, commit, source archives, and paginated open issues; filters pull requests; caches commit-pinned archives. |
 | `src/discovery.rs` | Maps issue text to candidate files/symbols using deterministic text and repository relationships, then calculates an explainable heuristic ranking. |
 | `src/planning.rs` | Builds a structured, reviewable plan using issue metadata, discovery matches, repository relationships, test-gap signals, and relevant Markdown excerpts. |
@@ -74,6 +74,8 @@ The added grammar crates are pinned through `Cargo.lock`, use the existing Tree-
 
 The shared model represents files, declarations, symbols, scopes, imports, relationships, exact/line-precision source ranges, parse status, and stage-tagged diagnostics. Structural IDs include language, path, lexical identity, and syntax offsets and are sorted deterministically. Rust analysis remains confined to `.rs` files; foreign declarations are available through `RepositoryAnalysis.structural` and are not passed into Rust-only discovery, planning, or agent symbol logic. Python limits are 1 MiB/file, 16 MiB aggregate, 10,000 files, 20,000 syntax nodes/file, 100,000 total nodes and parser callbacks, 128 lexical scopes, and 4,096 parameters/declaration. The Tree-sitter adapters use 1 MiB/file, 16 MiB aggregate, 10,000 files, 20,000 nodes/file, 100,000 nodes total, 100,000 parser callbacks, and 128 AST levels. Limit exhaustion is diagnosed and affected files are partial or not parsed. All adapters use the bounded inventory rather than traversing the repository themselves and revalidate path components against symlinks/reparse points before reads. No repository code is executed and analysis performs no network requests. Discovery/planning remain Rust-specific. Inventory text-sample, traversal, exclusion, and warning limits remain as described below; their checks do not prove whole-file text or provide an OS sandbox.
 
+`StructuralIndex` in `src/analysis/structural_index.rs` borrows these records and builds deterministic lookup maps to their positions. It does not copy declarations, read source files, or resolve imports, calls, or symbols. Its separate coverage view combines analyzer capability, per-file parse status, and optional bounded inventory candidates, exclusions, and traversal warnings; inventory-only candidates are never represented as analyzed structural files. Structural diagnostics currently carry paths but not language IDs. The index attributes a diagnostic only when its exact path occurs in structural files for one language; collisions are exposed as ambiguous and paths with no structural file remain unassociated. The index is a foundation API and is not integrated into discovery or planning. A complete parse status describes that parser's result for the file, not complete language or semantic understanding. See [ROADMAP.md](ROADMAP.md) for the 7F.1A boundary.
+
 The current finding builder reports unresolved or ambiguous Rust imports, unresolved module declarations, and Rust parse errors. These findings are marked `NeedsValidation`; it is not a general bug detector. Test-gap analysis looks for a subset of direct Rust test calls and likewise does not establish that coverage is absent.
 
 ## CLI data flow
@@ -83,7 +85,7 @@ flowchart LR
     CLI["CLI: inspect / discover / plan / prepare / contribute"] --> APP["application.rs"]
     APP --> GH["GitHub client and commit-pinned source cache"]
     APP --> INSPECT["local repository inventory"]
-    INSPECT --> ANALYSIS["Rust analyzers and typed evidence"]
+    INSPECT --> ANALYSIS["Rust legacy analysis + shared multi-language structural records"]
     ANALYSIS --> DISCOVERY["issue mapping and heuristic ranking"]
     DISCOVERY --> PLAN["contribution plan"]
     PLAN --> APPROVAL["explicit prepare confirmation"]

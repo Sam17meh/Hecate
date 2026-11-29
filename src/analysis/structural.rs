@@ -1,8 +1,9 @@
 //! Owned, language-neutral structural analysis records.
 //!
-//! The model keeps source-unit and scope distinctions explicit. Only the
-//! Rust variants are currently populated by an analyzer; the other variants
-//! reserve accurate concepts for later adapters without claiming support.
+//! The model keeps source-unit and scope distinctions explicit. Rust, Python,
+//! and registered Tree-sitter analyzers populate it with different levels of
+//! coverage; language-specific details retain those differences. A successful
+//! file parse does not imply complete language understanding or semantics.
 
 use super::architecture::ArchitectureMap;
 use super::dependencies::DependencyGraph;
@@ -18,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct StructuralId(pub String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Exact ranges are populated by future parsers.
+#[allow(dead_code)] // Some legacy analysis paths provide only line ranges.
 pub enum RangePrecision {
     Lines,
     Exact,
@@ -68,7 +69,7 @@ pub enum ParseStatus {
 
 /// File and package concepts remain distinct across languages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[allow(dead_code)] // Non-Rust unit kinds are typed for future adapters only.
+#[allow(dead_code)] // Not every analyzer emits every language-specific unit kind.
 pub enum SourceUnitKind {
     RustCrateRoot,
     RustModule,
@@ -106,7 +107,7 @@ pub struct StructuralFile {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[allow(dead_code)] // Non-Rust scope kinds are typed for future adapters only.
+#[allow(dead_code)] // Not every analyzer emits every language-specific scope kind.
 pub enum ScopeKind {
     RustCrate,
     RustModule,
@@ -142,7 +143,7 @@ pub struct StructuralScope {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[allow(dead_code)] // Kinds not emitted by the Rust adapter are future model vocabulary.
+#[allow(dead_code)] // Some kinds are meaningful only to selected language analyzers.
 pub enum SymbolKind {
     Function,
     Method,
