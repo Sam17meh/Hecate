@@ -1,10 +1,13 @@
-use crate::analysis::architecture::{ArchitectureMap, build_architecture_map};
-use crate::analysis::dependencies::{DependencyGraph, build_dependency_graph};
-use crate::analysis::findings::{Finding, build_findings};
-use crate::analysis::import_resolution::{ImportResolutionAnalysis, build_import_resolution};
-use crate::analysis::module_index::{ModuleIndex, build_module_index};
-use crate::analysis::symbols::{SymbolAnalysis, analyze_repository};
-use crate::analysis::test_gaps::{TestGapAnalysis, analyze_test_gaps};
+use crate::analysis::analyzer::{
+    AnalysisLevel, CapabilityStatus, LanguageAnalysis, LanguageId, analyzer_for, capabilities_for,
+};
+use crate::analysis::architecture::ArchitectureMap;
+use crate::analysis::dependencies::DependencyGraph;
+use crate::analysis::findings::Finding;
+use crate::analysis::import_resolution::ImportResolutionAnalysis;
+use crate::analysis::module_index::ModuleIndex;
+use crate::analysis::symbols::SymbolAnalysis;
+use crate::analysis::test_gaps::TestGapAnalysis;
 use crate::discovery::{ContributionOpportunity, discover_opportunities};
 use crate::github::{GitHubClient, GitHubIssue, GitHubRepository};
 use crate::inspection::{RepositoryInfo, inspect_local};
@@ -34,22 +37,36 @@ pub struct DiscoveryReport {
 pub fn analyze_local_repository(path: &Path) -> Result<RepositoryAnalysis, String> {
     let repository =
         inspect_local(path).map_err(|error| format!("Repository inspection failed: {error}"))?;
-    let module_index = build_module_index(&repository);
-    let dependency_graph = build_dependency_graph(&repository)?;
-    let symbols = analyze_repository(&repository.source_files, &repository.root)?;
-    let test_gaps = analyze_test_gaps(&repository.source_files, &repository.root, &symbols);
-    let imports = build_import_resolution(&repository, &module_index, &symbols);
-    let architecture = build_architecture_map(&repository, &dependency_graph, &symbols);
-    let findings = build_findings(&imports, &dependency_graph);
+    let language = LanguageId::Rust;
+    let capabilities = capabilities_for(language);
+    for level in [
+        AnalysisLevel::LanguageAndEcosystemDetection,
+        AnalysisLevel::Structural,
+        AnalysisLevel::RepositoryIntelligence,
+    ] {
+        if capabilities.at(level) == CapabilityStatus::Unsupported {
+            return Err(format!(
+                "{} analysis is unavailable at level {level:?}",
+                language.as_str()
+            ));
+        }
+    }
+    let analyzer = analyzer_for(language).ok_or_else(|| {
+        format!(
+            "No built-in analyzer is registered for {}",
+            language.as_str()
+        )
+    })?;
+    let LanguageAnalysis::Rust(rust_analysis) = analyzer.analyze(&repository)?;
     Ok(RepositoryAnalysis {
         repository,
-        module_index,
-        dependency_graph,
-        symbols,
-        test_gaps,
-        imports,
-        architecture,
-        findings,
+        module_index: rust_analysis.module_index,
+        dependency_graph: rust_analysis.dependency_graph,
+        symbols: rust_analysis.symbols,
+        test_gaps: rust_analysis.test_gaps,
+        imports: rust_analysis.imports,
+        architecture: rust_analysis.architecture,
+        findings: rust_analysis.findings,
     })
 }
 

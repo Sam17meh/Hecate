@@ -1,0 +1,332 @@
+use crate::analysis::architecture::{ArchitectureMap, build_architecture_map};
+use crate::analysis::dependencies::{DependencyGraph, build_dependency_graph};
+use crate::analysis::findings::{Finding, build_findings};
+use crate::analysis::import_resolution::{ImportResolutionAnalysis, build_import_resolution};
+use crate::analysis::module_index::{ModuleIndex, build_module_index};
+use crate::analysis::symbols::{SymbolAnalysis, analyze_repository};
+use crate::analysis::test_gaps::{TestGapAnalysis, analyze_test_gaps};
+use crate::inspection::RepositoryInfo;
+
+/// Stable identifiers for the language catalog. Identifiers do not imply that
+/// HECATE currently detects or analyzes each language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum LanguageId {
+    Rust,
+    C,
+    Cpp,
+    Java,
+    Python,
+    JavaScript,
+    TypeScript,
+    Go,
+    CSharp,
+    Php,
+    Ruby,
+    Kotlin,
+    Swift,
+    Dart,
+    Shell,
+    Lua,
+    Scala,
+    R,
+}
+
+impl LanguageId {
+    /// The planned language catalog. Entries here are identifiers only; an
+    /// analyzer must still be registered before a language is supported.
+    pub const ALL: &'static [Self] = &[
+        Self::Rust,
+        Self::C,
+        Self::Cpp,
+        Self::Java,
+        Self::Python,
+        Self::JavaScript,
+        Self::TypeScript,
+        Self::Go,
+        Self::CSharp,
+        Self::Php,
+        Self::Ruby,
+        Self::Kotlin,
+        Self::Swift,
+        Self::Dart,
+        Self::Shell,
+        Self::Lua,
+        Self::Scala,
+        Self::R,
+    ];
+
+    /// Returns the stable lowercase identifier used in reports and metadata.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::Java => "java",
+            Self::Python => "python",
+            Self::JavaScript => "javascript",
+            Self::TypeScript => "typescript",
+            Self::Go => "go",
+            Self::CSharp => "csharp",
+            Self::Php => "php",
+            Self::Ruby => "ruby",
+            Self::Kotlin => "kotlin",
+            Self::Swift => "swift",
+            Self::Dart => "dart",
+            Self::Shell => "shell",
+            Self::Lua => "lua",
+            Self::Scala => "scala",
+            Self::R => "r",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnalysisLevel {
+    LanguageAndEcosystemDetection,
+    Structural,
+    RepositoryIntelligence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilityStatus {
+    Unsupported,
+    Partial,
+    Supported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalyzerCapabilities {
+    pub detection: CapabilityStatus,
+    pub structural: CapabilityStatus,
+    pub repository_intelligence: CapabilityStatus,
+}
+
+impl AnalyzerCapabilities {
+    pub const UNSUPPORTED: Self = Self {
+        detection: CapabilityStatus::Unsupported,
+        structural: CapabilityStatus::Unsupported,
+        repository_intelligence: CapabilityStatus::Unsupported,
+    };
+
+    pub const RUST: Self = Self {
+        detection: CapabilityStatus::Supported,
+        structural: CapabilityStatus::Partial,
+        repository_intelligence: CapabilityStatus::Partial,
+    };
+
+    pub const fn at(self, level: AnalysisLevel) -> CapabilityStatus {
+        match level {
+            AnalysisLevel::LanguageAndEcosystemDetection => self.detection,
+            AnalysisLevel::Structural => self.structural,
+            AnalysisLevel::RepositoryIntelligence => self.repository_intelligence,
+        }
+    }
+}
+
+/// Results from the registered analyzer. The Rust result keeps its existing
+/// typed analysis structures intact while other languages remain unsupported.
+#[derive(Debug)]
+pub enum LanguageAnalysis {
+    Rust(RustAnalysis),
+}
+
+#[derive(Debug)]
+pub struct RustAnalysis {
+    pub module_index: ModuleIndex,
+    pub dependency_graph: DependencyGraph,
+    pub symbols: SymbolAnalysis,
+    pub test_gaps: TestGapAnalysis,
+    pub imports: ImportResolutionAnalysis,
+    pub architecture: ArchitectureMap,
+    pub findings: Vec<Finding>,
+}
+
+/// Built-in analyzers are compiled into HECATE. Repository contents are never
+/// loaded as analyzer plugins or executable code.
+pub trait LanguageAnalyzer: Sync {
+    fn language(&self) -> LanguageId;
+
+    fn capabilities(&self) -> AnalyzerCapabilities;
+
+    fn analyze(&self, repository: &RepositoryInfo) -> Result<LanguageAnalysis, String>;
+}
+
+pub struct RustAnalyzer;
+
+impl LanguageAnalyzer for RustAnalyzer {
+    fn language(&self) -> LanguageId {
+        LanguageId::Rust
+    }
+
+    fn capabilities(&self) -> AnalyzerCapabilities {
+        AnalyzerCapabilities::RUST
+    }
+
+    fn analyze(&self, repository: &RepositoryInfo) -> Result<LanguageAnalysis, String> {
+        let module_index = build_module_index(repository);
+        let dependency_graph = build_dependency_graph(repository)?;
+        let symbols = analyze_repository(&repository.source_files, &repository.root)?;
+        let test_gaps = analyze_test_gaps(&repository.source_files, &repository.root, &symbols);
+        let imports = build_import_resolution(repository, &module_index, &symbols);
+        let architecture = build_architecture_map(repository, &dependency_graph, &symbols);
+        let findings = build_findings(&imports, &dependency_graph);
+
+        Ok(LanguageAnalysis::Rust(RustAnalysis {
+            module_index,
+            dependency_graph,
+            symbols,
+            test_gaps,
+            imports,
+            architecture,
+            findings,
+        }))
+    }
+}
+
+static RUST_ANALYZER: RustAnalyzer = RustAnalyzer;
+static BUILT_IN_ANALYZERS: [&dyn LanguageAnalyzer; 1] = [&RUST_ANALYZER];
+
+/// Returns the compile-time built-in analyzers in deterministic order.
+pub fn built_in_analyzers() -> &'static [&'static dyn LanguageAnalyzer] {
+    &BUILT_IN_ANALYZERS
+}
+
+pub fn analyzer_for(language: LanguageId) -> Option<&'static dyn LanguageAnalyzer> {
+    built_in_analyzers()
+        .iter()
+        .copied()
+        .find(|analyzer| analyzer.language() == language)
+}
+
+/// Languages without a registered analyzer have no analysis capability yet.
+pub fn capabilities_for(language: LanguageId) -> AnalyzerCapabilities {
+    if !LanguageId::ALL.contains(&language) {
+        return AnalyzerCapabilities::UNSUPPORTED;
+    }
+
+    analyzer_for(language)
+        .map(|analyzer| analyzer.capabilities())
+        .unwrap_or(AnalyzerCapabilities::UNSUPPORTED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::architecture::build_architecture_map;
+    use crate::analysis::dependencies::build_dependency_graph;
+    use crate::analysis::findings::build_findings;
+    use crate::analysis::import_resolution::build_import_resolution;
+    use crate::analysis::module_index::build_module_index;
+    use crate::analysis::symbols::analyze_repository;
+    use crate::analysis::test_gaps::analyze_test_gaps;
+    use crate::inspection::RepositoryInfo;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+
+    fn repository_fixture() -> (PathBuf, RepositoryInfo) {
+        let root = std::env::temp_dir().join(format!(
+            "hecate_rust_analyzer_test_{}_{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub mod service;\n").unwrap();
+        fs::write(
+            root.join("src/service.rs"),
+            "pub fn serve() {}\n#[cfg(test)] mod tests { #[test] fn serves() { super::serve(); } }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+
+        let repository = RepositoryInfo {
+            root: root.clone(),
+            is_git_repository: false,
+            entries: vec!["Cargo.toml".into(), "src".into()],
+            project_markers: vec!["Cargo.toml".into()],
+            source_files: vec!["src/lib.rs".into(), "src/service.rs".into()],
+            language_counts: vec![("Rust".into(), 2)],
+        };
+        (root, repository)
+    }
+
+    #[test]
+    fn built_in_registry_contains_only_rust_and_reports_capabilities() {
+        let analyzers = built_in_analyzers();
+
+        assert_eq!(analyzers.len(), 1);
+        assert_eq!(analyzers[0].language(), LanguageId::Rust);
+        assert_eq!(LanguageId::ALL.len(), 18);
+        assert_eq!(LanguageId::Rust.as_str(), "rust");
+        assert_eq!(LanguageId::Cpp.as_str(), "cpp");
+        assert_eq!(LanguageId::CSharp.as_str(), "csharp");
+        assert_eq!(
+            analyzer_for(LanguageId::Rust).unwrap().language(),
+            LanguageId::Rust
+        );
+        assert!(analyzer_for(LanguageId::Python).is_none());
+        assert_eq!(
+            capabilities_for(LanguageId::Rust),
+            AnalyzerCapabilities::RUST
+        );
+        assert_eq!(
+            capabilities_for(LanguageId::Python),
+            AnalyzerCapabilities::UNSUPPORTED
+        );
+        assert_eq!(
+            AnalyzerCapabilities::RUST.at(AnalysisLevel::Structural),
+            CapabilityStatus::Partial
+        );
+    }
+
+    #[test]
+    fn rust_adapter_matches_existing_analysis_function_outputs() {
+        let (root, repository) = repository_fixture();
+
+        let expected_module_index = build_module_index(&repository);
+        let expected_dependency_graph = build_dependency_graph(&repository).unwrap();
+        let expected_symbols =
+            analyze_repository(&repository.source_files, &repository.root).unwrap();
+        let expected_test_gaps = analyze_test_gaps(
+            &repository.source_files,
+            &repository.root,
+            &expected_symbols,
+        );
+        let expected_imports =
+            build_import_resolution(&repository, &expected_module_index, &expected_symbols);
+        let expected_architecture =
+            build_architecture_map(&repository, &expected_dependency_graph, &expected_symbols);
+        let expected_findings = build_findings(&expected_imports, &expected_dependency_graph);
+
+        let LanguageAnalysis::Rust(actual) = analyzer_for(LanguageId::Rust)
+            .unwrap()
+            .analyze(&repository)
+            .unwrap();
+
+        assert_eq!(actual.module_index.modules, expected_module_index.modules);
+        assert_eq!(actual.symbols.symbols, expected_symbols.symbols);
+        assert_eq!(actual.test_gaps.gaps, expected_test_gaps.gaps);
+        assert_eq!(actual.findings, expected_findings);
+        assert_eq!(
+            actual.architecture.summary.total_source_files,
+            expected_architecture.summary.total_source_files
+        );
+        assert_eq!(
+            actual.architecture.summary.total_symbols,
+            expected_architecture.summary.total_symbols
+        );
+        assert_eq!(
+            actual.dependency_graph.dependencies.len(),
+            expected_dependency_graph.dependencies.len()
+        );
+        assert_eq!(actual.imports.imports.len(), expected_imports.imports.len());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+}

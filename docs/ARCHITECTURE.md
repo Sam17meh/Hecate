@@ -6,10 +6,10 @@ HECATE is a modular Rust CLI application. Deterministic repository access and an
 
 | Component | Responsibility |
 |---|---|
-| `src/main.rs` | Clap command parsing, workflow selection, terminal prompts, and report rendering. |
+| `src/main.rs`, `src/cli.rs` | Minimal executable entry point; Clap command parsing, workflow selection, terminal prompts, and report rendering. |
 | `src/application.rs` | Orchestrates inspection, analysis, discovery, and issue planning. |
 | `src/inspection/` | Inventories a local repository's top-level entries, project markers, source files, and language counts. |
-| `src/analysis/` | Deterministic analyzers: Rust module indexing, dependency graph construction, tree-sitter symbols/imports, import resolution, architecture map, heuristic test gaps, and evidence-backed findings. |
+| `src/analysis/` | Shared language identifiers, capability levels, analyzer contract, and compile-time registry; currently registers a Rust adapter for the existing module, dependency, symbol, import, architecture, test-gap, and finding analyzers. |
 | `src/github.rs` | Parses public GitHub targets; retrieves repository metadata, commit, source archives, and paginated open issues; filters pull requests; caches commit-pinned archives. |
 | `src/discovery.rs` | Maps issue text to candidate files/symbols using deterministic text and repository relationships, then calculates an explainable heuristic ranking. |
 | `src/planning.rs` | Builds a structured, reviewable plan using issue metadata, discovery matches, repository relationships, test-gap signals, and relevant Markdown excerpts. |
@@ -21,7 +21,7 @@ HECATE is a modular Rust CLI application. Deterministic repository access and an
 | `src/contribution_cli.rs` | Bounded proposal input and single-process orchestration of validation, review, approval, application, and result reporting. |
 | `src/agent/proposal_generation.rs` | Runs the native runtime against a prepared contribution context, bounds plan and proposal content, and strictly parses model output into an untrusted `PatchProposal`. |
 
-The current analysis is Rust-focused. Repository inventory recognizes several language extensions, but module, import, symbol, dependency, architecture, findings, and test-gap analysis is implemented around Rust. Other languages can be inventoried and searched as text by repository tools.
+The current analysis is Rust-focused. The analyzer foundation defines stable identifiers for the initial language catalog and three analysis capability levels, but only Rust is registered. The Rust adapter delegates to the existing analysis functions; their algorithms and result structures remain unchanged. The capability model marks Rust detection as supported and structural/repository-intelligence analysis as partial because resolution and test-gap coverage are heuristic and incomplete. Other language identifiers do not imply detection or support. Repository inventory recognizes a limited set of extensions, but module, import, symbol, dependency, architecture, findings, and test-gap analysis remains Rust-specific. Other inventoried files may still be searched as text by repository tools.
 
 The current finding builder reports unresolved or ambiguous Rust imports, unresolved module declarations, and Rust parse errors. These findings are marked `NeedsValidation`; it is not a general bug detector. Test-gap analysis looks for a subset of direct Rust test calls and likewise does not establish that coverage is absent.
 
