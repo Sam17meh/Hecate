@@ -252,6 +252,7 @@ mod tests {
             project_markers: vec!["Cargo.toml".into()],
             source_files: vec!["src/lib.rs".into(), "src/service.rs".into()],
             language_counts: vec![("Rust".into(), 2)],
+            inventory: crate::inspection::RepositoryInventory::default(),
         };
         (root, repository)
     }

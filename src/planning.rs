@@ -502,6 +502,7 @@ mod tests {
                 project_markers: vec!["Cargo.toml".into()],
                 source_files: vec!["src/cache.rs".into(), "tests/cache_test.rs".into()],
                 language_counts: vec![],
+                inventory: crate::inspection::RepositoryInventory::default(),
             },
             module_index: ModuleIndex::default(),
             dependency_graph: DependencyGraph {

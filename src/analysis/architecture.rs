@@ -182,6 +182,7 @@ mod tests {
                 "README.md".to_string(),
             ],
             language_counts: vec![("Rust".to_string(), 3)],
+            inventory: crate::inspection::RepositoryInventory::default(),
         }
     }
 

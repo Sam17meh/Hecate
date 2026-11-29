@@ -388,6 +388,7 @@ mod tests {
             project_markers: vec![],
             source_files,
             language_counts: vec![("Rust".to_string(), 3)],
+            inventory: crate::inspection::RepositoryInventory::default(),
         };
 
         // Run the actual dependency graph builder.
@@ -463,6 +464,7 @@ mod tests {
                 "src/analysis/dependencies.rs".to_string(),
             ],
             language_counts: vec![("Rust".to_string(), 2)],
+            inventory: crate::inspection::RepositoryInventory::default(),
         };
 
         let graph = build_dependency_graph(&repository).expect("Graph construction should succeed");
@@ -501,6 +503,7 @@ mod tests {
             project_markers: vec![],
             source_files: vec!["src/main.rs".to_string()],
             language_counts: vec![("Rust".to_string(), 1)],
+            inventory: crate::inspection::RepositoryInventory::default(),
         };
 
         let graph = build_dependency_graph(&repository).expect("Graph construction should succeed");
@@ -557,6 +560,7 @@ mod tests {
                 "src/helper.rs".to_string(),
             ],
             language_counts: vec![],
+            inventory: crate::inspection::RepositoryInventory::default(),
         };
 
         let graph = build_dependency_graph(&repository).unwrap();

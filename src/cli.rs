@@ -488,6 +488,75 @@ fn print_analysis(
     );
     safe_line!("Source files: {}", analysis.repository.source_files.len());
     safe_line!(
+        "Language inventory (extension detection; text verification; structural analysis remains Rust-only):"
+    );
+    if analysis.repository.inventory.language_counts.is_empty() {
+        safe_line!("  No catalog languages detected.");
+    } else {
+        for count in &analysis.repository.inventory.language_counts {
+            safe_line!(
+                "  {}: {} sample-verified text file(s), {} ambiguous header(s), {} unverified candidate(s)",
+                count.language.as_str(),
+                count.files,
+                count.ambiguous_files,
+                count.unverified_files
+            );
+        }
+    }
+    let content_limited = analysis
+        .repository
+        .inventory
+        .files
+        .iter()
+        .filter(|file| {
+            file.exclusion == Some(crate::inspection::ExclusionReason::ContentInspectionLimit)
+        })
+        .count();
+    if content_limited > 0 {
+        safe_line!(
+            "Content inspection incomplete for {content_limited} candidate(s); they were excluded from Rust analysis."
+        );
+    }
+    if !analysis.repository.inventory.traversal_warnings.is_empty() {
+        safe_line!(
+            "Warning: repository traversal was truncated; legacy Rust source inputs may be incomplete:"
+        );
+        for warning in &analysis.repository.inventory.traversal_warnings {
+            safe_line!("  {}: {:?}", warning.path, warning.limit);
+        }
+    }
+    safe_line!("Project ecosystems (manifest evidence):");
+    if analysis.repository.inventory.ecosystems.is_empty() {
+        safe_line!("  none detected");
+    } else {
+        for evidence in &analysis.repository.inventory.ecosystems {
+            safe_line!(
+                "  {:?}: {} ({})",
+                evidence.ecosystem,
+                evidence.manifest_path,
+                evidence.evidence
+            );
+        }
+    }
+    if !analysis.repository.inventory.excluded_paths.is_empty() {
+        safe_line!(
+            "Excluded paths: {}",
+            analysis.repository.inventory.excluded_paths.len()
+        );
+        for excluded in analysis
+            .repository
+            .inventory
+            .excluded_paths
+            .iter()
+            .take(100)
+        {
+            safe_line!("  {} ({:?})", excluded.path, excluded.reason);
+        }
+        if analysis.repository.inventory.excluded_paths.len() > 100 {
+            safe_line!("  ... additional excluded paths omitted");
+        }
+    }
+    safe_line!(
         "Top-level entries: {}",
         analysis.repository.entries.join(", ")
     );

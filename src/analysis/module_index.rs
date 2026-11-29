@@ -227,6 +227,7 @@ mod tests {
                 "src/analysis/helpers/nested.rs".to_string(),
             ],
             language_counts: vec![("Rust".to_string(), 4)],
+            inventory: crate::inspection::RepositoryInventory::default(),
         };
 
         (root, repository)
@@ -282,6 +283,7 @@ mod tests {
             project_markers: Vec::new(),
             source_files: vec!["src/main.rs".to_string()],
             language_counts: vec![("Rust".to_string(), 1)],
+            inventory: crate::inspection::RepositoryInventory::default(),
         };
 
         let index = build_module_index(&repository);

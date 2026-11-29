@@ -464,6 +464,7 @@ mod tests {
             project_markers: vec![],
             source_files: vec!["src/cache.rs".into()],
             language_counts: vec![],
+            inventory: crate::inspection::RepositoryInventory::default(),
         };
         let symbols = SymbolAnalysis {
             symbols: vec![Symbol {
@@ -524,6 +525,7 @@ mod tests {
             project_markers: vec![],
             source_files: vec!["src/service.rs".into()],
             language_counts: vec![],
+            inventory: crate::inspection::RepositoryInventory::default(),
         };
         let symbols = SymbolAnalysis {
             symbols: vec!["get", "help", "new"]
@@ -572,6 +574,7 @@ mod tests {
             project_markers: vec![],
             source_files: vec!["src/cache.rs".into()],
             language_counts: vec![],
+            inventory: crate::inspection::RepositoryInventory::default(),
         };
         let symbols = SymbolAnalysis {
             symbols: vec![Symbol {
