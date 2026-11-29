@@ -6,6 +6,7 @@ use crate::analysis::dependencies::DependencyGraph;
 use crate::analysis::findings::Finding;
 use crate::analysis::import_resolution::ImportResolutionAnalysis;
 use crate::analysis::module_index::ModuleIndex;
+use crate::analysis::structural::StructuralAnalysis;
 use crate::analysis::symbols::SymbolAnalysis;
 use crate::analysis::test_gaps::TestGapAnalysis;
 use crate::discovery::{ContributionOpportunity, discover_opportunities};
@@ -24,6 +25,9 @@ pub struct RepositoryAnalysis {
     pub imports: ImportResolutionAnalysis,
     pub architecture: ArchitectureMap,
     pub findings: Vec<Finding>,
+    /// Shared structural projection for future language-aware consumers.
+    #[allow(dead_code)] // Added as a parallel result; current consumers stay Rust-compatible.
+    pub structural: StructuralAnalysis,
 }
 
 #[derive(Debug)]
@@ -67,6 +71,7 @@ pub fn analyze_local_repository(path: &Path) -> Result<RepositoryAnalysis, Strin
         imports: rust_analysis.imports,
         architecture: rust_analysis.architecture,
         findings: rust_analysis.findings,
+        structural: rust_analysis.structural,
     })
 }
 

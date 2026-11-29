@@ -522,6 +522,7 @@ mod tests {
                 diagnostics: vec![],
             },
             findings: vec![],
+            structural: crate::analysis::structural::StructuralAnalysis::default(),
         };
         let opportunity = ContributionOpportunity {
             issue: issue.clone(),

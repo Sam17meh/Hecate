@@ -3,6 +3,7 @@ use crate::analysis::dependencies::{DependencyGraph, build_dependency_graph};
 use crate::analysis::findings::{Finding, build_findings};
 use crate::analysis::import_resolution::{ImportResolutionAnalysis, build_import_resolution};
 use crate::analysis::module_index::{ModuleIndex, build_module_index};
+use crate::analysis::structural::{StructuralAnalysis, project_rust_analysis};
 use crate::analysis::symbols::{SymbolAnalysis, analyze_repository};
 use crate::analysis::test_gaps::{TestGapAnalysis, analyze_test_gaps};
 use crate::inspection::RepositoryInfo;
@@ -147,6 +148,8 @@ pub struct RustAnalysis {
     pub imports: ImportResolutionAnalysis,
     pub architecture: ArchitectureMap,
     pub findings: Vec<Finding>,
+    /// Language-neutral projection; legacy Rust structures remain available.
+    pub structural: StructuralAnalysis,
 }
 
 /// Built-in analyzers are compiled into HECATE. Repository contents are never
@@ -178,6 +181,15 @@ impl LanguageAnalyzer for RustAnalyzer {
         let imports = build_import_resolution(repository, &module_index, &symbols);
         let architecture = build_architecture_map(repository, &dependency_graph, &symbols);
         let findings = build_findings(&imports, &dependency_graph);
+        let structural = project_rust_analysis(
+            repository,
+            &module_index,
+            &dependency_graph,
+            &symbols,
+            &test_gaps,
+            &imports,
+            &architecture,
+        );
 
         Ok(LanguageAnalysis::Rust(RustAnalysis {
             module_index,
@@ -187,6 +199,7 @@ impl LanguageAnalyzer for RustAnalyzer {
             imports,
             architecture,
             findings,
+            structural,
         }))
     }
 }
@@ -421,6 +434,23 @@ mod tests {
                 .iter()
                 .any(|diagnostic| diagnostic.file == "app.py")
         );
+        assert!(
+            analysis
+                .structural
+                .files
+                .iter()
+                .all(|file| file.path.ends_with(".rs"))
+        );
+        assert!(
+            !analysis
+                .structural
+                .files
+                .iter()
+                .any(|file| file.path == "app.py")
+        );
+        assert!(analysis.structural.declarations.iter().all(|declaration| {
+            declaration.language == LanguageId::Rust && declaration.file.ends_with(".rs")
+        }));
         assert!(
             !analysis
                 .imports
