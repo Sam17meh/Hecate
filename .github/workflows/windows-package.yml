@@ -8,10 +8,16 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: hecate-release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   package:
     name: Build and verify Windows x64 candidates
     runs-on: windows-2022
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -30,3 +36,133 @@ jobs:
             dist/build-inspection.txt
           if-no-files-found: error
           retention-days: 14
+
+  draft-release:
+    name: Verify assets and create draft release
+    needs: package
+    if: needs.package.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download package artifact from this workflow run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          command -v gh >/dev/null
+          asset_dir="$RUNNER_TEMP/hecate-release-assets"
+          mkdir -p "$asset_dir"
+          gh run download "$GITHUB_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name hecate-v0.1.0-x86_64-pc-windows-msvc \
+            --dir "$asset_dir"
+
+      - name: Verify release asset names and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v0.1.0"
+          zip_name="hecate-v0.1.0-x86_64-pc-windows-msvc.zip"
+          checksum_name="$zip_name.sha256"
+          report_name="build-inspection.txt"
+          asset_dir="$RUNNER_TEMP/hecate-release-assets"
+          zip_path="$asset_dir/$zip_name"
+          checksum_path="$asset_dir/$checksum_name"
+          report_path="$asset_dir/$report_name"
+
+          [[ "$GITHUB_REF" == "refs/tags/$tag" ]] || {
+            echo "Unexpected release ref: expected refs/tags/$tag" >&2
+            exit 1
+          }
+          [[ -s "$zip_path" ]] || { echo "Missing or empty ZIP: $zip_name" >&2; exit 1; }
+          [[ -s "$checksum_path" ]] || { echo "Missing or empty checksum: $checksum_name" >&2; exit 1; }
+          [[ -s "$report_path" ]] || { echo "Missing or empty inspection report: $report_name" >&2; exit 1; }
+
+          actual_files="$(find "$asset_dir" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)"
+          expected_files="$(printf '%s\n' "$zip_name" "$checksum_name" "$report_name" | LC_ALL=C sort)"
+          [[ "$actual_files" == "$expected_files" ]] || {
+            echo "Downloaded artifact does not contain exactly the expected release files" >&2
+            printf 'Found:\n%s\n' "$actual_files" >&2
+            exit 1
+          }
+
+          checksum_lines="$(wc -l < "$checksum_path" | tr -d '[:space:]')"
+          [[ "$checksum_lines" == "1" ]] || { echo 'Checksum sidecar must contain exactly one line' >&2; exit 1; }
+          IFS=' ' read -r expected_hash expected_name extra < <(tr -d '\r' < "$checksum_path")
+          [[ -z "${extra:-}" && "$expected_name" == "$zip_name" && "$expected_hash" =~ ^[[:xdigit:]]{64}$ ]] || {
+            echo 'Checksum sidecar has an invalid format or names a different ZIP' >&2
+            exit 1
+          }
+          actual_hash="$(sha256sum "$zip_path" | cut -d ' ' -f 1)"
+          [[ "${expected_hash,,}" == "$actual_hash" ]] || {
+            echo 'ZIP SHA-256 does not match the checksum sidecar' >&2
+            exit 1
+          }
+
+          actual_entries="$(unzip -Z1 "$zip_path" | LC_ALL=C sort)"
+          expected_entries="$(printf '%s\n' LICENSE-APACHE LICENSE-MIT README.md WINDOWS.md hecate.exe | LC_ALL=C sort)"
+          [[ "$actual_entries" == "$expected_entries" ]] || {
+            echo 'ZIP contents do not match the five-file package allowlist' >&2
+            printf 'Found:\n%s\n' "$actual_entries" >&2
+            exit 1
+          }
+
+      - name: Refuse an existing release for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v0.1.0"
+          set +e
+          response="$(gh api --include "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>&1)"
+          status=$?
+          set -e
+          if [[ "$status" -eq 0 ]]; then
+            echo "A release already exists for $tag; refusing to modify or reuse it" >&2
+            exit 1
+          fi
+          if [[ "$response" =~ HTTP/[0-9.]+[[:space:]]+404 ]] || [[ "$response" == *'(HTTP 404)'* ]]; then
+            echo "No existing release found for $tag"
+          else
+            echo 'Could not safely determine whether a release already exists; aborting' >&2
+            exit 1
+          fi
+
+      - name: Create the Windows x64 draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v0.1.0"
+          asset_dir="$RUNNER_TEMP/hecate-release-assets"
+          gh release create "$tag" \
+            "$asset_dir/hecate-v0.1.0-x86_64-pc-windows-msvc.zip" \
+            "$asset_dir/hecate-v0.1.0-x86_64-pc-windows-msvc.zip.sha256" \
+            "$asset_dir/build-inspection.txt" \
+            --draft \
+            --verify-tag \
+            --title 'HECATE v0.1.0 for Windows x64' \
+            --notes 'Windows x64 package for x86_64-pc-windows-msvc. See WINDOWS.md in the archive for usage and runtime requirements. Clean-machine Windows 10 compatibility remains unverified.'
+
+      - name: Verify draft release and report its URL
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v0.1.0"
+          release="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,url,assets)"
+          jq -e --arg tag "$tag" \
+            --arg zip 'hecate-v0.1.0-x86_64-pc-windows-msvc.zip' \
+            --arg checksum 'hecate-v0.1.0-x86_64-pc-windows-msvc.zip.sha256' \
+            --arg report 'build-inspection.txt' \
+            '.tagName == $tag and .isDraft == true and ([.assets[].name] | sort) == ([$zip, $checksum, $report] | sort)' \
+            <<< "$release" >/dev/null || {
+              echo 'Release verification failed: expected an unpublished draft with all three assets' >&2
+              exit 1
+            }
+          release_url="$(jq -r '.url' <<< "$release")"
+          echo "Draft release created: $release_url"
+          echo "Draft release: [$tag]($release_url)" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=HECATE draft release::$release_url"
