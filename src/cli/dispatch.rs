@@ -73,8 +73,8 @@ impl CommandExecutor for CliExecutor {
         crate::terminal::presentation::information(&format!(
             "Fetching repository and investigating issue #{issue_number}..."
         ));
-        crate::application::plan_github_issue(&repository, issue_number)
-            .map(|plan| super::print_plan(&plan))
+        crate::application::investigate_github_issue_with_coverage(&repository, issue_number)
+            .map(|(_, plan, coverage)| super::print_plan(&plan, &coverage))
     }
 
     fn prepare(

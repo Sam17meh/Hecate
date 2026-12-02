@@ -37,7 +37,7 @@ pub struct ContributionOpportunity {
     pub matches: Vec<CodeMatch>,
     pub ranking: OpportunityRanking,
     /// Supplemental syntax evidence. These records do not affect legacy
-    /// matches, ranking, CLI rendering, or planning interpretation.
+    /// matches or ranking. CLI reporting presents these as separate evidence.
     pub structural_evidence: Vec<StructuralEvidence>,
     /// True when evidence or candidate enumeration reached a configured bound.
     pub structural_evidence_truncated: bool,

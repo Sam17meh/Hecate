@@ -1,4 +1,8 @@
 use crate::analysis::analyzer::capabilities_for;
+use crate::analysis::evidence_reporting::{
+    EvidenceCoverageSummary, EvidenceSource, EvidenceUncertainty, IssueLink, ObservedFact,
+    evidence_source_label, evidence_uncertainty_label, issue_link_label, observed_fact_label,
+};
 use crate::{agent, application, contribution_cli, github, planning, terminal, workspace};
 use clap::{CommandFactory, Parser};
 use std::path::Path;
@@ -214,6 +218,203 @@ mod change_justification_tests {
     }
 }
 
+#[cfg(test)]
+mod evidence_reporting_tests {
+    use super::*;
+    use crate::analysis::analyzer::LanguageId;
+    use crate::analysis::evidence_reporting::build_evidence_coverage;
+    use crate::analysis::structural::{
+        ImportKind, ImportResolution, LanguageImportDetails, LanguageRelationshipDetails,
+        ParseStatus, PythonImportDetails, RelationshipKind, SourceRange, StructuralAnalysis,
+        StructuralId, StructuralImport, StructuralRelationship,
+    };
+    use crate::analysis::structural_index::StructuralIndex;
+    use crate::discovery::{
+        StructuralEvidence, StructuralEvidenceAssessment, StructuralEvidenceBasis,
+        StructuralEvidenceBasisKind,
+    };
+    use crate::inspection::{ExcludedPath, RepositoryInventory, TraversalWarning};
+
+    fn structural_evidence(
+        basis_kind: StructuralEvidenceBasisKind,
+        detail: &str,
+    ) -> StructuralEvidence {
+        StructuralEvidence {
+            language: Some(LanguageId::Python),
+            file: Some("src/cache.py".into()),
+            declaration_id: Some(StructuralId("decl:refresh_cache".into())),
+            symbol_id: None,
+            source_range: SourceRange::from_lines(4, 9),
+            parse_status: Some(ParseStatus::Complete),
+            basis: vec![StructuralEvidenceBasis {
+                kind: basis_kind,
+                detail: detail.into(),
+            }],
+            assessment: StructuralEvidenceAssessment::CompleteParse,
+            ambiguous_candidates: Vec::new(),
+            explicit_import: None,
+            explicit_relationship: None,
+        }
+    }
+
+    #[test]
+    fn discovery_and_plan_use_the_same_exact_and_heuristic_evidence_terms() {
+        let exact_lines = structural_discovery_evidence_lines(&structural_evidence(
+            StructuralEvidenceBasisKind::ExactPathReference,
+            "src/cache.py",
+        ))
+        .join("\n");
+        let plan_exact = change_evidence_label(&planning::ChangeEvidence::IssueReference {
+            reference: planning::IssueReferenceKind::ExactPath,
+            detail: "src/cache.py".into(),
+        });
+        for rendered in [&exact_lines, &plan_exact] {
+            assert!(rendered.contains("exact issue path reference"));
+            assert!(rendered.contains("exact text reference; relevance unverified"));
+        }
+        assert!(exact_lines.contains("structural declaration"));
+        assert!(exact_lines.contains("lines 4–9"));
+
+        let identifier_lines = structural_discovery_evidence_lines(&structural_evidence(
+            StructuralEvidenceBasisKind::ExactIdentifierReference,
+            "refresh_cache",
+        ))
+        .join("\n");
+        let plan_identifier = change_evidence_label(&planning::ChangeEvidence::IssueReference {
+            reference: planning::IssueReferenceKind::ExactIdentifier,
+            detail: "refresh_cache".into(),
+        });
+        for rendered in [&identifier_lines, &plan_identifier] {
+            assert!(rendered.contains("exact issue identifier reference"));
+            assert!(rendered.contains("issue text names an identifier"));
+            assert!(rendered.contains("exact text reference; relevance unverified"));
+        }
+
+        let heuristic_lines = structural_discovery_evidence_lines(&structural_evidence(
+            StructuralEvidenceBasisKind::FileNameTokenOverlap,
+            "cache",
+        ))
+        .join("\n");
+        let plan_heuristic = change_evidence_label(&planning::ChangeEvidence::FilenameHeuristic {
+            detail: "cache".into(),
+        });
+        for rendered in [&heuristic_lines, &plan_heuristic] {
+            assert!(rendered.contains("heuristic lead; relevance unverified"));
+            assert!(rendered.contains("filename-token overlap"));
+        }
+
+        let rust_gap = change_evidence_label(&planning::ChangeEvidence::RustTestGapSignal {
+            symbol: "refresh_cache".into(),
+            line: 4,
+            explanation: "no test-gap relation was recorded".into(),
+        });
+        let filename_test = change_evidence_label(&planning::ChangeEvidence::TestPathHeuristic {
+            test_path: "tests/cache_test.rs".into(),
+            related_source_path: "src/cache.rs".into(),
+        });
+        assert!(rust_gap.contains("Rust test-gap signal"));
+        assert!(rust_gap.contains("recorded repository context; issue link unverified"));
+        assert!(filename_test.contains("filename-based test-path heuristic"));
+        assert!(filename_test.contains("heuristic lead; relevance unverified"));
+        assert!(!filename_test.contains("Rust test-gap signal"));
+    }
+
+    #[test]
+    fn relationship_reporting_preserves_ambiguous_and_unresolved_states() {
+        let mut evidence = structural_evidence(
+            StructuralEvidenceBasisKind::ExplicitRelationship,
+            "module dependency",
+        );
+        evidence.assessment = StructuralEvidenceAssessment::Ambiguous;
+        evidence.ambiguous_candidates = vec![
+            StructuralId("module:a".into()),
+            StructuralId("module:b".into()),
+        ];
+        evidence.explicit_relationship = Some(StructuralRelationship {
+            source: StructuralId("module:root".into()),
+            target: None,
+            target_candidates: evidence.ambiguous_candidates.clone(),
+            target_path: None,
+            kind: RelationshipKind::ModuleDependency,
+            details: LanguageRelationshipDetails::PythonImport,
+        });
+        let rendered = structural_discovery_evidence_lines(&evidence).join("\n");
+        assert!(rendered.contains("explicit relationship record"));
+        assert!(rendered.contains("target state ambiguous; candidate targets retained"));
+        assert!(rendered.contains("candidate IDs [module:a, module:b]"));
+        assert!(rendered.contains("Ambiguous candidates: [module:a, module:b]"));
+        assert!(rendered.contains("assessment ambiguous candidate set"));
+
+        evidence.ambiguous_candidates.clear();
+        evidence.explicit_relationship = Some(StructuralRelationship {
+            source: StructuralId("module:root".into()),
+            target: None,
+            target_candidates: Vec::new(),
+            target_path: None,
+            kind: RelationshipKind::ModuleDependency,
+            details: LanguageRelationshipDetails::PythonImport,
+        });
+        let unresolved = structural_discovery_evidence_lines(&evidence).join("\n");
+        assert!(unresolved.contains("target state unresolved; no target recorded"));
+
+        evidence.basis = vec![StructuralEvidenceBasis {
+            kind: StructuralEvidenceBasisKind::ExplicitImport,
+            detail: "pkg.cache".into(),
+        }];
+        evidence.explicit_relationship = None;
+        evidence.explicit_import = Some(StructuralImport {
+            id: StructuralId("import:cache".into()),
+            file: "src/cache.py".into(),
+            language: LanguageId::Python,
+            spelling: "pkg.cache".into(),
+            kind: ImportKind::Import,
+            range: SourceRange::from_lines(1, 1).unwrap(),
+            parent_scope: None,
+            resolution: ImportResolution::Ambiguous,
+            target_file: None,
+            target_symbol: None,
+            details: LanguageImportDetails::Python(PythonImportDetails::default()),
+        });
+        let ambiguous_import = structural_discovery_evidence_lines(&evidence).join("\n");
+        assert!(ambiguous_import.contains("explicit import record"));
+        assert!(ambiguous_import.contains("resolution Ambiguous"));
+    }
+
+    #[test]
+    fn coverage_rendering_is_bounded_and_missing_evidence_stays_neutral() {
+        let inventory = RepositoryInventory {
+            excluded_paths: (0..8)
+                .map(|index| ExcludedPath {
+                    path: format!("vendor/{index}"),
+                    is_directory: false,
+                    reason: crate::inspection::ExclusionReason::DependencyVendor,
+                })
+                .collect(),
+            traversal_warnings: (0..8)
+                .map(|index| TraversalWarning {
+                    path: format!("limited/{index}"),
+                    limit: crate::inspection::TraversalLimit::TotalEntries,
+                })
+                .collect(),
+            ..RepositoryInventory::default()
+        };
+        let structural = StructuralAnalysis::default();
+        let index = StructuralIndex::with_inventory(&structural, &inventory);
+        let summary = build_evidence_coverage(&index);
+        let lines = evidence_coverage_lines(&summary);
+        let rendered = lines.join("\n");
+        assert!(rendered.contains("repository intelligence"));
+        assert!(rendered.contains("parse complete"));
+        assert!(rendered.contains("4 additional unattributed exclusion(s) omitted"));
+        assert!(rendered.contains("4 additional traversal warning(s) omitted"));
+        assert!(!rendered.contains("coverage percentage"));
+        assert!(lines.len() < 40);
+
+        let no_evidence = change_justification_lines(&[], false).join("\n");
+        assert!(no_evidence.contains("this is unknown, not evidence against a fix"));
+    }
+}
+
 fn prepare_workspace(
     repository_input: &str,
     issue_number: u64,
@@ -247,9 +448,10 @@ fn prepare_workspace_with_proposal(
     terminal::presentation::information(
         "Verifying the open issue and generating its contribution plan...",
     );
-    let (repository, plan) = application::investigate_github_issue(repository_input, issue_number)?;
+    let (repository, plan, evidence_coverage) =
+        application::investigate_github_issue_with_coverage(repository_input, issue_number)?;
     if display_full_plan {
-        print_plan(&plan);
+        print_plan(&plan, &evidence_coverage);
     }
     let default_root;
     let root = if let Some(root) = workspace_root {
@@ -455,7 +657,7 @@ fn contribute(
     contribution_cli::report_application(&report)
 }
 
-fn print_plan(plan: &planning::ContributionPlan) {
+fn print_plan(plan: &planning::ContributionPlan, coverage: &EvidenceCoverageSummary) {
     terminal::presentation::section_title("HECATE — CONTRIBUTION PLAN (FOR HUMAN REVIEW)");
     safe_line!("Repository: {}", plan.repository_url);
     safe_line!("Issue: #{} {}", plan.issue_number, plan.issue_title);
@@ -549,6 +751,10 @@ fn print_plan(plan: &planning::ContributionPlan) {
     ) {
         safe_line!("  {line}");
     }
+    terminal::presentation::section_title("Structural analysis coverage");
+    for line in evidence_coverage_lines(coverage) {
+        safe_line!("  {line}");
+    }
     println!();
     safe_line!(
         "This is a heuristic investigation plan, not a confirmed diagnosis or code change. Review it and select/approve any future implementation yourself."
@@ -564,7 +770,7 @@ fn change_justification_lines(
     let mut lines = Vec::new();
     if entries.is_empty() {
         lines.push(
-            "No separate change candidate was supported by available discovery evidence.".into(),
+            "No separate change candidate was established from available evidence; this is unknown, not evidence against a fix.".into(),
         );
     }
     for entry in entries.iter().take(MAX_RENDERED_CANDIDATES) {
@@ -647,6 +853,258 @@ fn change_justification_lines(
     lines
 }
 
+fn evidence_coverage_lines(summary: &EvidenceCoverageSummary) -> Vec<String> {
+    const MAX_LANGUAGES: usize = 32;
+    const MAX_DETAILS: usize = 4;
+    let mut lines = vec![format!(
+        "Inventory: {}; traversal limited: {}. Complete parse means parser status only, not full language or semantic understanding.",
+        if summary.inventory_available {
+            "available"
+        } else {
+            "unavailable"
+        },
+        summary.inventory_truncated
+    )];
+    for language in summary.languages.iter().take(MAX_LANGUAGES) {
+        lines.push(format!(
+            "{} — structural {:?}; repository intelligence {:?}; parse complete {}, partial {}, failed {}, not parsed {}; inventory-only {}; ambiguous {}, unverified {}, excluded {}; structural records without inventory {}; diagnostics attributed {}, ambiguous {}.",
+            language.language.as_str(),
+            language.capabilities.structural,
+            language.capabilities.repository_intelligence,
+            language.complete_parse_files,
+            language.partial_parse_files,
+            language.failed_parse_files,
+            language.not_parsed_files,
+            language.inventory_only_candidates,
+            language.ambiguous_language_candidates,
+            language.unverified_language_candidates,
+            language.excluded_files,
+            language.structural_files_without_inventory,
+            language.attributed_diagnostics,
+            language.ambiguous_diagnostics
+        ));
+    }
+    if summary.languages.len() > MAX_LANGUAGES {
+        lines.push(format!(
+            "{} additional language summaries omitted.",
+            summary.languages.len() - MAX_LANGUAGES
+        ));
+    }
+    lines.push(format!(
+        "Diagnostics: {} language-attributed, {} ambiguous, {} unassociated. Repository exclusions without language attribution: {}.",
+        summary.diagnostics.attributed,
+        summary.diagnostics.ambiguous,
+        summary.diagnostics.unassociated,
+        summary.repository_exclusions_without_language
+    ));
+    for exclusion in summary
+        .unattributed_exclusion_examples
+        .iter()
+        .take(MAX_DETAILS)
+    {
+        lines.push(format!(
+            "Unattributed exclusion: {} ({:?}, {}).",
+            bounded_report_text(&exclusion.path, 120),
+            exclusion.reason,
+            if exclusion.is_directory {
+                "directory"
+            } else {
+                "file"
+            }
+        ));
+    }
+    if summary.repository_exclusions_without_language > MAX_DETAILS {
+        lines.push(format!(
+            "{} additional unattributed exclusion(s) omitted.",
+            summary.repository_exclusions_without_language - MAX_DETAILS
+        ));
+    }
+    lines.push(format!(
+        "Traversal warnings: {}.",
+        summary.traversal_warning_count
+    ));
+    for warning in summary.traversal_warnings.iter().take(MAX_DETAILS) {
+        lines.push(format!(
+            "Traversal limit {:?} at {}.",
+            warning.limit,
+            bounded_report_text(&warning.path, 120)
+        ));
+    }
+    if summary.traversal_warning_count > MAX_DETAILS {
+        lines.push(format!(
+            "{} additional traversal warning(s) omitted.",
+            summary.traversal_warning_count - MAX_DETAILS
+        ));
+    }
+    if summary.details_truncated {
+        lines.push("Some exclusion or traversal-warning examples were omitted by the coverage detail limit.".into());
+    }
+    lines
+}
+
+fn bounded_report_text(value: &str, limit: usize) -> String {
+    let mut chars = value.chars();
+    let text: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        format!("{text}…")
+    } else {
+        text
+    }
+}
+
+fn structural_discovery_evidence_lines(
+    evidence: &crate::discovery::StructuralEvidence,
+) -> Vec<String> {
+    use crate::discovery::StructuralEvidenceBasisKind as Basis;
+    let mut lines = Vec::new();
+    for basis in &evidence.basis {
+        let (source, fact, link) = match basis.kind {
+            Basis::ExactPathReference => (
+                EvidenceSource::ExactIssuePathReference,
+                ObservedFact::IssueTextNamesPath,
+                IssueLink::ExactTextReference,
+            ),
+            Basis::ExactIdentifierReference => (
+                EvidenceSource::ExactIssueIdentifierReference,
+                ObservedFact::IssueTextNamesIdentifier,
+                IssueLink::ExactTextReference,
+            ),
+            Basis::FileNameTokenOverlap => (
+                EvidenceSource::StructuralFilenameTokenHeuristic,
+                ObservedFact::FilenameTokenOverlapObserved,
+                IssueLink::HeuristicLead,
+            ),
+            Basis::ExplicitImport => (
+                EvidenceSource::ExplicitImport,
+                ObservedFact::ImportRecorded,
+                IssueLink::RecordedContext,
+            ),
+            Basis::ExplicitRelationship => (
+                EvidenceSource::ExplicitRelationship,
+                ObservedFact::RelationshipRecorded,
+                IssueLink::RecordedContext,
+            ),
+        };
+        lines.push(shared_evidence_label(
+            source,
+            fact,
+            link,
+            &bounded_report_text(&basis.detail, 160),
+        ));
+    }
+    if evidence.declaration_id.is_some() {
+        lines.push(shared_evidence_label(
+            EvidenceSource::StructuralDeclaration,
+            ObservedFact::DeclarationRecorded,
+            IssueLink::RecordedContext,
+            "syntax record; not proof of issue causality",
+        ));
+    } else if evidence.explicit_import.is_none() && evidence.explicit_relationship.is_none() {
+        lines.push(shared_evidence_label(
+            EvidenceSource::StructuralFile,
+            ObservedFact::StructuralFileRecorded,
+            IssueLink::RecordedContext,
+            "syntax file record; not proof of issue causality",
+        ));
+    }
+    let location = evidence
+        .source_range
+        .map(|range| {
+            format!(
+                "lines {}–{} ({:?} range precision)",
+                range.start_line, range.end_line, range.precision
+            )
+        })
+        .unwrap_or_else(|| "location unavailable".into());
+    lines.push(format!(
+        "Analysis: language {}, parse {:?}, assessment {}; {location}.",
+        evidence
+            .language
+            .map(|language| language.as_str())
+            .unwrap_or("unknown"),
+        evidence.parse_status,
+        discovery_assessment_label(evidence.assessment)
+    ));
+    if let Some(import) = &evidence.explicit_import {
+        lines.push(format!(
+            "Recorded import: {:?} `{}`; resolution {:?}; explicit target {:?}.",
+            import.kind,
+            bounded_report_text(&import.spelling, 160),
+            import.resolution,
+            import
+                .target_file
+                .as_deref()
+                .map(|path| bounded_report_text(path, 120))
+        ));
+    }
+    if let Some(relationship) = &evidence.explicit_relationship {
+        let target_state = match (
+            relationship.target.is_some(),
+            relationship.target_candidates.is_empty(),
+        ) {
+            (true, _) => "recorded target ID; semantic resolution unverified",
+            (false, false) => "ambiguous; candidate targets retained",
+            (false, true) => "unresolved; no target recorded",
+        };
+        let candidate_ids = relationship
+            .target_candidates
+            .iter()
+            .take(4)
+            .map(|id| bounded_report_text(&id.0, 80))
+            .collect::<Vec<_>>();
+        lines.push(format!(
+            "Recorded relationship: {:?}; target state {target_state}; target {:?}; target path {:?}; candidate IDs [{}]{}.",
+            relationship.kind,
+            relationship.target.as_ref().map(|id| bounded_report_text(&id.0, 80)),
+            relationship
+                .target_path
+                .as_deref()
+                .map(|path| bounded_report_text(path, 120)),
+            candidate_ids.join(", "),
+            if relationship.target_candidates.len() > 4 {
+                format!("; {} more omitted", relationship.target_candidates.len() - 4)
+            } else {
+                String::new()
+            }
+        ));
+    }
+    if !evidence.ambiguous_candidates.is_empty() {
+        let candidates = evidence
+            .ambiguous_candidates
+            .iter()
+            .take(4)
+            .map(|id| bounded_report_text(&id.0, 80))
+            .collect::<Vec<_>>();
+        lines.push(format!(
+            "Ambiguous candidates: [{}]{}.",
+            candidates.join(", "),
+            if evidence.ambiguous_candidates.len() > 4 {
+                format!("; {} more omitted", evidence.ambiguous_candidates.len() - 4)
+            } else {
+                String::new()
+            }
+        ));
+    }
+    lines
+}
+
+fn discovery_assessment_label(
+    assessment: crate::discovery::StructuralEvidenceAssessment,
+) -> &'static str {
+    use crate::discovery::StructuralEvidenceAssessment as Assessment;
+    match assessment {
+        Assessment::ExactReference => "exact issue text reference; relevance unverified",
+        Assessment::CompleteParse => "parse completed; no exact reference implied",
+        Assessment::Heuristic => "heuristic candidate",
+        Assessment::Ambiguous => "ambiguous candidate set",
+        Assessment::Partial => "partial parse",
+        Assessment::ParseFailed => "parse failed",
+        Assessment::NotParsed => "not parsed",
+        Assessment::InventoryOnly => "inventory only; no structural record",
+        Assessment::Unsupported => "structural analysis unsupported",
+    }
+}
+
 fn candidate_support_label(support: planning::CandidateSupport) -> &'static str {
     match support {
         planning::CandidateSupport::DirectIssueReference => {
@@ -668,32 +1126,93 @@ fn change_evidence_label(evidence: &planning::ChangeEvidence) -> String {
     use planning::ChangeEvidence;
     match evidence {
         ChangeEvidence::IssueReference { reference, detail } => match reference {
-            planning::IssueReferenceKind::ExactPath => {
-                format!("issue text names path `{detail}` (title/body source was not recorded)")
-            }
-            planning::IssueReferenceKind::ExactIdentifier => format!(
-                "issue text names identifier `{detail}` (title/body source was not recorded)"
+            planning::IssueReferenceKind::ExactPath => shared_evidence_label(
+                EvidenceSource::ExactIssuePathReference,
+                ObservedFact::IssueTextNamesPath,
+                IssueLink::ExactTextReference,
+                &format!(
+                    "`{}`; title/body source was not recorded",
+                    bounded_report_text(detail, 160)
+                ),
+            ),
+            planning::IssueReferenceKind::ExactIdentifier => shared_evidence_label(
+                EvidenceSource::ExactIssueIdentifierReference,
+                ObservedFact::IssueTextNamesIdentifier,
+                IssueLink::ExactTextReference,
+                &format!(
+                    "`{}`; title/body source was not recorded",
+                    bounded_report_text(detail, 160)
+                ),
             ),
         },
         ChangeEvidence::DiscoveryMatch {
             legacy_relevance,
             detail,
-        } => format!("legacy Rust discovery heuristic (relevance {legacy_relevance}): {detail}"),
-        ChangeEvidence::FilenameHeuristic { detail } => {
-            format!("filename-token overlap `{detail}`; heuristic only")
-        }
+        } => shared_evidence_label(
+            EvidenceSource::LegacyHeuristicDiscoveryMatch,
+            ObservedFact::LegacyDiscoveryMatchRecorded,
+            IssueLink::HeuristicLead,
+            &format!(
+                "Rust discovery relevance {legacy_relevance}: {}",
+                bounded_report_text(detail, 160)
+            ),
+        ),
+        ChangeEvidence::FilenameHeuristic { detail } => shared_evidence_label(
+            EvidenceSource::StructuralFilenameTokenHeuristic,
+            ObservedFact::FilenameTokenOverlapObserved,
+            IssueLink::HeuristicLead,
+            &format!("`{}`; heuristic only", bounded_report_text(detail, 160)),
+        ),
         ChangeEvidence::Structural {
             assessment,
             parse_status,
             capability,
+            declaration_id,
             basis,
             ambiguous_candidates,
             ..
         } => {
+            let link = basis
+                .iter()
+                .find_map(|basis| match basis {
+                    planning::PlanStructuralBasis::ExactPathReference
+                    | planning::PlanStructuralBasis::ExactIdentifierReference => {
+                        Some(IssueLink::ExactTextReference)
+                    }
+                    planning::PlanStructuralBasis::FileNameTokenOverlap => {
+                        Some(IssueLink::HeuristicLead)
+                    }
+                    planning::PlanStructuralBasis::ExplicitImport
+                    | planning::PlanStructuralBasis::ExplicitRelationship => {
+                        Some(IssueLink::RecordedContext)
+                    }
+                })
+                .unwrap_or(IssueLink::NoLinkEstablished);
+            let source = if declaration_id.is_some() {
+                EvidenceSource::StructuralDeclaration
+            } else {
+                EvidenceSource::StructuralFile
+            };
+            let fact = if declaration_id.is_some() {
+                ObservedFact::DeclarationRecorded
+            } else {
+                ObservedFact::StructuralFileRecorded
+            };
+            let ambiguous = ambiguous_candidates
+                .iter()
+                .take(4)
+                .map(|candidate| bounded_report_text(candidate, 80))
+                .collect::<Vec<_>>();
             format!(
-                "structural syntax record ({}, parse {parse_status:?}, structural capability {capability:?}, basis {basis:?}, ambiguous candidates {})",
+                "{} (structural assessment {}, parse {parse_status:?}, structural capability {capability:?}, basis {basis:?}, ambiguous candidates [{}]{})",
+                shared_evidence_label(source, fact, link, ""),
                 structural_assessment_label(*assessment),
-                ambiguous_candidates.len()
+                ambiguous.join(", "),
+                if ambiguous_candidates.len() > 4 {
+                    format!("; {} more omitted", ambiguous_candidates.len() - 4)
+                } else {
+                    String::new()
+                }
             )
         }
         ChangeEvidence::ExplicitImport {
@@ -705,7 +1224,20 @@ fn change_evidence_label(evidence: &planning::ChangeEvidence) -> String {
             target_analysis,
         } => {
             format!(
-                "recorded {kind:?} `{spelling}` with {resolution:?} status, target file {target_path:?}, target symbol {target_symbol:?}, target analysis {}; not independently resolved here",
+                "{} (kind {kind:?} `{}`, resolution {resolution:?}, target file {:?}, target symbol {:?}, target analysis {}; spelling is not independently resolved here)",
+                shared_evidence_label(
+                    EvidenceSource::ExplicitImport,
+                    ObservedFact::ImportRecorded,
+                    IssueLink::RecordedContext,
+                    "",
+                ),
+                bounded_report_text(spelling, 160),
+                target_path
+                    .as_deref()
+                    .map(|path| bounded_report_text(path, 120)),
+                target_symbol
+                    .as_deref()
+                    .map(|symbol| bounded_report_text(symbol, 120)),
                 target_analysis_label(*target_analysis)
             )
         }
@@ -719,9 +1251,30 @@ fn change_evidence_label(evidence: &planning::ChangeEvidence) -> String {
             target_analysis,
             ..
         } => {
+            let candidates = target_candidates
+                .iter()
+                .take(4)
+                .map(|candidate| bounded_report_text(candidate, 80))
+                .collect::<Vec<_>>();
             format!(
-                "recorded {kind:?} relationship from `{source_id}`: {resolution:?}, target {target_id:?}, candidates {}, path {target_path:?}, target analysis {}",
-                target_candidates.len(),
+                "{} ({kind:?} from `{}`: {resolution:?}, target {:?}, candidate IDs [{}]{}, path {:?}, target analysis {})",
+                shared_evidence_label(
+                    EvidenceSource::ExplicitRelationship,
+                    ObservedFact::RelationshipRecorded,
+                    IssueLink::RecordedContext,
+                    "",
+                ),
+                bounded_report_text(source_id, 80),
+                target_id.as_deref().map(|id| bounded_report_text(id, 80)),
+                candidates.join(", "),
+                if target_candidates.len() > 4 {
+                    format!("; {} more omitted", target_candidates.len() - 4)
+                } else {
+                    String::new()
+                },
+                target_path
+                    .as_deref()
+                    .map(|path| bounded_report_text(path, 120)),
                 target_analysis_label(*target_analysis)
             )
         }
@@ -731,7 +1284,15 @@ fn change_evidence_label(evidence: &planning::ChangeEvidence) -> String {
             explanation,
         } => {
             format!(
-                "Rust test-gap analyzer signal for `{symbol}` at line {line}: {explanation}; partial analysis, not proof of missing coverage"
+                "{} (`{}` at line {line}: {}; partial analysis, not proof of missing coverage)",
+                shared_evidence_label(
+                    EvidenceSource::RustTestGapSignal,
+                    ObservedFact::RustTestGapSignalRecorded,
+                    IssueLink::RecordedContext,
+                    "",
+                ),
+                bounded_report_text(symbol, 120),
+                bounded_report_text(explanation, 160)
             )
         }
         ChangeEvidence::TestPathHeuristic {
@@ -739,48 +1300,67 @@ fn change_evidence_label(evidence: &planning::ChangeEvidence) -> String {
             related_source_path,
         } => {
             format!(
-                "test-path heuristic `{test_path}` resembles `{related_source_path}`; test relevance is unverified"
+                "{} (`{}` resembles `{}`; test relevance is unverified)",
+                shared_evidence_label(
+                    EvidenceSource::FilenameTestPathHeuristic,
+                    ObservedFact::TestPathNameOverlapObserved,
+                    IssueLink::HeuristicLead,
+                    "",
+                ),
+                bounded_report_text(test_path, 120),
+                bounded_report_text(related_source_path, 120)
             )
         }
     }
 }
 
+fn shared_evidence_label(
+    source: EvidenceSource,
+    fact: ObservedFact,
+    link: IssueLink,
+    detail: &str,
+) -> String {
+    let detail = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(": {detail}")
+    };
+    format!(
+        "source: {}; issue link: {}; observed fact: {}{}",
+        evidence_source_label(source),
+        issue_link_label(link),
+        observed_fact_label(fact),
+        detail
+    )
+}
+
 fn uncertainty_label(uncertainty: planning::PlanUncertainty) -> &'static str {
     use planning::PlanUncertainty;
-    match uncertainty {
-        PlanUncertainty::HeuristicEvidence => "some matching evidence is heuristic",
-        PlanUncertainty::CausalityUnverified => {
-            "syntax/reference evidence does not prove this candidate causes the issue"
-        }
-        PlanUncertainty::AmbiguousCandidates => "multiple or ambiguous candidates were retained",
-        PlanUncertainty::PartialParse => "parse or language coverage is partial",
-        PlanUncertainty::ParseFailed => "parsing failed for this file",
-        PlanUncertainty::NotParsed => "this file was not parsed",
-        PlanUncertainty::InventoryOnly => {
-            "inventory detected this path, but no structural record was produced"
-        }
-        PlanUncertainty::UnsupportedLanguage => {
-            "structural analysis is unsupported for this language"
-        }
+    let shared = match uncertainty {
+        PlanUncertainty::HeuristicEvidence => EvidenceUncertainty::HeuristicEvidence,
+        PlanUncertainty::CausalityUnverified => EvidenceUncertainty::CausalityUnverified,
+        PlanUncertainty::AmbiguousCandidates => EvidenceUncertainty::AmbiguousCandidates,
+        PlanUncertainty::PartialParse => EvidenceUncertainty::PartialParse,
+        PlanUncertainty::ParseFailed => EvidenceUncertainty::ParseFailed,
+        PlanUncertainty::NotParsed => EvidenceUncertainty::NotParsed,
+        PlanUncertainty::InventoryOnly => EvidenceUncertainty::InventoryOnly,
+        PlanUncertainty::UnsupportedLanguage => EvidenceUncertainty::UnsupportedLanguage,
         PlanUncertainty::StructuralCapabilityPartial => {
-            "the language structural analyzer has partial capability"
+            EvidenceUncertainty::StructuralCapabilityPartial
         }
-        PlanUncertainty::UnresolvedRelationship => {
-            "the recorded relationship has no resolved target"
-        }
-        PlanUncertainty::TestRelevanceUnverified => "test relevance has not been established",
-        PlanUncertainty::EvidenceTruncated => "some candidate evidence was truncated",
+        PlanUncertainty::UnresolvedRelationship => EvidenceUncertainty::UnresolvedRelationship,
+        PlanUncertainty::TestRelevanceUnverified => EvidenceUncertainty::TestRelevanceUnverified,
+        PlanUncertainty::EvidenceTruncated => EvidenceUncertainty::EvidenceTruncated,
         PlanUncertainty::IssueTextFieldNotRecorded => {
-            "discovery did not retain whether the reference came from title or body"
+            EvidenceUncertainty::IssueTextFieldNotRecorded
         }
-        PlanUncertainty::NoSupportingEvidence => "no supporting evidence is attached",
-        PlanUncertainty::NoIssueLinkEvidence => {
-            "no direct or heuristic link to the issue is recorded"
-        }
+        PlanUncertainty::NoSupportingEvidence => EvidenceUncertainty::NoSupportingEvidence,
+        PlanUncertainty::NoIssueLinkEvidence => EvidenceUncertainty::NoIssueLinkEvidence,
         PlanUncertainty::TargetAnalysisUnavailable => {
-            "target parse status is unavailable from aggregated structural results"
+            EvidenceUncertainty::TargetAnalysisUnavailable
         }
-    }
+    };
+    evidence_uncertainty_label(shared)
 }
 
 fn structural_assessment_label(assessment: planning::PlanStructuralAssessment) -> &'static str {
@@ -1175,6 +1755,12 @@ fn print_discovery(report: &application::DiscoveryReport) {
         report.analysis.module_index.modules.len(),
         report.analysis.symbols.symbols.len()
     );
+    let structural_index = report.analysis.structural_index();
+    let coverage = crate::analysis::evidence_reporting::build_evidence_coverage(&structural_index);
+    terminal::presentation::section_title("Structural analysis coverage");
+    for line in evidence_coverage_lines(&coverage) {
+        safe_line!("  {line}");
+    }
     if report.opportunities.is_empty() {
         println!();
         safe_line!("No open issues were returned by GitHub.");
@@ -1246,7 +1832,7 @@ fn print_discovery(report: &application::DiscoveryReport) {
                 "   No source location matched the issue text; this is not evidence that the issue lacks a code fix."
             );
         } else {
-            safe_line!("   Possible code locations:");
+            safe_line!("   Legacy Rust discovery matches (heuristic leads):");
             for matched in &opportunity.matches {
                 let symbol = matched
                     .symbol
@@ -1271,6 +1857,54 @@ fn print_discovery(report: &application::DiscoveryReport) {
                     safe_line!("     {evidence}");
                 }
             }
+        }
+        if opportunity.structural_evidence.is_empty() {
+            safe_line!(
+                "   Structural evidence: none recorded; this absence does not count against the issue."
+            );
+        } else {
+            const MAX_STRUCTURAL_RECORDS: usize = 12;
+            safe_line!(
+                "   Structural and explicit evidence (syntax/context, not proof of issue relevance):"
+            );
+            for evidence in opportunity
+                .structural_evidence
+                .iter()
+                .take(MAX_STRUCTURAL_RECORDS)
+            {
+                safe_line!(
+                    "   Candidate: {} [{}]{}",
+                    evidence
+                        .file
+                        .as_deref()
+                        .map(|path| bounded_report_text(path, 160))
+                        .as_deref()
+                        .unwrap_or("<path not established>"),
+                    evidence
+                        .language
+                        .map(|language| language.as_str())
+                        .unwrap_or("language unknown"),
+                    evidence
+                        .declaration_id
+                        .as_ref()
+                        .map(|id| format!(" declaration {}", bounded_report_text(&id.0, 80)))
+                        .unwrap_or_default()
+                );
+                for line in structural_discovery_evidence_lines(evidence) {
+                    safe_line!("     {line}");
+                }
+            }
+            if opportunity.structural_evidence.len() > MAX_STRUCTURAL_RECORDS {
+                safe_line!(
+                    "   {} additional structural evidence record(s) omitted from display.",
+                    opportunity.structural_evidence.len() - MAX_STRUCTURAL_RECORDS
+                );
+            }
+        }
+        if opportunity.structural_evidence_truncated {
+            safe_line!(
+                "   Structural evidence collection reached a configured limit; this list may be incomplete."
+            );
         }
     }
     println!();

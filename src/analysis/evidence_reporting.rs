@@ -19,6 +19,7 @@ pub enum EvidenceSource {
     ExactIssuePathReference,
     ExactIssueIdentifierReference,
     LegacyHeuristicDiscoveryMatch,
+    StructuralFile,
     StructuralDeclaration,
     ExplicitImport,
     ExplicitRelationship,
@@ -32,6 +33,7 @@ pub enum ObservedFact {
     IssueTextNamesPath,
     IssueTextNamesIdentifier,
     LegacyDiscoveryMatchRecorded,
+    StructuralFileRecorded,
     DeclarationRecorded,
     ImportRecorded,
     RelationshipRecorded,
@@ -88,6 +90,8 @@ pub enum EvidenceUncertainty {
     TestRelevanceUnverified,
     TargetAnalysisUnavailable,
     DiagnosticAttributionAmbiguous,
+    NoSupportingEvidence,
+    NoIssueLinkEvidence,
 }
 
 /// A report-facing evidence atom. Its fields keep provenance, observation,
@@ -120,6 +124,84 @@ impl ReportEvidence {
 
     pub fn uncertainties(&self) -> impl Iterator<Item = EvidenceUncertainty> + '_ {
         self.uncertainties.iter().copied()
+    }
+}
+
+/// Stable, plain-language terms shared by discovery and planning reports.
+pub fn evidence_source_label(source: EvidenceSource) -> &'static str {
+    match source {
+        EvidenceSource::ExactIssuePathReference => "exact issue path reference",
+        EvidenceSource::ExactIssueIdentifierReference => "exact issue identifier reference",
+        EvidenceSource::LegacyHeuristicDiscoveryMatch => "legacy heuristic discovery match",
+        EvidenceSource::StructuralFile => "structural file record",
+        EvidenceSource::StructuralDeclaration => "structural declaration",
+        EvidenceSource::ExplicitImport => "explicit import record",
+        EvidenceSource::ExplicitRelationship => "explicit relationship record",
+        EvidenceSource::RustTestGapSignal => "Rust test-gap signal",
+        EvidenceSource::FilenameTestPathHeuristic => "filename-based test-path heuristic",
+        EvidenceSource::StructuralFilenameTokenHeuristic => "structural filename-token heuristic",
+    }
+}
+
+pub fn observed_fact_label(fact: ObservedFact) -> &'static str {
+    match fact {
+        ObservedFact::IssueTextNamesPath => "issue text names a path",
+        ObservedFact::IssueTextNamesIdentifier => "issue text names an identifier",
+        ObservedFact::LegacyDiscoveryMatchRecorded => "legacy discovery match was recorded",
+        ObservedFact::StructuralFileRecorded => "structural file record exists",
+        ObservedFact::DeclarationRecorded => "declaration is present in parsed syntax",
+        ObservedFact::ImportRecorded => "import is present in parsed syntax",
+        ObservedFact::RelationshipRecorded => "relationship is explicitly recorded",
+        ObservedFact::RustTestGapSignalRecorded => "Rust test-gap analyzer emitted a signal",
+        ObservedFact::TestPathNameOverlapObserved => "test-path name overlap was observed",
+        ObservedFact::FilenameTokenOverlapObserved => "filename-token overlap was observed",
+    }
+}
+
+pub fn issue_link_label(link: IssueLink) -> &'static str {
+    match link {
+        IssueLink::ExactTextReference => "exact text reference; relevance unverified",
+        IssueLink::HeuristicLead => "heuristic lead; relevance unverified",
+        IssueLink::RecordedContext => "recorded repository context; issue link unverified",
+        IssueLink::NoLinkEstablished => "no issue link established",
+    }
+}
+
+pub fn evidence_uncertainty_label(uncertainty: EvidenceUncertainty) -> &'static str {
+    match uncertainty {
+        EvidenceUncertainty::HeuristicEvidence => "some matching evidence is heuristic",
+        EvidenceUncertainty::CausalityUnverified => {
+            "syntax or reference evidence does not prove this candidate causes the issue"
+        }
+        EvidenceUncertainty::AmbiguousCandidates => {
+            "multiple or ambiguous candidates were retained"
+        }
+        EvidenceUncertainty::PartialParse => "parse or language coverage is partial",
+        EvidenceUncertainty::ParseFailed => "parsing failed for this file",
+        EvidenceUncertainty::NotParsed => "this file was not parsed",
+        EvidenceUncertainty::InventoryOnly => {
+            "inventory detected this path, but no structural record was produced"
+        }
+        EvidenceUncertainty::UnsupportedLanguage => {
+            "structural analysis is unsupported for this language"
+        }
+        EvidenceUncertainty::StructuralCapabilityPartial => {
+            "the language structural analyzer has partial capability"
+        }
+        EvidenceUncertainty::UnresolvedRelationship => {
+            "the recorded relationship has no resolved target"
+        }
+        EvidenceUncertainty::EvidenceTruncated => "some evidence was omitted by a configured limit",
+        EvidenceUncertainty::IssueTextFieldNotRecorded => {
+            "the issue text field containing the reference was not recorded"
+        }
+        EvidenceUncertainty::TestRelevanceUnverified => "test relevance is unverified",
+        EvidenceUncertainty::TargetAnalysisUnavailable => "target analysis status is unavailable",
+        EvidenceUncertainty::DiagnosticAttributionAmbiguous => {
+            "diagnostic language attribution is ambiguous"
+        }
+        EvidenceUncertainty::NoSupportingEvidence => "no supporting evidence was recorded",
+        EvidenceUncertainty::NoIssueLinkEvidence => "no issue link was established",
     }
 }
 

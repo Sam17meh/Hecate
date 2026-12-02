@@ -3,6 +3,7 @@ use crate::analysis::analyzer::{
 };
 use crate::analysis::architecture::ArchitectureMap;
 use crate::analysis::dependencies::DependencyGraph;
+use crate::analysis::evidence_reporting::{EvidenceCoverageSummary, build_evidence_coverage};
 use crate::analysis::findings::Finding;
 use crate::analysis::import_resolution::ImportResolutionAnalysis;
 use crate::analysis::module_index::ModuleIndex;
@@ -169,17 +170,32 @@ pub fn discover_github_contributions(input: &str) -> Result<DiscoveryReport, Str
     })
 }
 
+#[allow(dead_code)] // Compatibility API for callers that only need serialized plan data.
 pub fn plan_github_issue(input: &str, issue_number: u64) -> Result<ContributionPlan, String> {
     investigate_github_issue(input, issue_number).map(|(_, plan)| plan)
 }
 
+#[allow(dead_code)] // Compatibility API that predates report coverage output.
 pub fn investigate_github_issue(
     input: &str,
     issue_number: u64,
 ) -> Result<(GitHubRepository, ContributionPlan), String> {
+    investigate_github_issue_with_coverage(input, issue_number)
+        .map(|(repository, plan, _coverage)| (repository, plan))
+}
+
+/// Returns the same repository and plan as `investigate_github_issue`, plus a
+/// borrowed-index coverage snapshot for report rendering. Coverage is computed
+/// from the analysis already produced for the issue investigation.
+pub fn investigate_github_issue_with_coverage(
+    input: &str,
+    issue_number: u64,
+) -> Result<(GitHubRepository, ContributionPlan, EvidenceCoverageSummary), String> {
     let report = discover_github_contributions(input)?;
     let plan = plan_discovered_issue(&report, issue_number)?;
-    Ok((report.github_repository, plan))
+    let structural_index = report.analysis.structural_index();
+    let coverage = build_evidence_coverage(&structural_index);
+    Ok((report.github_repository, plan, coverage))
 }
 
 #[cfg(test)]
