@@ -1,6 +1,7 @@
 pub mod analyzer;
 pub mod architecture;
 pub mod dependencies;
+pub mod evidence_reporting;
 pub mod findings;
 pub mod import_resolution;
 pub mod imports;
