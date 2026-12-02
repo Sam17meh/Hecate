@@ -3,7 +3,7 @@
 //! The index stores positions into borrowed structural records. It does not
 //! copy syntax facts, read files, or resolve relationships. Analyzer
 //! capability and each file's parse status remain separate coverage facts.
-#![allow(dead_code)] // Public foundation API is intentionally not wired downstream yet.
+#![allow(dead_code)] // The query API is broader than its current report consumers.
 
 use super::analyzer::{AnalyzerCapabilities, LanguageId, capabilities_for};
 use super::structural::{
@@ -362,6 +362,19 @@ impl<'a> StructuralIndex<'a> {
             repository_exclusions_without_language: self
                 .inventory
                 .map(|inventory| inventory.excluded_paths.iter().collect())
+                .unwrap_or_default(),
+            inventory_file_exclusions_without_language: self
+                .inventory
+                .map(|inventory| {
+                    inventory
+                        .files
+                        .iter()
+                        .filter(|record| {
+                            record.exclusion.is_some()
+                                && !matches!(&record.language, LanguageDetection::Detected(_))
+                        })
+                        .collect()
+                })
                 .unwrap_or_default(),
         }
     }
@@ -879,6 +892,9 @@ pub struct LanguageCoverage<'a> {
     /// Inventory exclusions without language evidence cannot be attributed to
     /// this language and are returned separately.
     pub repository_exclusions_without_language: Vec<&'a ExcludedPath>,
+    /// Excluded inventory files whose language remains ambiguous, unverified,
+    /// or unknown. These are shared repository-level counts, not per-language.
+    pub inventory_file_exclusions_without_language: Vec<&'a FileInventoryRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

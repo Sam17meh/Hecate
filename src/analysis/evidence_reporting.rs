@@ -2,7 +2,7 @@
 //!
 //! These types describe evidence provenance and analysis limits. They do not
 //! decide whether an issue is valid or whether a candidate is semantically relevant.
-#![allow(dead_code)] // Shared report foundation consumed by the next reporting integration.
+#![allow(dead_code)] // Some shared report fields serve consumers added in later steps.
 
 use super::analyzer::{AnalyzerCapabilities, CapabilityStatus, LanguageId};
 use super::structural::ParseStatus;
@@ -237,9 +237,9 @@ pub struct LanguageCoverageSummary {
     pub ambiguous_language_candidates: usize,
     pub unverified_language_candidates: usize,
     pub excluded_files: usize,
-    /// Structural paths that have no inventory record. They are not included in
-    /// any inventory parse count.
-    pub structural_files_without_inventory: usize,
+    /// Structural paths for which inventory supplies no candidate record for
+    /// this language. These are not included in inventory parse counts.
+    pub structural_files_without_inventory_language_candidate: usize,
     /// Duplicate structural file records for a single language/path; not counted
     /// as a successful parse because the summary cannot choose between records.
     pub duplicate_structural_paths: usize,
@@ -277,6 +277,7 @@ pub struct EvidenceCoverageSummary {
     pub structural_capabilities: CapabilityCounts,
     pub repository_intelligence_capabilities: CapabilityCounts,
     pub diagnostics: DiagnosticCounts,
+    /// Excluded inventory paths and files whose language is not established.
     pub repository_exclusions_without_language: usize,
     pub unattributed_exclusion_examples: Vec<UnattributedExclusionSummary>,
     pub traversal_warning_count: usize,
@@ -327,18 +328,32 @@ pub fn build_evidence_coverage(index: &StructuralIndex<'_>) -> EvidenceCoverageS
         );
         if !repository_context_read {
             inventory_available = coverage.inventory_available;
-            repository_exclusions_without_language =
-                coverage.repository_exclusions_without_language.len();
+            repository_exclusions_without_language = coverage
+                .repository_exclusions_without_language
+                .len()
+                .saturating_add(coverage.inventory_file_exclusions_without_language.len());
             details_truncated |= repository_exclusions_without_language > MAX_COVERAGE_DETAILS;
             unattributed_exclusion_examples = coverage
                 .repository_exclusions_without_language
                 .iter()
-                .take(MAX_COVERAGE_DETAILS)
                 .map(|excluded| UnattributedExclusionSummary {
                     path: excluded.path.clone(),
                     is_directory: excluded.is_directory,
                     reason: excluded.reason,
                 })
+                .chain(
+                    coverage
+                        .inventory_file_exclusions_without_language
+                        .iter()
+                        .filter_map(|record| {
+                            record.exclusion.map(|reason| UnattributedExclusionSummary {
+                                path: record.path.clone(),
+                                is_directory: false,
+                                reason,
+                            })
+                        }),
+                )
+                .take(MAX_COVERAGE_DETAILS)
                 .collect();
             traversal_warning_count = coverage.inventory_traversal_warnings.len();
             details_truncated |= traversal_warning_count > MAX_COVERAGE_DETAILS;
@@ -387,7 +402,7 @@ fn summarize_language(coverage: &LanguageCoverage<'_>) -> LanguageCoverageSummar
         ambiguous_language_candidates: 0,
         unverified_language_candidates: 0,
         excluded_files: 0,
-        structural_files_without_inventory: 0,
+        structural_files_without_inventory_language_candidate: 0,
         duplicate_structural_paths: 0,
         attributed_diagnostics: coverage.diagnostics.len(),
         ambiguous_diagnostics: coverage.ambiguous_diagnostics.len(),
@@ -396,7 +411,7 @@ fn summarize_language(coverage: &LanguageCoverage<'_>) -> LanguageCoverageSummar
     for file in &coverage.files {
         if file.inventory_records.is_empty() {
             if !file.structural_files.is_empty() {
-                summary.structural_files_without_inventory += 1;
+                summary.structural_files_without_inventory_language_candidate += 1;
             }
             continue;
         }
@@ -419,15 +434,16 @@ fn summarize_language(coverage: &LanguageCoverage<'_>) -> LanguageCoverageSummar
         if unverified {
             summary.unverified_language_candidates += 1;
         }
-        if excluded {
-            summary.excluded_files += 1;
-        }
-
         let language_established = file
             .inventory_records
             .iter()
             .all(|record| record.language == LanguageDetection::Detected(language));
-        if !language_established || ambiguous || unverified || excluded {
+        if !language_established || ambiguous || unverified {
+            continue;
+        }
+
+        if excluded {
+            summary.excluded_files += 1;
             continue;
         }
 
@@ -670,6 +686,7 @@ mod tests {
         assert_eq!(c.ambiguous_language_candidates, 1);
         assert_eq!(c.unverified_language_candidates, 1);
         assert_eq!(c.complete_parse_files, 0);
+        assert_eq!(c.structural_files_without_inventory_language_candidate, 0);
         let java = summary
             .languages
             .iter()
@@ -701,6 +718,77 @@ mod tests {
         assert_eq!(summary.diagnostics.unassociated, 1);
         assert!(summary.structural_capabilities.partial > 0);
         assert!(summary.structural_capabilities.unsupported > 0);
+    }
+
+    #[test]
+    fn excluded_files_without_established_language_stay_at_repository_level() {
+        let structural = StructuralAnalysis {
+            files: vec![
+                structural_file(LanguageId::C, "src/ambiguous.h", ParseStatus::Complete),
+                structural_file(LanguageId::Cpp, "src/ambiguous.h", ParseStatus::Complete),
+                structural_file(LanguageId::C, "src/unverified.c", ParseStatus::Complete),
+            ],
+            ..StructuralAnalysis::default()
+        };
+        let inventory = RepositoryInventory {
+            files: vec![
+                inventory_record(
+                    "src/ambiguous.h",
+                    LanguageDetection::Ambiguous(vec![LanguageId::C, LanguageId::Cpp]),
+                    Some(ExclusionReason::BinaryFile),
+                ),
+                inventory_record(
+                    "src/unverified.c",
+                    LanguageDetection::Unverified(vec![LanguageId::C]),
+                    Some(ExclusionReason::ContentInspectionLimit),
+                ),
+                inventory_record(
+                    "src/unknown.bin",
+                    LanguageDetection::Unknown,
+                    Some(ExclusionReason::UnreadableFile),
+                ),
+                inventory_record(
+                    "src/excluded.rs",
+                    LanguageDetection::Detected(LanguageId::Rust),
+                    Some(ExclusionReason::BuildOutput),
+                ),
+            ],
+            excluded_paths: vec![ExcludedPath {
+                path: "vendor".into(),
+                is_directory: true,
+                reason: ExclusionReason::DependencyVendor,
+            }],
+            ..RepositoryInventory::default()
+        };
+        let index = StructuralIndex::with_inventory(&structural, &inventory);
+        let summary = build_evidence_coverage(&index);
+        let coverage = |language| {
+            summary
+                .languages
+                .iter()
+                .find(|item| item.language == language)
+                .unwrap()
+        };
+
+        assert_eq!(coverage(LanguageId::C).ambiguous_language_candidates, 1);
+        assert_eq!(coverage(LanguageId::C).unverified_language_candidates, 1);
+        assert_eq!(coverage(LanguageId::C).excluded_files, 0);
+        assert_eq!(coverage(LanguageId::C).complete_parse_files, 0);
+        assert_eq!(coverage(LanguageId::Cpp).ambiguous_language_candidates, 1);
+        assert_eq!(coverage(LanguageId::Cpp).excluded_files, 0);
+        assert_eq!(coverage(LanguageId::Cpp).complete_parse_files, 0);
+        assert_eq!(coverage(LanguageId::Rust).excluded_files, 1);
+        assert_eq!(summary.repository_exclusions_without_language, 4);
+        let unattributed_paths: BTreeSet<_> = summary
+            .unattributed_exclusion_examples
+            .iter()
+            .map(|example| example.path.as_str())
+            .collect();
+        assert_eq!(unattributed_paths.len(), 4);
+        assert!(unattributed_paths.contains("src/ambiguous.h"));
+        assert!(unattributed_paths.contains("src/unverified.c"));
+        assert!(unattributed_paths.contains("src/unknown.bin"));
+        assert!(unattributed_paths.contains("vendor"));
     }
 
     #[test]
@@ -746,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn structural_records_without_inventory_are_not_counted_as_inventory_parses() {
+    fn structural_records_without_inventory_language_candidates_are_not_inventory_parses() {
         let structural = StructuralAnalysis {
             files: vec![structural_file(
                 LanguageId::Rust,
@@ -764,6 +852,31 @@ mod tests {
             .unwrap();
         assert!(!rust.inventory_available);
         assert_eq!(rust.complete_parse_files, 0);
-        assert_eq!(rust.structural_files_without_inventory, 1);
+        assert_eq!(
+            rust.structural_files_without_inventory_language_candidate,
+            1
+        );
+
+        let inventory = RepositoryInventory {
+            files: vec![inventory_record(
+                "src/lib.rs",
+                LanguageDetection::Detected(LanguageId::Python),
+                None,
+            )],
+            ..RepositoryInventory::default()
+        };
+        let index = StructuralIndex::with_inventory(&structural, &inventory);
+        let summary = build_evidence_coverage(&index);
+        let rust = summary
+            .languages
+            .iter()
+            .find(|item| item.language == LanguageId::Rust)
+            .unwrap();
+        assert!(rust.inventory_available);
+        assert_eq!(rust.complete_parse_files, 0);
+        assert_eq!(
+            rust.structural_files_without_inventory_language_candidate,
+            1
+        );
     }
 }

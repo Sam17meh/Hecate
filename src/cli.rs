@@ -867,7 +867,7 @@ fn evidence_coverage_lines(summary: &EvidenceCoverageSummary) -> Vec<String> {
     )];
     for language in summary.languages.iter().take(MAX_LANGUAGES) {
         lines.push(format!(
-            "{} — structural {:?}; repository intelligence {:?}; parse complete {}, partial {}, failed {}, not parsed {}; inventory-only {}; ambiguous {}, unverified {}, excluded {}; structural records without inventory {}; diagnostics attributed {}, ambiguous {}.",
+            "{} — structural {:?}; repository intelligence {:?}; parse complete {}, partial {}, failed {}, not parsed {}; inventory-only {}; ambiguous {}, unverified {}, excluded {}; structural files without an inventory language candidate {}; diagnostics attributed {}, ambiguous {}.",
             language.language.as_str(),
             language.capabilities.structural,
             language.capabilities.repository_intelligence,
@@ -879,7 +879,7 @@ fn evidence_coverage_lines(summary: &EvidenceCoverageSummary) -> Vec<String> {
             language.ambiguous_language_candidates,
             language.unverified_language_candidates,
             language.excluded_files,
-            language.structural_files_without_inventory,
+            language.structural_files_without_inventory_language_candidate,
             language.attributed_diagnostics,
             language.ambiguous_diagnostics
         ));
