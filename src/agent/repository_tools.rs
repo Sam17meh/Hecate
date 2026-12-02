@@ -1504,6 +1504,12 @@ mod tests {
                 validation_commands: vec!["cargo test".into()],
                 risks_and_assumptions: vec!["Heuristic".into()],
                 unresolved_questions: vec![],
+                change_justifications: vec![],
+                change_justifications_truncated: false,
+                change_justifications_truncation_reasons: Some(vec![]),
+                change_justification_format: Some(
+                    crate::planning::PlanChangeJustificationFormat::TruncationReasonsV1,
+                ),
             };
             let workspace_root = base.join("workspaces");
             let preview = preview_workspace_for_tests(&repository, 7, &workspace_root).unwrap();

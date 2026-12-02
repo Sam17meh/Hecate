@@ -11,16 +11,22 @@ use crate::inspection::RepositoryInfo;
 
 /// Stable identifiers for the language catalog. Identifiers do not imply that
 /// HECATE currently detects or analyzes each language.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum LanguageId {
     Rust,
     C,
     Cpp,
     Java,
     Python,
+    #[serde(rename = "javascript")]
     JavaScript,
+    #[serde(rename = "typescript")]
     TypeScript,
     Go,
+    #[serde(rename = "csharp")]
     CSharp,
     Php,
     Ruby,

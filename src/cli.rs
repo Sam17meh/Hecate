@@ -128,6 +128,92 @@ mod startup_tests {
     }
 }
 
+#[cfg(test)]
+mod change_justification_tests {
+    use super::*;
+
+    #[test]
+    fn renders_additive_candidate_map_with_provenance_and_uncertainty() {
+        let candidate = planning::ChangeJustification {
+            path: Some("pkg/cache.py".into()),
+            language: Some(crate::analysis::analyzer::LanguageId::Python),
+            declaration_id: Some("decl:cache".into()),
+            symbol_id: Some("sym:cache".into()),
+            symbol_name: None,
+            relationship_target_id: None,
+            line: None,
+            source_range: Some(planning::PlanSourceRange {
+                start_line: 3,
+                start_column: Some(0),
+                start_byte: Some(20),
+                end_line: 6,
+                end_column: Some(1),
+                end_byte: Some(70),
+                precision: planning::PlanRangePrecision::Exact,
+            }),
+            roles: vec![planning::ChangeCandidateRole::StructuralDeclaration],
+            evidence: vec![
+                planning::ChangeEvidence::IssueReference {
+                    reference: planning::IssueReferenceKind::ExactIdentifier,
+                    detail: "refresh_cache".into(),
+                },
+                planning::ChangeEvidence::Structural {
+                    assessment: planning::PlanStructuralAssessment::Partial,
+                    parse_status: Some(planning::PlanParseStatus::Partial),
+                    capability: Some(planning::PlanCapabilityStatus::Supported),
+                    declaration_id: Some("decl:cache".into()),
+                    symbol_id: Some("sym:cache".into()),
+                    basis: vec![planning::PlanStructuralBasis::ExactIdentifierReference],
+                    ambiguous_candidates: vec![],
+                },
+            ],
+            support: planning::CandidateSupport::DirectIssueReference,
+            uncertainties: vec![
+                planning::PlanUncertainty::PartialParse,
+                planning::PlanUncertainty::IssueTextFieldNotRecorded,
+            ],
+            evidence_truncated: false,
+        };
+        let lines = change_justification_lines(&[candidate], false).join("\n");
+        assert!(lines.contains("Change") == false); // The caller supplies the section title.
+        assert!(lines.contains("pkg/cache.py [python]"));
+        assert!(lines.contains("direct issue reference; relevance remains unverified"));
+        assert!(lines.contains("partial"));
+        assert!(lines.contains("title/body source was not recorded"));
+        assert!(lines.contains("do not establish issue causality"));
+        assert!(
+            serde_json::to_string(&crate::analysis::analyzer::LanguageId::Python)
+                .unwrap()
+                .contains("python")
+        );
+    }
+
+    #[test]
+    fn renders_heuristic_support_as_a_lead_instead_of_a_required_change() {
+        let candidate = planning::ChangeJustification {
+            path: Some("web/cache.js".into()),
+            language: Some(crate::analysis::analyzer::LanguageId::JavaScript),
+            declaration_id: None,
+            symbol_id: None,
+            symbol_name: None,
+            relationship_target_id: None,
+            line: None,
+            source_range: None,
+            roles: vec![planning::ChangeCandidateRole::StructuralFile],
+            evidence: vec![planning::ChangeEvidence::FilenameHeuristic {
+                detail: "cache".into(),
+            }],
+            support: planning::CandidateSupport::Heuristic,
+            uncertainties: vec![planning::PlanUncertainty::HeuristicEvidence],
+            evidence_truncated: false,
+        };
+        let lines = change_justification_lines(&[candidate], false).join("\n");
+        assert!(lines.contains("heuristic lead; investigate"));
+        assert!(lines.contains("heuristic only"));
+        assert!(!lines.contains("must change"));
+    }
+}
+
 fn prepare_workspace(
     repository_input: &str,
     issue_number: u64,
@@ -454,10 +540,275 @@ fn print_plan(plan: &planning::ContributionPlan) {
     for question in &plan.unresolved_questions {
         safe_line!("  - {question}");
     }
+    terminal::presentation::section_title(
+        "Change justification map (candidate leads, not required edits)",
+    );
+    for line in change_justification_lines(
+        &plan.change_justifications,
+        plan.change_justifications_truncated,
+    ) {
+        safe_line!("  {line}");
+    }
     println!();
     safe_line!(
         "This is a heuristic investigation plan, not a confirmed diagnosis or code change. Review it and select/approve any future implementation yourself."
     );
+}
+
+fn change_justification_lines(
+    entries: &[planning::ChangeJustification],
+    truncated: bool,
+) -> Vec<String> {
+    const MAX_RENDERED_CANDIDATES: usize = 40;
+    const MAX_RENDERED_EVIDENCE_PER_CANDIDATE: usize = 8;
+    let mut lines = Vec::new();
+    if entries.is_empty() {
+        lines.push(
+            "No separate change candidate was supported by available discovery evidence.".into(),
+        );
+    }
+    for entry in entries.iter().take(MAX_RENDERED_CANDIDATES) {
+        let path = entry.path.as_deref().unwrap_or("<path not established>");
+        let language = entry
+            .language
+            .map(|language| language.as_str())
+            .unwrap_or("language unknown");
+        lines.push(format!(
+            "Candidate: {path} [{language}] — {}",
+            candidate_support_label(entry.support)
+        ));
+        if let Some(id) = &entry.declaration_id {
+            lines.push(format!("Declaration ID: {id}"));
+        }
+        if let Some(id) = &entry.symbol_id {
+            lines.push(format!("Symbol ID: {id}"));
+        }
+        if let Some(name) = &entry.symbol_name {
+            lines.push(format!("Symbol name: {name}"));
+        }
+        if let Some(range) = &entry.source_range {
+            lines.push(format!(
+                "Source range: lines {}–{} ({:?} precision)",
+                range.start_line, range.end_line, range.precision
+            ));
+        } else if let Some(line) = entry.line {
+            lines.push(format!("Source line: {line}"));
+        }
+        if !entry.roles.is_empty() {
+            let roles = entry
+                .roles
+                .iter()
+                .map(|role| match role {
+                    planning::ChangeCandidateRole::DiscoveryMatch => "legacy discovery match",
+                    planning::ChangeCandidateRole::StructuralFile => "structural file candidate",
+                    planning::ChangeCandidateRole::StructuralDeclaration => {
+                        "structural declaration candidate"
+                    }
+                    planning::ChangeCandidateRole::ExplicitRelationshipCandidate => {
+                        "explicit relationship candidate"
+                    }
+                    planning::ChangeCandidateRole::TestPathCandidate => "test path candidate",
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!("Candidate role: {roles}"));
+        }
+        for evidence in entry
+            .evidence
+            .iter()
+            .take(MAX_RENDERED_EVIDENCE_PER_CANDIDATE)
+        {
+            lines.push(format!("Evidence: {}", change_evidence_label(evidence)));
+        }
+        if entry.evidence.len() > MAX_RENDERED_EVIDENCE_PER_CANDIDATE {
+            lines.push(format!(
+                "{} additional evidence item(s) are retained in the plan data.",
+                entry.evidence.len() - MAX_RENDERED_EVIDENCE_PER_CANDIDATE
+            ));
+        }
+        for uncertainty in &entry.uncertainties {
+            lines.push(format!("Uncertainty: {}", uncertainty_label(*uncertainty)));
+        }
+        if entry.evidence_truncated {
+            lines.push("Some evidence for this candidate was truncated.".into());
+        }
+    }
+    if entries.len() > MAX_RENDERED_CANDIDATES {
+        lines.push(format!(
+            "Showing {} of {} candidates; the full bounded map is retained in the serialized plan.",
+            MAX_RENDERED_CANDIDATES,
+            entries.len()
+        ));
+    }
+    if truncated {
+        lines.push("Candidate or evidence collection reached a configured limit.".into());
+    }
+    lines.push("These records explain candidate provenance; they do not establish issue causality, necessity, or maintainer acceptance.".into());
+    lines
+}
+
+fn candidate_support_label(support: planning::CandidateSupport) -> &'static str {
+    match support {
+        planning::CandidateSupport::DirectIssueReference => {
+            "direct issue reference; relevance remains unverified"
+        }
+        planning::CandidateSupport::ExplicitRelationshipContext => {
+            "explicit recorded context; semantic relevance remains unverified"
+        }
+        planning::CandidateSupport::Heuristic => {
+            "heuristic lead; investigate before treating as in scope"
+        }
+        planning::CandidateSupport::Insufficient => {
+            "insufficient evidence; human investigation required"
+        }
+    }
+}
+
+fn change_evidence_label(evidence: &planning::ChangeEvidence) -> String {
+    use planning::ChangeEvidence;
+    match evidence {
+        ChangeEvidence::IssueReference { reference, detail } => match reference {
+            planning::IssueReferenceKind::ExactPath => {
+                format!("issue text names path `{detail}` (title/body source was not recorded)")
+            }
+            planning::IssueReferenceKind::ExactIdentifier => format!(
+                "issue text names identifier `{detail}` (title/body source was not recorded)"
+            ),
+        },
+        ChangeEvidence::DiscoveryMatch {
+            legacy_relevance,
+            detail,
+        } => format!("legacy Rust discovery heuristic (relevance {legacy_relevance}): {detail}"),
+        ChangeEvidence::FilenameHeuristic { detail } => {
+            format!("filename-token overlap `{detail}`; heuristic only")
+        }
+        ChangeEvidence::Structural {
+            assessment,
+            parse_status,
+            capability,
+            basis,
+            ambiguous_candidates,
+            ..
+        } => {
+            format!(
+                "structural syntax record ({}, parse {parse_status:?}, structural capability {capability:?}, basis {basis:?}, ambiguous candidates {})",
+                structural_assessment_label(*assessment),
+                ambiguous_candidates.len()
+            )
+        }
+        ChangeEvidence::ExplicitImport {
+            spelling,
+            kind,
+            resolution,
+            target_path,
+            target_symbol,
+            target_analysis,
+        } => {
+            format!(
+                "recorded {kind:?} `{spelling}` with {resolution:?} status, target file {target_path:?}, target symbol {target_symbol:?}, target analysis {}; not independently resolved here",
+                target_analysis_label(*target_analysis)
+            )
+        }
+        ChangeEvidence::ExplicitRelationship {
+            kind,
+            source_id,
+            target_id,
+            target_candidates,
+            target_path,
+            resolution,
+            target_analysis,
+            ..
+        } => {
+            format!(
+                "recorded {kind:?} relationship from `{source_id}`: {resolution:?}, target {target_id:?}, candidates {}, path {target_path:?}, target analysis {}",
+                target_candidates.len(),
+                target_analysis_label(*target_analysis)
+            )
+        }
+        ChangeEvidence::RustTestGapSignal {
+            symbol,
+            line,
+            explanation,
+        } => {
+            format!(
+                "Rust test-gap analyzer signal for `{symbol}` at line {line}: {explanation}; partial analysis, not proof of missing coverage"
+            )
+        }
+        ChangeEvidence::TestPathHeuristic {
+            test_path,
+            related_source_path,
+        } => {
+            format!(
+                "test-path heuristic `{test_path}` resembles `{related_source_path}`; test relevance is unverified"
+            )
+        }
+    }
+}
+
+fn uncertainty_label(uncertainty: planning::PlanUncertainty) -> &'static str {
+    use planning::PlanUncertainty;
+    match uncertainty {
+        PlanUncertainty::HeuristicEvidence => "some matching evidence is heuristic",
+        PlanUncertainty::CausalityUnverified => {
+            "syntax/reference evidence does not prove this candidate causes the issue"
+        }
+        PlanUncertainty::AmbiguousCandidates => "multiple or ambiguous candidates were retained",
+        PlanUncertainty::PartialParse => "parse or language coverage is partial",
+        PlanUncertainty::ParseFailed => "parsing failed for this file",
+        PlanUncertainty::NotParsed => "this file was not parsed",
+        PlanUncertainty::InventoryOnly => {
+            "inventory detected this path, but no structural record was produced"
+        }
+        PlanUncertainty::UnsupportedLanguage => {
+            "structural analysis is unsupported for this language"
+        }
+        PlanUncertainty::StructuralCapabilityPartial => {
+            "the language structural analyzer has partial capability"
+        }
+        PlanUncertainty::UnresolvedRelationship => {
+            "the recorded relationship has no resolved target"
+        }
+        PlanUncertainty::TestRelevanceUnverified => "test relevance has not been established",
+        PlanUncertainty::EvidenceTruncated => "some candidate evidence was truncated",
+        PlanUncertainty::IssueTextFieldNotRecorded => {
+            "discovery did not retain whether the reference came from title or body"
+        }
+        PlanUncertainty::NoSupportingEvidence => "no supporting evidence is attached",
+        PlanUncertainty::NoIssueLinkEvidence => {
+            "no direct or heuristic link to the issue is recorded"
+        }
+        PlanUncertainty::TargetAnalysisUnavailable => {
+            "target parse status is unavailable from aggregated structural results"
+        }
+    }
+}
+
+fn structural_assessment_label(assessment: planning::PlanStructuralAssessment) -> &'static str {
+    match assessment {
+        planning::PlanStructuralAssessment::CompleteParse => {
+            "parse completed; no exact issue reference implied"
+        }
+        planning::PlanStructuralAssessment::ExactReference => {
+            "exact issue text reference; relevance remains unverified"
+        }
+        planning::PlanStructuralAssessment::Heuristic => "heuristic structural candidate",
+        planning::PlanStructuralAssessment::Ambiguous => "ambiguous structural candidates",
+        planning::PlanStructuralAssessment::Partial => "partial structural analysis",
+        planning::PlanStructuralAssessment::ParseFailed => "parse failed",
+        planning::PlanStructuralAssessment::NotParsed => "not parsed",
+        planning::PlanStructuralAssessment::InventoryOnly => "inventory only",
+        planning::PlanStructuralAssessment::Unsupported => "structural analysis unsupported",
+    }
+}
+
+fn target_analysis_label(analysis: planning::PlanTargetAnalysis) -> String {
+    match analysis {
+        planning::PlanTargetAnalysis::Unknown => "unknown".to_string(),
+        planning::PlanTargetAnalysis::Known {
+            parse_status,
+            capability,
+        } => format!("parse {parse_status:?}, capability {capability:?}"),
+    }
 }
 
 fn print_analysis(

@@ -334,6 +334,12 @@ mod tests {
                 validation_commands: vec![],
                 risks_and_assumptions: vec![],
                 unresolved_questions: vec![],
+                change_justifications: vec![],
+                change_justifications_truncated: false,
+                change_justifications_truncation_reasons: Some(vec![]),
+                change_justification_format: Some(
+                    crate::planning::PlanChangeJustificationFormat::TruncationReasonsV1,
+                ),
             };
             let preview =
                 preview_workspace_for_tests(&repository, 5, &root.join("workspaces")).unwrap();

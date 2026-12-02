@@ -1386,7 +1386,14 @@ mod tests {
                     .output()
                     .unwrap()
             };
-            assert!(git(&["init", "--initial-branch=main"]).status.success());
+            let init = git(&["init", "--initial-branch=main"]);
+            assert!(
+                init.status.success(),
+                "git init failed (status: {:?})\nstdout:\n{}\nstderr:\n{}",
+                init.status,
+                String::from_utf8_lossy(&init.stdout),
+                String::from_utf8_lossy(&init.stderr)
+            );
             assert!(git(&["add", "."]).status.success());
             assert!(git(&["commit", "-m", "initial"]).status.success());
             let commit = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
@@ -1418,6 +1425,12 @@ mod tests {
                 validation_commands: vec![],
                 risks_and_assumptions: vec![],
                 unresolved_questions: vec![],
+                change_justifications: vec![],
+                change_justifications_truncated: false,
+                change_justifications_truncation_reasons: Some(vec![]),
+                change_justification_format: Some(
+                    crate::planning::PlanChangeJustificationFormat::TruncationReasonsV1,
+                ),
             };
             let preview = preview_workspace_for_tests(&repo, 1, &root.join("workspaces")).unwrap();
             let prepared = create_workspace_from_source_for_tests(

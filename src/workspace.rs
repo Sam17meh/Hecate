@@ -76,6 +76,12 @@ pub struct StoredContributionPlan {
     pub plan: ContributionPlan,
 }
 
+#[derive(Serialize)]
+struct StoredContributionPlanRef<'a> {
+    schema_version: u32,
+    plan: &'a ContributionPlan,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct WorkspaceManifest {
     schema_version: u32,
@@ -498,13 +504,53 @@ pub fn save_plan(path: &Path, plan: &ContributionPlan) -> Result<(), String> {
 }
 
 fn encode_plan(plan: &ContributionPlan) -> Result<Vec<u8>, String> {
+    if plan.change_justification_format
+        != Some(crate::planning::PlanChangeJustificationFormat::TruncationReasonsV1)
+    {
+        return Err("Newly encoded plans must use current change-justification metadata".into());
+    }
     validate_plan(plan)?;
-    let stored = StoredContributionPlan {
+    let stored = StoredContributionPlanRef {
         schema_version: PLAN_SCHEMA_VERSION,
-        plan: plan.clone(),
+        plan,
     };
-    serde_json::to_vec_pretty(&stored)
-        .map_err(|error| format!("Could not serialize contribution plan: {error}"))
+    let mut writer = LimitedPlanWriter {
+        bytes: Vec::with_capacity(64 * 1024),
+        limit: MAX_PLAN_METADATA_BYTES as usize,
+        exceeded: false,
+    };
+    if let Err(error) = serde_json::to_writer(&mut writer, &stored) {
+        if writer.exceeded {
+            return Err("Serialized contribution plan exceeds the 2 MiB metadata limit".into());
+        }
+        return Err(format!("Could not serialize contribution plan: {error}"));
+    }
+    Ok(writer.bytes)
+}
+
+struct LimitedPlanWriter {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl Write for LimitedPlanWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.limit.saturating_sub(self.bytes.len());
+        if bytes.len() > remaining {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "contribution plan size limit exceeded",
+            ));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -530,6 +576,9 @@ pub fn load_plan(path: &Path) -> Result<ContributionPlan, String> {
 }
 
 fn decode_plan(content: &[u8]) -> Result<ContributionPlan, String> {
+    if content.len() as u64 > MAX_PLAN_METADATA_BYTES {
+        return Err("Stored contribution plan exceeds the 2 MiB metadata limit".into());
+    }
     let stored: StoredContributionPlan = serde_json::from_slice(content)
         .map_err(|error| format!("Could not decode stored contribution plan: {error}"))?;
     if stored.schema_version != PLAN_SCHEMA_VERSION {
@@ -1148,6 +1197,48 @@ fn validate_plan(plan: &ContributionPlan) -> Result<(), String> {
     if !valid_component(&owner) || !valid_component(&name) {
         return Err("Stored plan has an invalid GitHub repository URL".to_string());
     }
+    if plan.change_justifications.len() > crate::planning::MAX_CHANGE_JUSTIFICATIONS {
+        return Err("Stored plan exceeds the change-justification candidate limit".into());
+    }
+    match plan.change_justification_format {
+        Some(crate::planning::PlanChangeJustificationFormat::TruncationReasonsV1) => {
+            let reasons = plan
+                .change_justifications_truncation_reasons
+                .as_ref()
+                .ok_or_else(|| {
+                    "Current change-justification metadata is missing truncation reasons"
+                        .to_string()
+                })?;
+            let unique: std::collections::BTreeSet<_> = reasons.iter().copied().collect();
+            if reasons.len() > 4
+                || unique.len() != reasons.len()
+                || plan.change_justifications_truncated != !reasons.is_empty()
+                || (unique.contains(&crate::planning::PlanTruncationReason::CandidateLimit)
+                    && plan.change_justifications.len()
+                        != crate::planning::MAX_CHANGE_JUSTIFICATIONS)
+            {
+                return Err(
+                    "Stored plan has inconsistent change-justification truncation metadata".into(),
+                );
+            }
+        }
+        None => {
+            if plan.change_justifications_truncation_reasons.is_some() {
+                return Err(
+                    "Legacy plan contains truncation reasons without a current-format marker"
+                        .into(),
+                );
+            }
+        }
+    }
+    if plan.change_justifications_truncated && plan.change_justifications.is_empty() {
+        return Err(
+            "Stored plan claims change-justification truncation without retained evidence".into(),
+        );
+    }
+    for candidate in &plan.change_justifications {
+        crate::planning::validate_change_justification(candidate)?;
+    }
     Ok(())
 }
 
@@ -1372,6 +1463,77 @@ mod tests {
             validation_commands: vec!["cargo test".into()],
             risks_and_assumptions: vec!["This is a hypothesis".into()],
             unresolved_questions: vec!["What is expected?".into()],
+            change_justifications: vec![],
+            change_justifications_truncated: false,
+            change_justifications_truncation_reasons: Some(vec![]),
+            change_justification_format: Some(
+                crate::planning::PlanChangeJustificationFormat::TruncationReasonsV1,
+            ),
+        }
+    }
+
+    fn heuristic_candidate(path: &str) -> crate::planning::ChangeJustification {
+        crate::planning::ChangeJustification {
+            path: Some(path.into()),
+            language: Some(crate::analysis::analyzer::LanguageId::Rust),
+            declaration_id: None,
+            symbol_id: None,
+            symbol_name: None,
+            relationship_target_id: None,
+            line: None,
+            source_range: None,
+            roles: vec![crate::planning::ChangeCandidateRole::StructuralFile],
+            evidence: vec![crate::planning::ChangeEvidence::FilenameHeuristic {
+                detail: "cache".into(),
+            }],
+            support: crate::planning::CandidateSupport::Heuristic,
+            uncertainties: vec![crate::planning::PlanUncertainty::HeuristicEvidence],
+            evidence_truncated: false,
+        }
+    }
+
+    fn explicit_relationship(
+        target_id: Option<&str>,
+        target_declaration_id: Option<&str>,
+        target_candidates: &[&str],
+        target_path: Option<&str>,
+        resolution: crate::planning::PlanRelationshipResolution,
+        target_analysis: crate::planning::PlanTargetAnalysis,
+    ) -> crate::planning::ChangeEvidence {
+        crate::planning::ChangeEvidence::ExplicitRelationship {
+            kind: crate::planning::PlanRelationshipKind::ImportTarget,
+            source_id: "source:1".into(),
+            target_id: target_id.map(str::to_owned),
+            target_declaration_id: target_declaration_id.map(str::to_owned),
+            target_candidates: target_candidates.iter().map(|id| (*id).into()).collect(),
+            target_path: target_path.map(str::to_owned),
+            resolution,
+            target_analysis,
+            details: crate::planning::PlanRelationshipDetails::RustImport,
+        }
+    }
+
+    fn relationship_candidate(
+        path: Option<&str>,
+        target_id: Option<&str>,
+        declaration_id: Option<&str>,
+        evidence: Vec<crate::planning::ChangeEvidence>,
+        uncertainties: Vec<crate::planning::PlanUncertainty>,
+    ) -> crate::planning::ChangeJustification {
+        crate::planning::ChangeJustification {
+            path: path.map(str::to_owned),
+            language: Some(crate::analysis::analyzer::LanguageId::Rust),
+            declaration_id: declaration_id.map(str::to_owned),
+            symbol_id: None,
+            symbol_name: None,
+            relationship_target_id: target_id.map(str::to_owned),
+            line: None,
+            source_range: None,
+            roles: vec![crate::planning::ChangeCandidateRole::ExplicitRelationshipCandidate],
+            evidence,
+            support: crate::planning::CandidateSupport::ExplicitRelationshipContext,
+            uncertainties,
+            evidence_truncated: false,
         }
     }
 
@@ -1744,6 +1906,608 @@ mod tests {
         assert_eq!(stored.schema_version, PLAN_SCHEMA_VERSION);
         assert_eq!(load_plan(&plan_path).unwrap(), plan());
         let _ = fs::remove_dir_all(metadata);
+    }
+
+    #[test]
+    fn schema_v1_plan_without_change_map_fields_loads_with_safe_defaults() {
+        let stored = StoredContributionPlan {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan: plan(),
+        };
+        let mut value = serde_json::to_value(stored).unwrap();
+        let plan_value = value["plan"].as_object_mut().unwrap();
+        assert!(!plan_value.contains_key("change_justifications"));
+        assert!(!plan_value.contains_key("change_justifications_truncated"));
+        assert!(plan_value.contains_key("change_justifications_truncation_reasons"));
+        assert!(plan_value.contains_key("change_justification_format"));
+        plan_value.remove("change_justifications");
+        plan_value.remove("change_justifications_truncated");
+        plan_value.remove("change_justifications_truncation_reasons");
+        plan_value.remove("change_justification_format");
+
+        let decoded = decode_plan(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(decoded.change_justifications.is_empty());
+        assert!(!decoded.change_justifications_truncated);
+        assert_eq!(decoded.change_justifications_truncation_reasons, None);
+        assert_eq!(decoded.change_justification_format, None);
+        assert_eq!(PLAN_SCHEMA_VERSION, 1);
+    }
+
+    #[test]
+    fn validates_change_justification_bounds_and_relative_paths() {
+        let mut invalid_path = plan();
+        invalid_path
+            .change_justifications
+            .push(crate::planning::ChangeJustification {
+                path: Some("../outside.rs".into()),
+                language: Some(crate::analysis::analyzer::LanguageId::Rust),
+                declaration_id: None,
+                symbol_id: None,
+                symbol_name: None,
+                relationship_target_id: None,
+                line: None,
+                source_range: None,
+                roles: vec![],
+                evidence: vec![],
+                support: crate::planning::CandidateSupport::Insufficient,
+                uncertainties: vec![],
+                evidence_truncated: false,
+            });
+        assert!(
+            validate_plan(&invalid_path)
+                .unwrap_err()
+                .contains("invalid change-justification path")
+        );
+
+        let mut too_many = plan();
+        too_many.change_justifications = vec![
+            crate::planning::ChangeJustification {
+                path: None,
+                language: None,
+                declaration_id: None,
+                symbol_id: None,
+                symbol_name: None,
+                relationship_target_id: None,
+                line: None,
+                source_range: None,
+                roles: vec![],
+                evidence: vec![],
+                support: crate::planning::CandidateSupport::Insufficient,
+                uncertainties: vec![],
+                evidence_truncated: false,
+            };
+            crate::planning::MAX_CHANGE_JUSTIFICATIONS + 1
+        ];
+        assert!(
+            validate_plan(&too_many)
+                .unwrap_err()
+                .contains("candidate limit")
+        );
+    }
+
+    #[test]
+    fn rejects_windows_absolute_unc_and_malformed_repository_paths_on_encode_and_decode() {
+        for invalid in [
+            "/etc/passwd",
+            "C:/repo/src/lib.rs",
+            "\\\\server\\share\\file.rs",
+            "src//file.rs",
+            "src/./file.rs",
+            "src/../outside.rs",
+        ] {
+            let mut invalid_plan = plan();
+            invalid_plan
+                .change_justifications
+                .push(heuristic_candidate(invalid));
+            assert!(
+                encode_plan(&invalid_plan).is_err(),
+                "encode accepted {invalid:?}"
+            );
+
+            let malformed_bytes = serde_json::to_vec(&StoredContributionPlan {
+                schema_version: PLAN_SCHEMA_VERSION,
+                plan: invalid_plan,
+            })
+            .unwrap();
+            assert!(
+                decode_plan(&malformed_bytes).is_err(),
+                "decode accepted {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_inconsistent_support_ranges_and_relationship_resolution() {
+        let mut wrong_support = plan();
+        let mut candidate = heuristic_candidate("src/cache.rs");
+        candidate.support = crate::planning::CandidateSupport::DirectIssueReference;
+        wrong_support.change_justifications.push(candidate);
+        assert!(
+            encode_plan(&wrong_support)
+                .unwrap_err()
+                .contains("support classification")
+        );
+
+        let mut invalid_range = plan();
+        let mut candidate = heuristic_candidate("src/cache.rs");
+        candidate.source_range = Some(crate::planning::PlanSourceRange {
+            start_line: 3,
+            start_column: Some(5),
+            start_byte: Some(20),
+            end_line: 3,
+            end_column: Some(4),
+            end_byte: Some(21),
+            precision: crate::planning::PlanRangePrecision::Exact,
+        });
+        invalid_range.change_justifications.push(candidate);
+        assert!(
+            encode_plan(&invalid_range)
+                .unwrap_err()
+                .contains("invalid change-justification range")
+        );
+
+        let mut invalid_relationship = plan();
+        let mut candidate = heuristic_candidate("src/cache.rs");
+        candidate.roles = vec![crate::planning::ChangeCandidateRole::ExplicitRelationshipCandidate];
+        candidate.evidence = vec![crate::planning::ChangeEvidence::ExplicitRelationship {
+            kind: crate::planning::PlanRelationshipKind::ImportTarget,
+            source_id: "source:1".into(),
+            target_id: None,
+            target_declaration_id: None,
+            target_candidates: vec!["target:1".into()],
+            target_path: None,
+            resolution: crate::planning::PlanRelationshipResolution::RecordedTarget,
+            target_analysis: crate::planning::PlanTargetAnalysis::Unknown,
+            details: crate::planning::PlanRelationshipDetails::RustImport,
+        }];
+        candidate.support = crate::planning::CandidateSupport::ExplicitRelationshipContext;
+        candidate.uncertainties = vec![crate::planning::PlanUncertainty::AmbiguousCandidates];
+        invalid_relationship.change_justifications.push(candidate);
+        let bytes = serde_json::to_vec(&StoredContributionPlan {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan: invalid_relationship,
+        })
+        .unwrap();
+        assert!(
+            decode_plan(&bytes)
+                .unwrap_err()
+                .contains("internally inconsistent relationship")
+        );
+    }
+
+    #[test]
+    fn validates_relationship_candidate_identity_and_preserves_unresolved_states() {
+        use crate::planning::{
+            PlanRelationshipResolution as Resolution, PlanTargetAnalysis as TargetAnalysis,
+            PlanUncertainty as Uncertainty,
+        };
+
+        let unknown = TargetAnalysis::Unknown;
+        let invalid_candidates = [
+            relationship_candidate(
+                Some("src/target.rs"),
+                Some("target:a"),
+                None,
+                vec![explicit_relationship(
+                    Some("target:b"),
+                    None,
+                    &[],
+                    Some("src/target.rs"),
+                    Resolution::RecordedTarget,
+                    unknown,
+                )],
+                vec![Uncertainty::TargetAnalysisUnavailable],
+            ),
+            relationship_candidate(
+                Some("src/target.rs"),
+                Some("decl:a"),
+                Some("decl:b"),
+                vec![explicit_relationship(
+                    Some("decl:a"),
+                    Some("decl:a"),
+                    &[],
+                    Some("src/target.rs"),
+                    Resolution::RecordedTarget,
+                    unknown,
+                )],
+                vec![Uncertainty::TargetAnalysisUnavailable],
+            ),
+            relationship_candidate(
+                Some("src/wrong.rs"),
+                Some("target:a"),
+                None,
+                vec![explicit_relationship(
+                    Some("target:a"),
+                    None,
+                    &[],
+                    Some("src/target.rs"),
+                    Resolution::RecordedTarget,
+                    unknown,
+                )],
+                vec![Uncertainty::TargetAnalysisUnavailable],
+            ),
+            relationship_candidate(
+                Some("src/target.rs"),
+                Some("target:a"),
+                None,
+                vec![
+                    explicit_relationship(
+                        Some("target:a"),
+                        None,
+                        &[],
+                        Some("src/target.rs"),
+                        Resolution::RecordedTarget,
+                        unknown,
+                    ),
+                    explicit_relationship(
+                        Some("target:b"),
+                        None,
+                        &[],
+                        Some("src/target.rs"),
+                        Resolution::RecordedTarget,
+                        unknown,
+                    ),
+                ],
+                vec![Uncertainty::TargetAnalysisUnavailable],
+            ),
+            relationship_candidate(
+                None,
+                Some("target:a"),
+                None,
+                vec![
+                    explicit_relationship(
+                        Some("target:a"),
+                        None,
+                        &[],
+                        Some("src/one.rs"),
+                        Resolution::RecordedTarget,
+                        unknown,
+                    ),
+                    explicit_relationship(
+                        Some("target:a"),
+                        None,
+                        &[],
+                        Some("src/two.rs"),
+                        Resolution::RecordedTarget,
+                        unknown,
+                    ),
+                ],
+                vec![Uncertainty::TargetAnalysisUnavailable],
+            ),
+        ];
+        for candidate in invalid_candidates {
+            let mut stored = plan();
+            stored.change_justifications.push(candidate);
+            assert!(validate_plan(&stored).is_err());
+        }
+
+        let mut unresolved = plan();
+        unresolved
+            .change_justifications
+            .push(relationship_candidate(
+                Some("src/target.rs"),
+                None,
+                None,
+                vec![explicit_relationship(
+                    None,
+                    None,
+                    &[],
+                    Some("src/target.rs"),
+                    Resolution::Unresolved,
+                    unknown,
+                )],
+                vec![
+                    Uncertainty::UnresolvedRelationship,
+                    Uncertainty::TargetAnalysisUnavailable,
+                ],
+            ));
+        assert!(validate_plan(&unresolved).is_ok());
+
+        let mut ambiguous = plan();
+        ambiguous.change_justifications.push(relationship_candidate(
+            None,
+            Some("target:a"),
+            None,
+            vec![explicit_relationship(
+                None,
+                None,
+                &["target:a", "target:b"],
+                None,
+                Resolution::AmbiguousCandidates,
+                unknown,
+            )],
+            vec![
+                Uncertainty::AmbiguousCandidates,
+                Uncertainty::TargetAnalysisUnavailable,
+            ],
+        ));
+        assert!(validate_plan(&ambiguous).is_ok());
+
+        let mut declaration = plan();
+        declaration
+            .change_justifications
+            .push(relationship_candidate(
+                Some("src/target.rs"),
+                Some("decl:a"),
+                Some("decl:a"),
+                vec![explicit_relationship(
+                    Some("decl:a"),
+                    Some("decl:a"),
+                    &[],
+                    Some("src/target.rs"),
+                    Resolution::RecordedTarget,
+                    unknown,
+                )],
+                vec![Uncertainty::TargetAnalysisUnavailable],
+            ));
+        assert!(validate_plan(&declaration).is_ok());
+    }
+
+    #[test]
+    fn enforces_candidate_and_plan_truncation_metadata_independently() {
+        use crate::planning::{CandidateSupport, PlanTruncationReason, PlanUncertainty};
+
+        let mut local_only = plan();
+        let mut candidate = heuristic_candidate("src/cache.rs");
+        candidate.evidence_truncated = true;
+        candidate
+            .uncertainties
+            .push(PlanUncertainty::EvidenceTruncated);
+        local_only.change_justifications.push(candidate.clone());
+        assert!(!local_only.change_justifications_truncated);
+        assert!(validate_plan(&local_only).is_ok());
+
+        let mut missing_uncertainty = plan();
+        candidate.uncertainties.pop();
+        missing_uncertainty
+            .change_justifications
+            .push(candidate.clone());
+        assert!(validate_plan(&missing_uncertainty).is_err());
+
+        let mut false_uncertainty = plan();
+        candidate.evidence_truncated = false;
+        candidate
+            .uncertainties
+            .push(PlanUncertainty::EvidenceTruncated);
+        false_uncertainty.change_justifications.push(candidate);
+        assert!(validate_plan(&false_uncertainty).is_err());
+
+        let mut collection = plan();
+        collection.change_justifications =
+            vec![heuristic_candidate("src/cache.rs"); crate::planning::MAX_CHANGE_JUSTIFICATIONS];
+        collection.change_justifications_truncated = true;
+        collection.change_justifications_truncation_reasons =
+            Some(vec![PlanTruncationReason::CandidateLimit]);
+        assert!(validate_plan(&collection).is_ok());
+
+        let mut inconsistent = collection.clone();
+        inconsistent.change_justifications_truncated = false;
+        assert!(validate_plan(&inconsistent).is_err());
+        let mut duplicate_reason = collection;
+        duplicate_reason.change_justifications_truncation_reasons = Some(vec![
+            PlanTruncationReason::CandidateLimit,
+            PlanTruncationReason::CandidateLimit,
+        ]);
+        assert!(validate_plan(&duplicate_reason).is_err());
+
+        let mut no_evidence = plan();
+        no_evidence.change_justifications_truncated = true;
+        no_evidence.change_justifications_truncation_reasons =
+            Some(vec![PlanTruncationReason::UpstreamStructuralEvidence]);
+        assert!(validate_plan(&no_evidence).is_err());
+        assert_eq!(
+            CandidateSupport::Heuristic,
+            heuristic_candidate("src/a").support
+        );
+    }
+
+    #[test]
+    fn current_truncation_format_requires_consistent_reasons_on_encode_and_decode() {
+        use crate::planning::PlanTruncationReason;
+
+        let mut valid = plan();
+        valid
+            .change_justifications
+            .push(heuristic_candidate("src/cache.rs"));
+        valid.change_justifications_truncated = true;
+        valid.change_justifications_truncation_reasons =
+            Some(vec![PlanTruncationReason::UpstreamStructuralEvidence]);
+        assert!(encode_plan(&valid).is_ok());
+        let bytes = encode_plan(&valid).unwrap();
+        assert!(decode_plan(&bytes).is_ok());
+
+        let mut missing_reasons = valid.clone();
+        missing_reasons.change_justifications_truncation_reasons = None;
+        assert!(encode_plan(&missing_reasons).is_err());
+        let malformed = serde_json::to_vec(&StoredContributionPlan {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan: missing_reasons,
+        })
+        .unwrap();
+        assert!(decode_plan(&malformed).is_err());
+
+        let mut empty_reasons = valid.clone();
+        empty_reasons.change_justifications_truncation_reasons = Some(vec![]);
+        assert!(encode_plan(&empty_reasons).is_err());
+        let malformed = serde_json::to_vec(&StoredContributionPlan {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan: empty_reasons,
+        })
+        .unwrap();
+        assert!(decode_plan(&malformed).is_err());
+
+        let mut reasons_without_truncation = plan();
+        reasons_without_truncation.change_justifications_truncation_reasons =
+            Some(vec![PlanTruncationReason::UpstreamStructuralEvidence]);
+        assert!(encode_plan(&reasons_without_truncation).is_err());
+        let malformed = serde_json::to_vec(&StoredContributionPlan {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan: reasons_without_truncation,
+        })
+        .unwrap();
+        assert!(decode_plan(&malformed).is_err());
+    }
+
+    #[test]
+    fn current_truncation_metadata_without_its_format_marker_is_rejected() {
+        let mut current = plan();
+        current
+            .change_justifications
+            .push(heuristic_candidate("src/cache.rs"));
+        current.change_justification_format = None;
+        let malformed = serde_json::to_vec(&StoredContributionPlan {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan: current.clone(),
+        })
+        .unwrap();
+        assert!(decode_plan(&malformed).is_err());
+        assert!(encode_plan(&current).is_err());
+    }
+
+    #[test]
+    fn legacy_schema_v1_change_map_without_truncation_reasons_still_loads() {
+        let mut legacy = plan();
+        legacy
+            .change_justifications
+            .push(heuristic_candidate("src/cache.rs"));
+        legacy.change_justifications_truncated = true;
+        legacy.change_justifications_truncation_reasons = None;
+        legacy.change_justification_format = None;
+        let bytes = serde_json::to_vec(&StoredContributionPlan {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan: legacy.clone(),
+        })
+        .unwrap();
+
+        let decoded = decode_plan(&bytes).unwrap();
+        assert_eq!(decoded.change_justifications, legacy.change_justifications);
+        assert!(decoded.change_justifications_truncated);
+        assert_eq!(decoded.change_justifications_truncation_reasons, None);
+        assert_eq!(decoded.change_justification_format, None);
+        assert!(encode_plan(&decoded).is_err());
+    }
+
+    #[test]
+    fn validates_known_target_parse_and_capability_combinations() {
+        use crate::planning::{
+            PlanCapabilityStatus as Capability, PlanParseStatus as Parse,
+            PlanRelationshipResolution as Resolution, PlanTargetAnalysis as TargetAnalysis,
+            PlanUncertainty as Uncertainty,
+        };
+
+        let valid = [
+            (
+                Parse::NotParsed,
+                Capability::Unsupported,
+                vec![Uncertainty::NotParsed, Uncertainty::UnsupportedLanguage],
+            ),
+            (
+                Parse::NotParsed,
+                Capability::Supported,
+                vec![Uncertainty::NotParsed],
+            ),
+            (
+                Parse::Partial,
+                Capability::Partial,
+                vec![
+                    Uncertainty::PartialParse,
+                    Uncertainty::StructuralCapabilityPartial,
+                ],
+            ),
+            (
+                Parse::Failed,
+                Capability::Supported,
+                vec![Uncertainty::ParseFailed],
+            ),
+            (
+                Parse::Complete,
+                Capability::Partial,
+                vec![Uncertainty::StructuralCapabilityPartial],
+            ),
+        ];
+        for (parse_status, capability, uncertainties) in valid {
+            let mut stored = plan();
+            stored.change_justifications.push(relationship_candidate(
+                Some("src/target.rs"),
+                Some("target:a"),
+                None,
+                vec![explicit_relationship(
+                    Some("target:a"),
+                    None,
+                    &[],
+                    Some("src/target.rs"),
+                    Resolution::RecordedTarget,
+                    TargetAnalysis::Known {
+                        parse_status,
+                        capability,
+                    },
+                )],
+                uncertainties,
+            ));
+            assert!(
+                validate_plan(&stored).is_ok(),
+                "accepted pair {parse_status:?}/{capability:?}"
+            );
+        }
+
+        for (parse_status, capability) in [
+            (Parse::Complete, Capability::Unsupported),
+            (Parse::Partial, Capability::Unsupported),
+            (Parse::Failed, Capability::Unsupported),
+        ] {
+            let mut stored = plan();
+            stored.change_justifications.push(relationship_candidate(
+                Some("src/target.rs"),
+                Some("target:a"),
+                None,
+                vec![explicit_relationship(
+                    Some("target:a"),
+                    None,
+                    &[],
+                    Some("src/target.rs"),
+                    Resolution::RecordedTarget,
+                    TargetAnalysis::Known {
+                        parse_status,
+                        capability,
+                    },
+                )],
+                vec![],
+            ));
+            assert!(
+                validate_plan(&stored).is_err(),
+                "accepted impossible pair {parse_status:?}/{capability:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_nested_evidence_and_serialized_size_limits_before_writing() {
+        let mut too_many_evidence = plan();
+        let mut candidate = heuristic_candidate("src/cache.rs");
+        candidate.evidence = vec![
+            crate::planning::ChangeEvidence::FilenameHeuristic {
+                detail: "cache".into(),
+            };
+            crate::planning::MAX_CHANGE_EVIDENCE_PER_CANDIDATE + 1
+        ];
+        too_many_evidence.change_justifications.push(candidate);
+        assert!(
+            encode_plan(&too_many_evidence)
+                .unwrap_err()
+                .contains("per-candidate evidence limit")
+        );
+
+        let mut too_large = plan();
+        too_large.interpretation = "x".repeat(MAX_PLAN_METADATA_BYTES as usize + 1);
+        let error = encode_plan(&too_large).unwrap_err();
+        assert!(error.contains("2 MiB metadata limit"));
+
+        let oversized_bytes = vec![b' '; MAX_PLAN_METADATA_BYTES as usize + 1];
+        assert!(
+            decode_plan(&oversized_bytes)
+                .unwrap_err()
+                .contains("2 MiB metadata limit")
+        );
     }
 
     #[test]

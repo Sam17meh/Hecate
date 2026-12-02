@@ -63,6 +63,7 @@ pub struct StructuralEvidenceBasis {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StructuralEvidenceAssessment {
     ExactReference,
+    CompleteParse,
     Heuristic,
     Ambiguous,
     Partial,
@@ -319,12 +320,15 @@ fn collect_structural_evidence(
                     STRUCTURAL_PER_FILE_RECORD_LIMIT,
                 );
                 truncated |= more_symbols;
-                let assessment = status_assessment(
+                let mut assessment = status_assessment(
                     *language,
                     status,
                     coverage.get(language).map(|c| c.capabilities.structural),
                     ambiguous,
                 );
+                if assessment == StructuralEvidenceAssessment::CompleteParse {
+                    assessment = StructuralEvidenceAssessment::ExactReference;
+                }
                 let mut basis = vec![StructuralEvidenceBasis {
                     kind: StructuralEvidenceBasisKind::ExactIdentifierReference,
                     detail: identifier.clone(),
@@ -581,8 +585,12 @@ fn append_file_evidence(
         let cap = coverage.get(&language).map(|c| c.capabilities.structural);
         let mut assessment =
             status_assessment(language, Some(file.parse_status), cap, path_ambiguous);
-        if !exact && assessment == StructuralEvidenceAssessment::ExactReference {
-            assessment = StructuralEvidenceAssessment::Heuristic;
+        if assessment == StructuralEvidenceAssessment::CompleteParse {
+            assessment = if exact {
+                StructuralEvidenceAssessment::ExactReference
+            } else {
+                StructuralEvidenceAssessment::Heuristic
+            };
         }
         push_evidence(
             evidence,
@@ -685,7 +693,7 @@ fn status_assessment(
         Some(ParseStatus::Complete) if capability == Some(CapabilityStatus::Partial) => {
             StructuralEvidenceAssessment::Partial
         }
-        Some(ParseStatus::Complete) => StructuralEvidenceAssessment::ExactReference,
+        Some(ParseStatus::Complete) => StructuralEvidenceAssessment::CompleteParse,
         None if capabilities_for(language).structural == CapabilityStatus::Unsupported => {
             StructuralEvidenceAssessment::Unsupported
         }
@@ -1211,6 +1219,84 @@ mod tests {
             evidence: vec![DetectionEvidence::Extension("test".into())],
             exclusion: None,
         }
+    }
+
+    #[test]
+    fn parse_completeness_is_not_issue_reference_precision() {
+        assert_eq!(
+            status_assessment(
+                LanguageId::Python,
+                Some(ParseStatus::Complete),
+                Some(CapabilityStatus::Supported),
+                false,
+            ),
+            StructuralEvidenceAssessment::CompleteParse
+        );
+        assert_eq!(
+            status_assessment(
+                LanguageId::Python,
+                Some(ParseStatus::Partial),
+                Some(CapabilityStatus::Supported),
+                false,
+            ),
+            StructuralEvidenceAssessment::Partial
+        );
+    }
+
+    #[test]
+    fn exact_path_reference_retains_partial_parse_assessment() {
+        let path = "pkg/cache.py";
+        let structural = StructuralAnalysis {
+            files: vec![file(LanguageId::Python, path, ParseStatus::Partial)],
+            ..Default::default()
+        };
+        let inventory = RepositoryInventory {
+            files: vec![inventory_file(path, LanguageId::Python)],
+            ..Default::default()
+        };
+        let opportunity = run_structural_discovery(
+            &issue(99, "Review pkg/cache.py", "", &[]),
+            &structural,
+            &inventory,
+            vec![],
+        );
+        assert!(opportunity.structural_evidence.iter().any(|evidence| {
+            evidence.file.as_deref() == Some(path)
+                && evidence.parse_status == Some(ParseStatus::Partial)
+                && evidence.assessment == StructuralEvidenceAssessment::Partial
+                && evidence
+                    .basis
+                    .iter()
+                    .any(|basis| basis.kind == StructuralEvidenceBasisKind::ExactPathReference)
+        }));
+    }
+
+    #[test]
+    fn complete_file_parse_does_not_claim_an_exact_issue_reference() {
+        let path = "pkg/cache.py";
+        let structural = StructuralAnalysis {
+            files: vec![file(LanguageId::Python, path, ParseStatus::Complete)],
+            ..Default::default()
+        };
+        let inventory = RepositoryInventory {
+            files: vec![inventory_file(path, LanguageId::Python)],
+            ..Default::default()
+        };
+        let opportunity = run_structural_discovery(
+            &issue(100, "Cache behavior needs review", "", &[]),
+            &structural,
+            &inventory,
+            vec![],
+        );
+        assert!(opportunity.structural_evidence.iter().any(|evidence| {
+            evidence.file.as_deref() == Some(path)
+                && evidence.parse_status == Some(ParseStatus::Complete)
+                && evidence.assessment == StructuralEvidenceAssessment::Heuristic
+                && !evidence
+                    .basis
+                    .iter()
+                    .any(|basis| basis.kind == StructuralEvidenceBasisKind::ExactPathReference)
+        }));
     }
 
     #[test]
