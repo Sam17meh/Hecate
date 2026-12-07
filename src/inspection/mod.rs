@@ -31,7 +31,7 @@ pub enum FileRole {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LanguageDetection {
     Detected(LanguageId),
     Ambiguous(Vec<LanguageId>),

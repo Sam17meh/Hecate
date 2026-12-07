@@ -9,8 +9,9 @@ use crate::discovery::{
     StructuralEvidenceBasis, StructuralEvidenceBasisKind,
 };
 use crate::github::{GitHubIssue, GitHubRepository};
+use crate::inspection::LanguageDetection;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+pub mod opportunity;
 use std::sync::Arc;
 
 // A report describes one contribution, even when discovery returns many issues.
@@ -61,6 +62,19 @@ impl ContributionSubject {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Observation {
+    ExactPathReference {
+        reference: String,
+        path: String,
+        candidate_language: Option<LanguageId>,
+        parse_status: Option<ParseStatus>,
+    },
+    PathInventory {
+        path: String,
+        detection: LanguageDetection,
+    },
+    IssueLabel {
+        label: String,
+    },
     // Discovery retained the identifier, but did not retain title/body attribution.
     IssueNamesIdentifier {
         identifier: String,
@@ -131,9 +145,28 @@ impl EvidenceRecord {
 
     pub fn identify(
         subject: &ContributionSubject,
-        observation: Observation,
+        mut observation: Observation,
     ) -> Result<EvidenceId, &'static str> {
-        match &observation {
+        match &mut observation {
+            Observation::ExactPathReference {
+                reference, path, ..
+            } => {
+                check_field(reference)?;
+                check_field(path)?;
+            }
+            Observation::PathInventory { path, detection } => {
+                check_field(path)?;
+                if let LanguageDetection::Ambiguous(candidates)
+                | LanguageDetection::Unverified(candidates) = detection
+                {
+                    if candidates.len() > LanguageId::ALL.len() {
+                        return Err("too many inventory language candidates");
+                    }
+                    candidates.sort_unstable();
+                    candidates.dedup();
+                }
+            }
+            Observation::IssueLabel { label } => check_field(label)?,
             Observation::IssueNamesIdentifier { identifier } => check_field(identifier)?,
             Observation::Declaration {
                 identifier,
@@ -168,12 +201,21 @@ impl EvidenceRecord {
         if !entry.basis.contains(basis) {
             return Err("basis is absent from the source record");
         }
-        let language = entry.language.ok_or("missing source language")?;
         let path = entry.file.as_ref().ok_or("missing source path")?;
         check_field(path)?;
         check_field(&basis.detail)?;
         match basis.kind {
+            StructuralEvidenceBasisKind::ExactPathReference => Ok(vec![Self::identify(
+                subject,
+                Observation::ExactPathReference {
+                    reference: basis.detail.clone(),
+                    path: path.clone(),
+                    candidate_language: entry.language,
+                    parse_status: entry.parse_status,
+                },
+            )?]),
             StructuralEvidenceBasisKind::ExactIdentifierReference => {
+                let language = entry.language.ok_or("missing source language")?;
                 let declaration = entry
                     .declaration_id
                     .as_ref()
@@ -204,7 +246,7 @@ impl EvidenceRecord {
                 Observation::FilenameTokenOverlap {
                     token: basis.detail.clone(),
                     path: path.clone(),
-                    language,
+                    language: entry.language.ok_or("missing source language")?,
                 },
             )?]),
             _ => Err("unsupported discovery basis for this projection"),
@@ -224,6 +266,10 @@ pub enum Claim {
     IdentifierNamed,
     CandidateRelevance,
     PlanJustificationUnavailable,
+    PathNamed,
+    FilenameLead,
+    LanguageAttribution,
+    LabelRecorded,
 }
 
 /// Finding references are local to one report.
@@ -251,6 +297,12 @@ pub enum Impact {
 pub enum Uncertainty {
     Evidence(EvidenceUncertainty),
     LegacyMetadataUnavailable,
+    InventoryUnavailable,
+    InventoryIncomplete,
+    RepositoryParseIncomplete,
+    RepositoryExclusions,
+    CoverageDetailsOmitted,
+    LanguageUnverified,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,6 +318,11 @@ pub struct ContributionFinding {
 pub enum ReviewAction {
     InvestigateWhichDeclarationIsRelevant,
     InvestigatePlanJustification,
+    InspectReferencedLocation,
+    InspectFilenameMatch,
+    CheckLanguageUsage,
+    VerifyCanonicalIssue,
+    VerifyReportedFix,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -367,106 +424,6 @@ impl IntelligenceReport {
     pub fn limitations(&self) -> &[Uncertainty] {
         &self.limitations
     }
-}
-
-/// An issue mention can match several distinct declarations across languages.
-/// Discovery can also record ambiguity before its evidence limit omits a declaration.
-pub fn ambiguous_identifier_report(
-    repo: &GitHubRepository,
-    opportunity: &ContributionOpportunity,
-    identifier: &str,
-) -> Result<Option<IntelligenceReport>, &'static str> {
-    check_field(identifier)?;
-    let subject = ContributionSubject::new(repo, &opportunity.issue)?;
-    let mut records = BTreeSet::new();
-    let mut declaration_ids = BTreeSet::new();
-    let mut ambiguous = false;
-    let mut truncated = opportunity.structural_evidence_truncated;
-    for entry in &opportunity.structural_evidence {
-        let Some(basis) = entry.basis.iter().find(|basis| {
-            basis.kind == StructuralEvidenceBasisKind::ExactIdentifierReference
-                && basis.detail == identifier
-        }) else {
-            continue;
-        };
-        ambiguous |= entry.assessment == StructuralEvidenceAssessment::Ambiguous;
-        for id in EvidenceRecord::from_discovery(&subject, entry, basis)? {
-            records.insert(id);
-            // Keep a deterministic prefix even when producers enumerate in a different order.
-            if records.len() > MAX_REFERENCES {
-                records.pop_last();
-                truncated = true;
-            }
-        }
-    }
-    for id in &records {
-        if let Observation::Declaration {
-            declaration,
-            language,
-            ..
-        } = id.record().observation()
-        {
-            declaration_ids.insert((*language, declaration));
-        }
-    }
-    if declaration_ids.len() < 2 && !(ambiguous && truncated) {
-        return Ok(None);
-    }
-    let mention = EvidenceRecord::identify(
-        &subject,
-        Observation::IssueNamesIdentifier {
-            identifier: identifier.to_owned(),
-        },
-    )?;
-    let records: Vec<_> = records.into_iter().collect();
-    let relevance = FindingId {
-        claim: Claim::CandidateRelevance,
-        subject: identifier.to_owned(),
-    };
-    let findings = vec![
-        ContributionFinding {
-            id: FindingId {
-                claim: Claim::IdentifierNamed,
-                subject: identifier.to_owned(),
-            },
-            support: ClaimSupport::DirectObservation,
-            impact: Impact::Unassessed,
-            evidence: vec![mention],
-            uncertainties: vec![Uncertainty::Evidence(
-                EvidenceUncertainty::IssueTextFieldNotRecorded,
-            )],
-        },
-        ContributionFinding {
-            id: relevance.clone(),
-            support: ClaimSupport::Inferred,
-            impact: Impact::Unassessed,
-            evidence: records.clone(),
-            uncertainties: vec![
-                Uncertainty::Evidence(EvidenceUncertainty::AmbiguousCandidates),
-                Uncertainty::Evidence(EvidenceUncertainty::CausalityUnverified),
-            ],
-        },
-    ];
-    let recommendations = vec![Recommendation {
-        action: ReviewAction::InvestigateWhichDeclarationIsRelevant,
-        findings: vec![relevance],
-    }];
-    let limitations = if truncated {
-        vec![Uncertainty::Evidence(
-            EvidenceUncertainty::EvidenceTruncated,
-        )]
-    } else {
-        vec![]
-    };
-    IntelligenceReport::new(
-        Layer::Opportunity,
-        subject,
-        records,
-        findings,
-        recommendations,
-        limitations,
-    )
-    .map(Some)
 }
 
 #[cfg(test)]

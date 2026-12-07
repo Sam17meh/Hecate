@@ -1,6 +1,8 @@
 use super::*;
+use crate::analysis::evidence_reporting::build_evidence_coverage;
 use crate::application::analyze_local_repository;
 use crate::discovery::{discover_opportunities, discover_opportunities_with_structural};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 fn repository() -> GitHubRepository {
@@ -34,6 +36,12 @@ fn ambiguous_identifier_preserves_provenance_and_discovery_behavior() {
     .unwrap();
     let issues = [
         issue(1, "Typography"),
+        issue(4, "Investigate refresh_cache"),
+        GitHubIssue {
+            labels: vec!["security".into()],
+            body: "See src/other.rs".into(),
+            ..issue(3, "Investigate")
+        },
         issue(2, "Investigate refresh_cache"),
     ];
     let legacy = discover_opportunities(
@@ -55,7 +63,7 @@ fn ambiguous_identifier_preserves_provenance_and_discovery_behavior() {
     );
     assert_eq!(
         enriched.iter().map(|o| o.issue.number).collect::<Vec<_>>(),
-        [2, 1]
+        [2, 4, 3, 1]
     );
     for (opportunity, original) in enriched.iter().zip(&legacy) {
         assert_eq!(opportunity.issue.number, original.issue.number);
@@ -72,22 +80,31 @@ fn ambiguous_identifier_preserves_provenance_and_discovery_behavior() {
             .all(|m| m.symbol.as_deref() == Some("refresh_cache") && m.relevance == 90)
     );
     assert_eq!(
-        (opportunity.ranking.score, enriched[1].ranking.score),
+        (opportunity.ranking.score, enriched[3].ranking.score),
         (73, 26)
     );
-    let report = ambiguous_identifier_report(&repo, opportunity, "refresh_cache")
-        .unwrap()
-        .unwrap();
+    let coverage = build_evidence_coverage(&analysis.structural_index());
+    let evaluate = |opportunity: &ContributionOpportunity| {
+        opportunity::evaluate(
+            &repo,
+            opportunity,
+            &analysis.repository.inventory,
+            &coverage,
+        )
+    };
+    assert_eq!(enriched[2].ranking.score, 73);
+    assert!(enriched[2].ranking.relevance < enriched[1].ranking.relevance);
+    let snapshot = enriched.clone();
+    for opportunity in &enriched {
+        evaluate(opportunity).unwrap();
+    }
+    assert_eq!(snapshot, enriched);
+    let report = evaluate(opportunity).unwrap();
     let mut reordered = opportunity.clone();
     reordered.structural_evidence.reverse();
-    assert_eq!(
-        report,
-        ambiguous_identifier_report(&repo, &reordered, "refresh_cache")
-            .unwrap()
-            .unwrap()
-    );
+    assert_eq!(report, evaluate(&reordered).unwrap());
     assert_eq!(report.evidence().len(), 3);
-    let subject = ContributionSubject::new(&repo, &issues[1]).unwrap();
+    let subject = ContributionSubject::new(&repo, &opportunity.issue).unwrap();
     let mut locations = BTreeSet::new();
     let mut ids = BTreeSet::new();
     for evidence in report.evidence() {
@@ -158,9 +175,7 @@ fn ambiguous_identifier_preserves_provenance_and_discovery_behavior() {
             entry.symbol_id = None;
         }
     }
-    let mixed_report = ambiguous_identifier_report(&repo, &mixed, "refresh_cache")
-        .unwrap()
-        .unwrap();
+    let mixed_report = evaluate(&mixed).unwrap();
     assert_eq!(mixed_report.evidence().len(), 3);
     assert!(
         mixed_report.findings()[1]
@@ -171,9 +186,7 @@ fn ambiguous_identifier_preserves_provenance_and_discovery_behavior() {
     );
 
     reordered.structural_evidence_truncated = true;
-    let limited = ambiguous_identifier_report(&repo, &reordered, "refresh_cache")
-        .unwrap()
-        .unwrap();
+    let limited = evaluate(&reordered).unwrap();
     assert_eq!(
         limited.limitations(),
         &[Uncertainty::Evidence(
@@ -184,9 +197,7 @@ fn ambiguous_identifier_preserves_provenance_and_discovery_behavior() {
     reordered
         .structural_evidence
         .retain(|entry| entry.file.as_deref().is_some_and(|p| p.ends_with("lib.rs")));
-    let incomplete = ambiguous_identifier_report(&repo, &reordered, "refresh_cache")
-        .unwrap()
-        .unwrap();
+    let incomplete = evaluate(&reordered).unwrap();
     assert_eq!(incomplete.evidence().len(), 2);
     assert_eq!(incomplete.limitations(), limited.limitations());
     assert!(
@@ -201,9 +212,13 @@ fn ambiguous_identifier_preserves_provenance_and_discovery_behavior() {
         .retain(|entry| entry.language == Some(LanguageId::Rust));
     mixed.structural_evidence_truncated = true;
     assert!(
-        ambiguous_identifier_report(&repo, &mixed, "refresh_cache")
+        !evaluate(&mixed)
             .unwrap()
-            .is_none()
+            .findings()
+            .iter()
+            .any(|f| f.uncertainties.contains(&Uncertainty::Evidence(
+                EvidenceUncertainty::AmbiguousCandidates
+            )))
     );
 }
 
@@ -437,4 +452,217 @@ fn filename_overlap_projects_only_the_heuristic_observation() {
             language: LanguageId::Python
         }
     );
+}
+
+fn path_scenario() -> (
+    ContributionOpportunity,
+    crate::inspection::RepositoryInventory,
+    crate::analysis::evidence_reporting::EvidenceCoverageSummary,
+) {
+    let analysis = analyze_local_repository(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambiguous_identifier"),
+    )
+    .unwrap();
+    let index = analysis.structural_index();
+    let issues = [GitHubIssue {
+        body: "See src/other.rs".into(),
+        ..issue(5, "Investigate")
+    }];
+    let mut opportunities = discover_opportunities_with_structural(
+        &issues,
+        &analysis.repository,
+        &analysis.module_index,
+        &analysis.symbols,
+        &analysis.imports,
+        &analysis.architecture,
+        &index,
+    );
+    let coverage = build_evidence_coverage(&index);
+    (
+        opportunities.remove(0),
+        analysis.repository.inventory,
+        coverage,
+    )
+}
+
+#[test]
+fn exact_paths_and_repeated_filename_leads_preserve_reference_precision() {
+    let (mut op, inventory, coverage) = path_scenario();
+    assert!(
+        op.structural_evidence
+            .iter()
+            .any(|e| e.declaration_id.is_some())
+    );
+    op.structural_evidence
+        .extend(op.structural_evidence.clone());
+    let report = opportunity::evaluate(&repository(), &op, &inventory, &coverage).unwrap();
+    assert!(report.evidence().iter().all(|id| !matches!(
+        id.record().observation(),
+        Observation::IssueNamesIdentifier { .. } | Observation::Declaration { .. }
+    )));
+    let path = report
+        .findings()
+        .iter()
+        .find(|f| f.id.claim == Claim::PathNamed)
+        .unwrap();
+    assert_eq!(path.support, ClaimSupport::DirectObservation);
+    assert!(
+        path.evidence
+            .iter()
+            .any(|e| matches!(e.record().observation(),
+        Observation::ExactPathReference { reference, .. } if reference == "src/other.rs"))
+    );
+    assert!(path.evidence.iter().any(|e| matches!(
+        e.record().observation(),
+        Observation::PathInventory {
+            detection: LanguageDetection::Detected(LanguageId::Rust),
+            ..
+        }
+    )));
+    let filenames: Vec<_> = report
+        .findings()
+        .iter()
+        .filter(|f| f.id.claim == Claim::FilenameLead)
+        .collect();
+    assert_eq!(filenames.len(), 1);
+    assert_eq!(filenames[0].evidence.len(), 1);
+    assert_eq!(filenames[0].support, ClaimSupport::Inferred);
+}
+
+#[test]
+fn candidate_language_and_parse_limits_are_attributed_to_the_exact_path() {
+    let (mut op, mut inventory, mut coverage) = path_scenario();
+    let mut entry = op.structural_evidence[0].clone();
+    entry.file = Some("include/sample.h".into());
+    entry.language = Some(LanguageId::C);
+    entry.parse_status = Some(ParseStatus::Partial);
+    entry.basis = vec![StructuralEvidenceBasis {
+        kind: StructuralEvidenceBasisKind::ExactPathReference,
+        detail: "include/sample.h".into(),
+    }];
+    op.structural_evidence = vec![entry];
+    let mut header = inventory.files[0].clone();
+    header.path = "include/sample.h".into();
+    header.language = LanguageDetection::Ambiguous(vec![LanguageId::Cpp, LanguageId::C]);
+    inventory.files.push(header.clone());
+    header.path = "unrelated.h".into();
+    inventory.files.push(header);
+    coverage.repository_exclusions_without_language = 1;
+    coverage.details_truncated = true;
+    coverage.inventory_truncated = true;
+    let report = opportunity::evaluate(&repository(), &op, &inventory, &coverage).unwrap();
+    let attribution = report
+        .findings()
+        .iter()
+        .find(|f| f.id.claim == Claim::LanguageAttribution)
+        .unwrap();
+    assert_eq!(attribution.id.subject, "include/sample.h");
+    assert_eq!(report.findings().len(), 2);
+    assert!(attribution.evidence.iter().any(|e| matches!(e.record().observation(),
+        Observation::PathInventory { detection: LanguageDetection::Ambiguous(langs), .. } if langs == &[LanguageId::C, LanguageId::Cpp])));
+    let path = report
+        .findings()
+        .iter()
+        .find(|f| f.id.claim == Claim::PathNamed)
+        .unwrap();
+    assert!(
+        path.uncertainties
+            .contains(&Uncertainty::Evidence(EvidenceUncertainty::PartialParse))
+    );
+    for limit in [
+        Uncertainty::InventoryIncomplete,
+        Uncertainty::RepositoryExclusions,
+        Uncertainty::CoverageDetailsOmitted,
+    ] {
+        assert!(report.limitations().contains(&limit));
+        assert!(!path.uncertainties.contains(&limit));
+    }
+    op.structural_evidence[0].parse_status = None;
+    op.structural_evidence[0].assessment = StructuralEvidenceAssessment::InventoryOnly;
+    let report = opportunity::evaluate(&repository(), &op, &inventory, &coverage).unwrap();
+    assert!(report.findings().iter().any(|f| {
+        f.uncertainties
+            .contains(&Uncertainty::Evidence(EvidenceUncertainty::InventoryOnly))
+    }));
+}
+
+#[test]
+fn disposition_suggestions_require_an_explicit_label_and_keep_its_spelling() {
+    let (mut op, inventory, coverage) = path_scenario();
+    op.structural_evidence.clear();
+    op.issue.title = "Duplicate, resolved: refresh_cache".into();
+    op.issue.labels = vec!["possibly resolved".into(), "not a duplicate".into()];
+    let empty = opportunity::evaluate(&repository(), &op, &inventory, &coverage).unwrap();
+    assert!(empty.findings().is_empty() && empty.recommendations().is_empty());
+    op.issue
+        .labels
+        .extend(["Duplicate".into(), "resolved".into(), "Duplicate".into()]);
+    let report = opportunity::evaluate(&repository(), &op, &inventory, &coverage).unwrap();
+    assert_eq!(report.findings().len(), 2);
+    for (label, action) in [
+        ("Duplicate", ReviewAction::VerifyCanonicalIssue),
+        ("resolved", ReviewAction::VerifyReportedFix),
+    ] {
+        let finding = report
+            .findings()
+            .iter()
+            .find(|f| f.id.subject == label)
+            .unwrap();
+        assert_eq!(finding.id.claim, Claim::LabelRecorded);
+        assert_eq!(finding.impact, Impact::Unassessed);
+        assert_eq!(
+            finding.evidence[0].record().observation(),
+            &Observation::IssueLabel {
+                label: label.into()
+            }
+        );
+        assert!(
+            report
+                .recommendations()
+                .iter()
+                .any(|r| r.action == action && r.findings == [finding.id.clone()])
+        );
+    }
+}
+
+#[test]
+fn bounded_opportunity_reports_preserve_citations_under_permutation() {
+    let (mut op, inventory, coverage) = path_scenario();
+    let template = op.structural_evidence[0].clone();
+    for (paths, tokens) in [
+        (MAX_FINDINGS + 1, 1),
+        (1, MAX_REFERENCES + 1),
+        (5, MAX_REFERENCES),
+    ] {
+        op.structural_evidence.clear();
+        for p in 0..paths {
+            for t in 0..tokens {
+                let mut entry = template.clone();
+                entry.file = Some(format!("path-{p}"));
+                entry.basis = vec![StructuralEvidenceBasis {
+                    kind: StructuralEvidenceBasisKind::FileNameTokenOverlap,
+                    detail: format!("token-{t}"),
+                }];
+                op.structural_evidence.push(entry);
+            }
+        }
+        let evaluate = |op: &ContributionOpportunity| {
+            opportunity::evaluate(&repository(), op, &inventory, &coverage).unwrap()
+        };
+        let report = evaluate(&op);
+        op.structural_evidence.reverse();
+        assert_eq!(report, evaluate(&op));
+        assert!(report.limitations().contains(&Uncertainty::Evidence(
+            EvidenceUncertainty::EvidenceTruncated
+        )));
+        assert!(report.evidence().len() <= MAX_EVIDENCE && report.findings().len() <= MAX_FINDINGS);
+        assert!(!report.recommendations().is_empty());
+        for r in report.recommendations() {
+            for id in &r.findings {
+                let f = report.findings().iter().find(|f| &f.id == id).unwrap();
+                assert!(!f.evidence.is_empty() && f.evidence.len() <= MAX_REFERENCES);
+                assert!(f.evidence.iter().all(|e| report.evidence().contains(e)));
+            }
+        }
+    }
 }

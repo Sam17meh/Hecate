@@ -86,6 +86,8 @@ A `ContributionFinding` cites evidence and separately records claim support, imp
 
 The first characterization uses existing discovery records for an identifier found in two declarations. The direct claim cites the issue mention. The inferred relevance claim cites both declarations and records ambiguity. Distinct declarations can occur in different languages. If discovery records ambiguity and truncates the available declarations, the report cites the retained observations and flags truncation. The recommendation asks the reviewer to investigate which declaration is relevant. The CLI, stored plans and patch approval workflow continue to use their existing interfaces.
 
+Milestone 8B.1 adds a read-only opportunity evaluator in `src/intelligence/opportunity.rs`. It consumes one existing ranked opportunity plus repository inventory and bounded coverage context. It reports exact path and identifier observations, filename-token leads, per-path language attribution, parse and inventory limitations, and explicit `duplicate` or `resolved` labels as items for human verification. Missing evidence produces no negative finding. Structural matches and labels do not establish relevance or disposition. The evaluator does not alter discovery or CLI output.
+
 ## CLI data flow
 
 ```mermaid

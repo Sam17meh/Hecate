@@ -75,6 +75,12 @@ The [in-memory contracts](ARCHITECTURE.md#contribution-intelligence-contracts) s
 
 Opportunity reporting, plan evaluation and patch review integration remain future increments. The existing discovery ranking, workspace plan format and terminal approval path remain in use.
 
+### Milestone 8B.1 — Opportunity Intelligence evaluator (implemented; in-memory)
+
+The read-only evaluator consumes an already-ranked opportunity and produces a bounded, deterministic report with checked evidence references. It preserves direct path and identifier observations, structural declaration evidence, repeated filename-token leads, path-specific language ambiguity, parse and inventory limits, and explicit duplicate/resolved labels as verification prompts. Missing evidence creates no finding; no label or match is treated as a verdict. Discovery ranking, match ordering, CLI presentation, providers, plans, and patch workflows are unchanged.
+
+CLI integration is a separate follow-up. This evaluator cannot identify issues omitted from the fetched open-issue set or establish semantic relevance, fix status, or maintainer acceptance.
+
 ### Milestone 4D.2.1 — Approval Foundation (implemented)
 
 Private in-memory approval records bind the exact validated patch and retained workspace, and require interactive full-hash confirmation. The `contribute` command uses this foundation without serializing or reconstructing approval authority.
