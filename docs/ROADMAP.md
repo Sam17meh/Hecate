@@ -69,6 +69,12 @@ Milestone 6E.2 adds local configuration for the Windows tag workflow to verify i
 
 Milestones 4A through 4D.3, the Milestone 5 engineering review/security hardening/release assessment, Milestone 6A distribution metadata, Milestone 6B terminal work, and Milestone 6C packaging implementation are complete. Hosted packaging workflow verification and clean-Windows-machine testing remain pending release gates. CI configures formatting, checking, and tests on Windows, Ubuntu, and macOS; this configuration is not evidence those remote jobs have passed. The in-product independent review/verification report and repository test/command execution are not implemented. Repository command execution still requires a separately reviewed, restricted execution design. See [the Milestone 5 audit and release-readiness report](MILESTONE5_AUDIT.md).
 
+### Milestone 8A — Contribution intelligence shared contracts and characterization (implemented)
+
+The [in-memory contracts](ARCHITECTURE.md#contribution-intelligence-contracts) support scoped evidence identity, qualitative claim support, independent impact and uncertainty, and review suggestions backed by validated citations. A two-file Rust fixture exercises discovery through report construction. It preserves both declarations matching the identifier named in the issue, distinguishes the observed identifier from inferred relevance, and characterizes legacy matches, scores and ordering. Tests also exercise report bounds, distinct evidence limitations, plan-lookup and patch provenance, and filename-token evidence.
+
+Opportunity reporting, plan evaluation and patch review integration remain future increments. The existing discovery ranking, workspace plan format and terminal approval path remain in use.
+
 ### Milestone 4D.2.1 — Approval Foundation (implemented)
 
 Private in-memory approval records bind the exact validated patch and retained workspace, and require interactive full-hash confirmation. The `contribute` command uses this foundation without serializing or reconstructing approval authority.

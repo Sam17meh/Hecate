@@ -78,6 +78,14 @@ The shared model represents files, declarations, symbols, scopes, imports, relat
 
 The current finding builder reports unresolved or ambiguous Rust imports, unresolved module declarations, and Rust parse errors. These findings are marked `NeedsValidation`; it is not a general bug detector. Test-gap analysis looks for a subset of direct Rust test calls and likewise does not establish that coverage is absent.
 
+## Contribution intelligence contracts
+
+Milestone 8A introduces internal, in-memory contracts in [src/intelligence.rs](../src/intelligence.rs). An `EvidenceId` compares the complete typed observation and its contribution snapshot by value. The snapshot records repository URL, commit, issue number, issue update time and a digest of the length-delimited issue title and body. Declaration observations retain language, structural ID, relative path, source range with its original precision, and recorded parse status. Plan lookups and patch operations can identify their specific artifact by digest. Evidence identity supports citation and deduplication. Correctness and relevance require separate assessment.
+
+A `ContributionFinding` cites evidence and separately records claim support, impact and uncertainty. A `Recommendation` cites report-local findings and names a review action. The `IntelligenceReport` constructor validates references and snapshot membership, rejects duplicates and orders accepted entries deterministically. Each report admits up to 256 observations, 64 findings and 64 recommendations. Each finding or recommendation can cite up to 64 entries. Report and finding uncertainty lists each admit up to 32 entries. Missing evidence, ambiguity, truncation and unavailable legacy metadata have distinct representations.
+
+The first characterization uses existing discovery records for an identifier found in two declarations. The direct claim cites the issue mention. The inferred relevance claim cites both declarations and records ambiguity. Distinct declarations can occur in different languages. If discovery records ambiguity and truncates the available declarations, the report cites the retained observations and flags truncation. The recommendation asks the reviewer to investigate which declaration is relevant. The CLI, stored plans and patch approval workflow continue to use their existing interfaces.
+
 ## CLI data flow
 
 ```mermaid

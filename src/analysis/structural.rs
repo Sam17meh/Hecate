@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StructuralId(pub String);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[allow(dead_code)] // Some legacy analysis paths provide only line ranges.
 pub enum RangePrecision {
     Lines,
@@ -29,7 +29,7 @@ pub enum RangePrecision {
 /// offsets are zero-based. `Lines` ranges use an inclusive end line; `Exact`
 /// ranges use half-open byte offsets. Existing Rust results only provide line
 /// bounds, so their projected ranges use `Lines` precision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SourceRange {
     pub start_line: usize,
     pub start_column: Option<usize>,
@@ -58,7 +58,7 @@ impl SourceRange {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[allow(dead_code)] // Failed and not-parsed states are part of the shared contract.
 pub enum ParseStatus {
     Complete,

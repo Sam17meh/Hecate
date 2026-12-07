@@ -6,6 +6,7 @@ mod contribution_cli;
 mod discovery;
 mod github;
 mod inspection;
+mod intelligence;
 mod planning;
 mod terminal;
 mod workspace;
