@@ -6,7 +6,7 @@ use crate::analysis::evidence_reporting::{
 use crate::{agent, application, contribution_cli, github, planning, terminal, workspace};
 use clap::{CommandFactory, Parser};
 use std::path::Path;
-use std::{env, io::IsTerminal};
+use std::{env, fmt::Write as FmtWrite, io::IsTerminal};
 
 macro_rules! safe_line {
     ($($argument:tt)*) => {{
@@ -234,6 +234,205 @@ mod evidence_reporting_tests {
         StructuralEvidenceBasisKind,
     };
     use crate::inspection::{ExcludedPath, RepositoryInventory, TraversalWarning};
+
+    #[test]
+    fn opportunity_renderer_is_bounded_safe_and_evidence_linked() {
+        let analysis = crate::application::analyze_local_repository(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambiguous_header"),
+        )
+        .unwrap();
+        let index = analysis.structural_index();
+        let issue = crate::github::GitHubIssue {
+            number: 1,
+            title: format!("Inspect {}", "x".repeat(500)),
+            body: "include/shared.h\u{1b}[2J".into(),
+            labels: vec!["resolved".into()],
+            url: String::new(),
+            comments: 0,
+            created_at: String::new(),
+            updated_at: "now".into(),
+        };
+        let opportunities = crate::discovery::discover_opportunities_with_structural(
+            &[issue],
+            &analysis.repository,
+            &analysis.module_index,
+            &analysis.symbols,
+            &analysis.imports,
+            &analysis.architecture,
+            &index,
+        );
+        let coverage = build_evidence_coverage(&index);
+        let repo = crate::github::GitHubRepository {
+            owner: "owner".into(),
+            name: "repo".into(),
+            default_branch: "main".into(),
+            commit: "a".repeat(40),
+            url: "https://github.com/owner/repo".into(),
+        };
+        let report = crate::intelligence::opportunity::evaluate(
+            &repo,
+            &opportunities[0],
+            &analysis.repository.inventory,
+            &coverage,
+        )
+        .unwrap();
+        let rendered = opportunity_intelligence_lines(&report);
+        assert!(rendered.contains("Observed: issue label"));
+        assert!(rendered.contains("Inferred lead"));
+        assert!(rendered.contains("multiple or ambiguous candidates were retained"));
+        assert!(rendered.contains("Check how the project uses this file"));
+        assert!(!rendered.contains("\u{1b}[2J"));
+        assert!(rendered.contains("reported fix"));
+        assert!(rendered.chars().count() <= 12_000);
+        for recommendation in report.recommendations() {
+            for id in &recommendation.findings {
+                let finding = report
+                    .findings()
+                    .iter()
+                    .find(|finding| &finding.id == id)
+                    .unwrap();
+                assert!(!finding.evidence.is_empty());
+                assert!(
+                    finding
+                        .evidence
+                        .iter()
+                        .all(|evidence| report.evidence().contains(evidence))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn opportunity_recommendations_require_displayed_findings_and_evidence() {
+        use crate::intelligence::{
+            Claim, ClaimSupport, ContributionFinding, ContributionSubject, EvidenceRecord, Impact,
+            IntelligenceReport, Layer, Observation, Recommendation, ReviewAction,
+        };
+
+        let repo = crate::github::GitHubRepository {
+            owner: "owner".into(),
+            name: "repo".into(),
+            default_branch: "main".into(),
+            commit: "a".repeat(40),
+            url: "https://github.com/owner/repo".into(),
+        };
+        let issue = crate::github::GitHubIssue {
+            number: 1,
+            title: "Renderer references".into(),
+            body: String::new(),
+            labels: vec![],
+            url: String::new(),
+            comments: 0,
+            created_at: String::new(),
+            updated_at: "now".into(),
+        };
+        let subject = ContributionSubject::new(&repo, &issue).unwrap();
+        let mut evidence = Vec::new();
+        let mut findings = Vec::new();
+        for index in 0..8 {
+            let name = format!("visible-{index:02}");
+            let record = EvidenceRecord::identify(
+                &subject,
+                Observation::IssueNamesIdentifier {
+                    identifier: name.clone(),
+                },
+            )
+            .unwrap();
+            let id = crate::intelligence::FindingId {
+                claim: Claim::IdentifierNamed,
+                subject: name,
+            };
+            evidence.push(record.clone());
+            findings.push(ContributionFinding {
+                id,
+                support: ClaimSupport::DirectObservation,
+                impact: Impact::Unassessed,
+                uncertainties: vec![],
+                evidence: vec![record],
+            });
+        }
+        let recommendations = vec![
+            Recommendation {
+                action: ReviewAction::VerifyCanonicalIssue,
+                findings: vec![findings[0].id.clone()],
+            },
+            Recommendation {
+                action: ReviewAction::CheckLanguageUsage,
+                findings: vec![findings[5].id.clone()],
+            },
+            Recommendation {
+                action: ReviewAction::VerifyReportedFix,
+                findings: vec![findings[7].id.clone()],
+            },
+            Recommendation {
+                action: ReviewAction::InspectReferencedLocation,
+                findings: vec![findings[1].id.clone(), findings[7].id.clone()],
+            },
+        ];
+        let report = IntelligenceReport::new(
+            Layer::Opportunity,
+            subject,
+            evidence,
+            findings,
+            recommendations,
+            vec![],
+        )
+        .unwrap();
+
+        let rendered = opportunity_intelligence_lines(&report);
+        assert!(rendered.contains("2 additional finding(s) omitted from display."));
+        assert!(rendered.contains("Review suggestion for IdentifierNamed / visible-00"));
+        assert!(rendered.contains("Review suggestion for IdentifierNamed / visible-05"));
+        assert!(!rendered.contains("Review suggestion for IdentifierNamed / visible-07"));
+        assert!(rendered.contains(
+            "2 review suggestion(s) omitted because one or more supporting findings and evidence were omitted from display."
+        ));
+        assert!(rendered.contains("Evidence: issue text names visible-00"));
+        assert!(rendered.contains("Evidence: issue text names visible-05"));
+        assert!(!rendered.contains("Evidence: issue text names visible-07"));
+    }
+
+    #[test]
+    fn empty_opportunity_report_is_neutral_and_top_ten_selection_is_fixed() {
+        assert_eq!(
+            (1..=12)
+                .take(DISPLAYED_OPPORTUNITY_LIMIT)
+                .collect::<Vec<_>>(),
+            (1..=10).collect::<Vec<_>>()
+        );
+        let repo = crate::github::GitHubRepository {
+            owner: "o".into(),
+            name: "r".into(),
+            default_branch: "main".into(),
+            commit: "a".into(),
+            url: "https://github.com/o/r".into(),
+        };
+        let issue = crate::github::GitHubIssue {
+            number: 1,
+            title: String::new(),
+            body: String::new(),
+            labels: vec![],
+            url: String::new(),
+            comments: 0,
+            created_at: String::new(),
+            updated_at: "now".into(),
+        };
+        let subject = crate::intelligence::ContributionSubject::new(&repo, &issue).unwrap();
+        let report = crate::intelligence::IntelligenceReport::new(
+            crate::intelligence::Layer::Opportunity,
+            subject,
+            vec![],
+            vec![],
+            vec![],
+            vec![crate::intelligence::Uncertainty::Evidence(
+                crate::analysis::evidence_reporting::EvidenceUncertainty::NoSupportingEvidence,
+            )],
+        )
+        .unwrap();
+        let rendered = opportunity_intelligence_lines(&report);
+        assert!(rendered.contains("No additional findings"));
+        assert!(rendered.contains("missing evidence is neutral"));
+    }
 
     fn structural_evidence(
         basis_kind: StructuralEvidenceBasisKind,
@@ -1770,7 +1969,12 @@ fn print_discovery(report: &application::DiscoveryReport) {
     terminal::presentation::warning(
         "Rankings and matches are heuristic; review issue and code evidence before choosing.",
     );
-    for (index, opportunity) in report.opportunities.iter().take(10).enumerate() {
+    for (index, opportunity) in report
+        .opportunities
+        .iter()
+        .take(DISPLAYED_OPPORTUNITY_LIMIT)
+        .enumerate()
+    {
         println!();
         safe_line!(
             "{}. #{} {} [{}]",
@@ -1906,7 +2110,252 @@ fn print_discovery(report: &application::DiscoveryReport) {
                 "   Structural evidence collection reached a configured limit; this list may be incomplete."
             );
         }
+        match crate::intelligence::opportunity::evaluate(
+            &report.github_repository,
+            opportunity,
+            &report.analysis.repository.inventory,
+            &coverage,
+        ) {
+            Ok(intelligence) => {
+                let rendered = opportunity_intelligence_lines(&intelligence);
+                for line in rendered.lines() {
+                    println!("{line}");
+                }
+            }
+            Err(_) => safe_line!(
+                "   Opportunity intelligence could not be constructed from retained evidence."
+            ),
+        }
     }
     println!();
     safe_line!("Plan a selected issue with: hecate plan <repository> <issue-number>");
+}
+
+const OPPORTUNITY_FINDING_DISPLAY_LIMIT: usize = 6;
+const OPPORTUNITY_EVIDENCE_DISPLAY_LIMIT: usize = 3;
+const OPPORTUNITY_RECOMMENDATION_DISPLAY_LIMIT: usize = 12;
+const OPPORTUNITY_TEXT_DISPLAY_LIMIT: usize = 180;
+const DISPLAYED_OPPORTUNITY_LIMIT: usize = 10;
+
+fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceReport) -> String {
+    use crate::analysis::evidence_reporting::{EvidenceUncertainty, evidence_uncertainty_label};
+    use crate::intelligence::{Claim, ClaimSupport, Observation, ReviewAction, Uncertainty};
+
+    let mut output = String::from("   Opportunity intelligence (review leads, not verdicts):\n");
+    let mut displayed_findings = Vec::new();
+    if report.findings().is_empty() {
+        output.push_str(
+            "     No additional findings from retained evidence; missing evidence is neutral.\n",
+        );
+    }
+    for finding in report
+        .findings()
+        .iter()
+        .take(OPPORTUNITY_FINDING_DISPLAY_LIMIT)
+    {
+        let kind = match finding.support {
+            ClaimSupport::DirectObservation => "Observed",
+            ClaimSupport::Inferred => "Inferred lead",
+            ClaimSupport::Insufficient => "Insufficient evidence",
+        };
+        let claim = match finding.id.claim {
+            Claim::IdentifierNamed => format!("issue names identifier {}", finding.id.subject),
+            Claim::CandidateRelevance => format!("candidate relevance for {}", finding.id.subject),
+            Claim::PathNamed => format!("issue names path {}", finding.id.subject),
+            Claim::FilenameLead => format!("filename token lead for {}", finding.id.subject),
+            Claim::LanguageAttribution => {
+                format!("language attribution for {}", finding.id.subject)
+            }
+            Claim::LabelRecorded => format!("issue label {}", finding.id.subject),
+            Claim::PlanJustificationUnavailable => "plan justification".to_owned(),
+        };
+        let _ = writeln!(
+            output,
+            "     {kind}: {}",
+            bounded_report_text(&claim, OPPORTUNITY_TEXT_DISPLAY_LIMIT)
+        );
+        if finding.impact == crate::intelligence::Impact::Unassessed {
+            output.push_str("       Impact: unassessed.\n");
+        }
+        for evidence in finding
+            .evidence
+            .iter()
+            .take(OPPORTUNITY_EVIDENCE_DISPLAY_LIMIT)
+        {
+            let detail = match evidence.record().observation() {
+                Observation::Declaration {
+                    language,
+                    path,
+                    range,
+                    declaration,
+                    ..
+                } => format!(
+                    "{:?} declaration {} at {}:{}-{}",
+                    language, declaration.0, path, range.start_line, range.end_line
+                ),
+                Observation::ExactPathReference {
+                    reference,
+                    path,
+                    candidate_language,
+                    ..
+                } => format!(
+                    "issue reference {reference} matches repository path {path} ({})",
+                    candidate_language
+                        .map(|l| l.as_str())
+                        .unwrap_or("language unknown")
+                ),
+                Observation::FilenameTokenOverlap {
+                    token,
+                    path,
+                    language,
+                } => format!(
+                    "filename token {token} overlaps {path} ({})",
+                    language.as_str()
+                ),
+                Observation::PathInventory { path, detection } => {
+                    format!("inventory for {path}: {detection:?}")
+                }
+                Observation::IssueNamesIdentifier { identifier } => {
+                    format!("issue text names {identifier}")
+                }
+                Observation::IssueLabel { label } => format!("issue carries label {label:?}"),
+                Observation::PlanJustificationLookup { path, .. } => {
+                    format!("plan lookup for {path}")
+                }
+                Observation::PatchOperation { path, .. } => format!("patch operation for {path}"),
+            };
+            let detail = bounded_report_text(&detail, OPPORTUNITY_TEXT_DISPLAY_LIMIT);
+            let escaped = terminal::escape::single_line(&detail);
+            let _ = writeln!(output, "       Evidence: {escaped}");
+        }
+        if finding.evidence.len() > OPPORTUNITY_EVIDENCE_DISPLAY_LIMIT {
+            let _ = writeln!(
+                output,
+                "       {} additional evidence item(s) omitted.",
+                finding.evidence.len() - OPPORTUNITY_EVIDENCE_DISPLAY_LIMIT
+            );
+        }
+        for uncertainty in &finding.uncertainties {
+            let label = match uncertainty {
+                Uncertainty::Evidence(value) => evidence_uncertainty_label(*value),
+                Uncertainty::LegacyMetadataUnavailable => "legacy metadata is unavailable",
+                Uncertainty::InventoryUnavailable => "repository inventory is unavailable",
+                Uncertainty::InventoryIncomplete => "repository inventory is incomplete",
+                Uncertainty::RepositoryParseIncomplete => "repository parsing is incomplete",
+                Uncertainty::RepositoryExclusions => "some repository paths were excluded",
+                Uncertainty::CoverageDetailsOmitted => "some coverage details were omitted",
+                Uncertainty::LanguageUnverified => "language attribution is unverified",
+            };
+            let _ = writeln!(output, "       Uncertainty: {label}");
+        }
+        displayed_findings.push(finding.id.clone());
+    }
+    if report.findings().len() > OPPORTUNITY_FINDING_DISPLAY_LIMIT {
+        let _ = writeln!(
+            output,
+            "     {} additional finding(s) omitted from display.",
+            report.findings().len() - OPPORTUNITY_FINDING_DISPLAY_LIMIT
+        );
+    }
+    let displayable_recommendations: Vec<_> = report
+        .recommendations()
+        .iter()
+        .filter(|recommendation| {
+            recommendation
+                .findings
+                .iter()
+                .all(|finding| displayed_findings.contains(finding))
+        })
+        .collect();
+    let omitted_for_finding_limit =
+        report.recommendations().len() - displayable_recommendations.len();
+    if omitted_for_finding_limit > 0 {
+        let _ = writeln!(
+            output,
+            "     {omitted_for_finding_limit} review suggestion(s) omitted because one or more supporting findings and evidence were omitted from display."
+        );
+    }
+    for recommendation in displayable_recommendations
+        .iter()
+        .take(OPPORTUNITY_RECOMMENDATION_DISPLAY_LIMIT)
+    {
+        let action = match recommendation.action {
+            ReviewAction::InvestigateWhichDeclarationIsRelevant => {
+                "Investigate which declaration is relevant"
+            }
+            ReviewAction::InvestigatePlanJustification => "Investigate plan justification",
+            ReviewAction::InspectReferencedLocation => "Inspect the referenced location",
+            ReviewAction::InspectFilenameMatch => {
+                "Check whether the filename match relates to the issue"
+            }
+            ReviewAction::CheckLanguageUsage => "Check how the project uses this file",
+            ReviewAction::VerifyCanonicalIssue => "Verify the canonical issue",
+            ReviewAction::VerifyReportedFix => "Verify the reported fix",
+        };
+        for finding in &recommendation.findings {
+            if displayed_findings.contains(finding) {
+                let subject = bounded_report_text(&finding.subject, OPPORTUNITY_TEXT_DISPLAY_LIMIT);
+                let _ = writeln!(
+                    output,
+                    "     Review suggestion for {:?} / {}: {action}.",
+                    finding.claim,
+                    terminal::escape::single_line(&subject)
+                );
+            }
+        }
+    }
+    if displayable_recommendations.len() > OPPORTUNITY_RECOMMENDATION_DISPLAY_LIMIT {
+        let _ = writeln!(
+            output,
+            "     {} additional review suggestion(s) omitted from display.",
+            displayable_recommendations.len() - OPPORTUNITY_RECOMMENDATION_DISPLAY_LIMIT
+        );
+    }
+    if report.limitations().contains(&Uncertainty::Evidence(
+        EvidenceUncertainty::EvidenceTruncated,
+    )) {
+        output.push_str(
+            "     Evidence collection or display was truncated; findings may be incomplete.\n",
+        );
+    }
+    if report
+        .limitations()
+        .contains(&Uncertainty::RepositoryParseIncomplete)
+    {
+        output.push_str(
+            "     Repository coverage is incomplete; missing structural evidence is neutral.\n",
+        );
+    }
+    if report
+        .limitations()
+        .contains(&Uncertainty::InventoryIncomplete)
+    {
+        output.push_str("     Repository inventory is incomplete.\n");
+    }
+    if report
+        .limitations()
+        .contains(&Uncertainty::InventoryUnavailable)
+    {
+        output.push_str("     Repository inventory is unavailable.\n");
+    }
+    if report
+        .limitations()
+        .contains(&Uncertainty::CoverageDetailsOmitted)
+    {
+        output.push_str("     Some repository coverage details were omitted.\n");
+    }
+    if report
+        .limitations()
+        .contains(&Uncertainty::RepositoryExclusions)
+    {
+        output.push_str("     Some repository paths were excluded from inspection.\n");
+    }
+    if report
+        .limitations()
+        .contains(&Uncertainty::LegacyMetadataUnavailable)
+    {
+        output.push_str("     Some legacy metadata is unavailable.\n");
+    }
+    let escaped = terminal::escape::multiline(&output);
+    bounded_report_text(&escaped, 12_000)
 }

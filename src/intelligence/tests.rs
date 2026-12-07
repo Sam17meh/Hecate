@@ -587,6 +587,105 @@ fn candidate_language_and_parse_limits_are_attributed_to_the_exact_path() {
 }
 
 #[test]
+fn real_ambiguous_header_uses_path_inventory_and_truncation_stays_separate() {
+    let analysis = analyze_local_repository(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambiguous_header"),
+    )
+    .unwrap();
+    let header = analysis
+        .repository
+        .inventory
+        .files
+        .iter()
+        .find(|record| record.path == "include/shared.h")
+        .unwrap();
+    assert_eq!(
+        header.language,
+        LanguageDetection::Ambiguous(vec![LanguageId::C, LanguageId::Cpp])
+    );
+    let index = analysis.structural_index();
+    let issue = GitHubIssue {
+        body: "Please inspect include/shared.h".into(),
+        ..issue(9, "Header behavior")
+    };
+    let mut opportunities = discover_opportunities_with_structural(
+        std::slice::from_ref(&issue),
+        &analysis.repository,
+        &analysis.module_index,
+        &analysis.symbols,
+        &analysis.imports,
+        &analysis.architecture,
+        &index,
+    );
+    let opportunity = opportunities.remove(0);
+    let coverage = build_evidence_coverage(&index);
+    let report = opportunity::evaluate(
+        &repository(),
+        &opportunity,
+        &analysis.repository.inventory,
+        &coverage,
+    )
+    .unwrap();
+    let language_finding = report
+        .findings()
+        .iter()
+        .find(|f| f.id.claim == Claim::LanguageAttribution && f.id.subject == "include/shared.h")
+        .unwrap();
+    let retained = language_finding
+        .evidence
+        .iter()
+        .find_map(|id| match id.record().observation() {
+            Observation::PathInventory {
+                path,
+                detection: LanguageDetection::Ambiguous(candidates),
+            } if path == "include/shared.h" => Some(candidates),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(retained, &[LanguageId::C, LanguageId::Cpp]);
+    assert!(
+        report
+            .recommendations()
+            .iter()
+            .any(
+                |recommendation| recommendation.action == ReviewAction::CheckLanguageUsage
+                    && recommendation.findings == [language_finding.id.clone()]
+            )
+    );
+
+    let mut only_truncated = opportunity;
+    only_truncated.structural_evidence.retain(|e| {
+        e.file.as_deref() == Some("include/shared.h")
+            && e.basis
+                .iter()
+                .any(|b| b.kind == StructuralEvidenceBasisKind::ExactPathReference)
+    });
+    only_truncated.structural_evidence_truncated = true;
+    let mut inventory = analysis.repository.inventory.clone();
+    let header = inventory
+        .files
+        .iter_mut()
+        .find(|record| record.path == "include/shared.h")
+        .unwrap();
+    header.language = LanguageDetection::Detected(LanguageId::C);
+    let report =
+        opportunity::evaluate(&repository(), &only_truncated, &inventory, &coverage).unwrap();
+    assert!(
+        !report
+            .findings()
+            .iter()
+            .any(
+                |finding| finding.uncertainties.contains(&Uncertainty::Evidence(
+                    EvidenceUncertainty::AmbiguousCandidates
+                ))
+            )
+    );
+    assert!(report.limitations().contains(&Uncertainty::Evidence(
+        EvidenceUncertainty::EvidenceTruncated
+    )));
+}
+
+#[test]
 fn disposition_suggestions_require_an_explicit_label_and_keep_its_spelling() {
     let (mut op, inventory, coverage) = path_scenario();
     op.structural_evidence.clear();

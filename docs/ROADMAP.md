@@ -81,6 +81,10 @@ The read-only evaluator consumes an already-ranked opportunity and produces a bo
 
 CLI integration is a separate follow-up. This evaluator cannot identify issues omitted from the fetched open-issue set or establish semantic relevance, fix status, or maintainer acceptance.
 
+### Milestone 8B.2 — Opportunity Intelligence CLI integration (implemented)
+
+The `discover` command evaluates only its existing top ten displayed opportunities after discovery ranking. It renders bounded, terminal-safe evidence explanations and review suggestions linked to retained findings. Direct observations, inferred leads, ambiguity, incomplete repository coverage, and report truncation remain visible. Empty reports state that missing evidence is neutral. A real inspected C/C++ ambiguous-header fixture verifies path-specific language candidates and the investigation suggestion. Ranking, match text, and ordering remain unchanged.
+
 ### Milestone 4D.2.1 — Approval Foundation (implemented)
 
 Private in-memory approval records bind the exact validated patch and retained workspace, and require interactive full-hash confirmation. The `contribute` command uses this foundation without serializing or reconstructing approval authority.
