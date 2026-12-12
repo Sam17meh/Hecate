@@ -85,6 +85,26 @@ CLI integration is a separate follow-up. This evaluator cannot identify issues o
 
 The `discover` command evaluates only its existing top ten displayed opportunities after discovery ranking. It renders bounded, terminal-safe evidence explanations and review suggestions linked to retained findings. Direct observations, inferred leads, ambiguity, incomplete repository coverage, and report truncation remain visible. Empty reports state that missing evidence is neutral. A real inspected C/C++ ambiguous-header fixture verifies path-specific language candidates and the investigation suggestion. Ranking, match text, and ordering remain unchanged.
 
+### Milestone 8C.1 — Plan Intelligence evaluator (implemented in memory)
+
+For each retained planned location, the evaluator reports a recorded exact issue-path reference, candidate row presence, or an investigation finding for a lookup miss. Citations identify the exact plan artifact and original contribution snapshot. A stored schema-v1 plan requires independently retained original provenance. File-level evidence leaves the necessity of individual edits and their impact unassessed.
+
+### Milestone 8C.2 — Plan Intelligence CLI integration (implemented)
+
+The full plan display in `plan` and `prepare` shows a bounded review of planned file locations after the change justification map. Review suggestions cite findings and evidence visible in the section. Empty and unavailable reports have distinct messages. Architecture, dependency consistency, and alternative approaches remain future assessments.
+
+### Milestone 8C.3.1 — Evidence for recorded candidate scope (implemented)
+
+Generated plans retain an in-memory review context for exact candidate paths. The evaluator cites the retained issue, structural, relationship, heuristic and test evidence in the plan and adds path-specific inventory and parse observations. Inferred leads prompt investigation. Stored artifacts with original bindings retain the file-level review and disclose that the additional context is unavailable.
+
+### Milestone 8C.3.2 — Explicit change intent (in memory)
+
+Callers can bind explicit add, modify, delete, or description-only statements to their original plan input and request an advisory report. Every accepted statement has a finding with checked citations. Review suggestions cover unexplained changes, including additions outside recorded locations. Operation necessity, architecture and dependency consistency, and alternative implementations remain open for review.
+
+### Milestone 8C.3.3 Slice 1 — Concrete relationship review (implemented in memory)
+
+Opt-in plan generation retains bounded relationship observations from the original analysis independently of planned locations. Later explicit checks can inspect retained outside-plan paths without reading files again. Each check cites its caller statement and an exact-path relationship lookup; missing context, omitted facts, ambiguous targets and incomplete analysis remain explicit. Negative lookups describe only the complete retained Rust relationship model, never general absence from repository contents. Checks require the exact originating plan input and bound intent. No automatic caller or CLI section was added. Local-pattern predicates (Slice 2), verified Cargo dependency evidence (Slice 3), general architecture assessment and alternatives remain deferred.
+
 ### Milestone 4D.2.1 — Approval Foundation (implemented)
 
 Private in-memory approval records bind the exact validated patch and retained workspace, and require interactive full-hash confirmation. The `contribute` command uses this foundation without serializing or reconstructing approval authority.

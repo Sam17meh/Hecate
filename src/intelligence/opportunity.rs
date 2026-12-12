@@ -172,7 +172,13 @@ fn finding_action(id: &FindingId, lead: &mut Lead) -> (ClaimSupport, Option<Revi
             (DirectObservation, Some(VerifyCanonicalIssue))
         }
         Claim::LabelRecorded => (DirectObservation, Some(VerifyReportedFix)),
-        Claim::PlanJustificationUnavailable => {
+        Claim::RelationshipComparison
+        | Claim::IntentPathCorrespondence
+        | Claim::IntentAlignmentToInvestigate
+        | Claim::PlanJustificationUnavailable
+        | Claim::PlanScopeLead
+        | Claim::PlanCandidateRecorded
+        | Claim::PlanPathReferenceRecorded => {
             unreachable!("opportunity evaluator emits only opportunity claims")
         }
     }

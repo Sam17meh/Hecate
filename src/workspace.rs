@@ -503,7 +503,7 @@ pub fn save_plan(path: &Path, plan: &ContributionPlan) -> Result<(), String> {
     write_json_bytes_new(path, &encode_plan(plan)?)
 }
 
-fn encode_plan(plan: &ContributionPlan) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_plan(plan: &ContributionPlan) -> Result<Vec<u8>, String> {
     if plan.change_justification_format
         != Some(crate::planning::PlanChangeJustificationFormat::TruncationReasonsV1)
     {
@@ -575,7 +575,7 @@ pub fn load_plan(path: &Path) -> Result<ContributionPlan, String> {
     decode_plan(&content)
 }
 
-fn decode_plan(content: &[u8]) -> Result<ContributionPlan, String> {
+pub(crate) fn decode_plan(content: &[u8]) -> Result<ContributionPlan, String> {
     if content.len() as u64 > MAX_PLAN_METADATA_BYTES {
         return Err("Stored contribution plan exceeds the 2 MiB metadata limit".into());
     }

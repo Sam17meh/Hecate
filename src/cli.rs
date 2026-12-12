@@ -236,6 +236,62 @@ mod evidence_reporting_tests {
     use crate::inspection::{ExcludedPath, RepositoryInventory, TraversalWarning};
 
     #[test]
+    fn plan_and_prepare_show_intelligence_while_contribute_suppresses_full_display() {
+        const MODE: &str = "HECATE_TEST_PLAN_DISPLAY_MODE";
+        if let Ok(mode) = std::env::var(MODE) {
+            let discovery = crate::intelligence::plan::tests::discovery();
+            let plan = planning::plan_discovered_issue(&discovery, 1).unwrap();
+            let coverage = build_evidence_coverage(&discovery.analysis.structural_index());
+            let result = if mode == "unavailable" {
+                Err("original snapshot unavailable".into())
+            } else {
+                crate::intelligence::plan::PlanInput::generate(&discovery, 1)
+                    .and_then(|input| application::evaluate_generated_plan(&input))
+            };
+            if mode == "plan" {
+                print_plan(&plan, &coverage, &result);
+            } else {
+                print_plan_if_requested(mode != "contribute", &plan, &coverage, &result);
+            }
+            return;
+        }
+        let mut displays = Vec::new();
+        for mode in ["plan", "prepare", "contribute", "unavailable"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cli::evidence_reporting_tests::plan_and_prepare_show_intelligence_while_contribute_suppresses_full_display", "--nocapture"])
+                .env(MODE, mode)
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let text = String::from_utf8(output.stdout).unwrap();
+            if mode == "contribute" {
+                assert!(!text.contains("Plan Intelligence"));
+                assert!(!text.contains("Expected outcome"));
+            } else {
+                let map = text.find("Change justification map").unwrap();
+                let intelligence = text.find("Plan Intelligence").unwrap();
+                let coverage = text.find("Structural analysis coverage").unwrap();
+                assert!(map < intelligence && intelligence < coverage);
+                assert!(text.contains("Expected outcome"));
+                if mode == "unavailable" {
+                    assert!(text.contains("Review unavailable"));
+                }
+                displays.push(text);
+            }
+        }
+        // The additive section leaves the preceding generated-plan display intact.
+        let prefix = |text: &str| {
+            text[text.find("Repository:").unwrap()..text.find("Plan Intelligence").unwrap()]
+                .to_owned()
+        };
+        assert_eq!(prefix(&displays[0]), prefix(&displays[1]));
+        assert_eq!(prefix(&displays[0]), prefix(&displays[2]));
+    }
+
+    #[test]
     fn opportunity_renderer_is_bounded_safe_and_evidence_linked() {
         let analysis = crate::application::analyze_local_repository(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambiguous_header"),
@@ -647,11 +703,19 @@ fn prepare_workspace_with_proposal(
     terminal::presentation::information(
         "Verifying the open issue and generating its contribution plan...",
     );
-    let (repository, plan, evidence_coverage) =
-        application::investigate_github_issue_with_coverage(repository_input, issue_number)?;
-    if display_full_plan {
-        print_plan(&plan, &evidence_coverage);
-    }
+    let (repository, plan, evidence_coverage, intelligence) = if display_full_plan {
+        application::investigate_with_plan_intelligence(repository_input, issue_number)?
+    } else {
+        let (repository, plan, coverage) =
+            application::investigate_github_issue_with_coverage(repository_input, issue_number)?;
+        (
+            repository,
+            plan,
+            coverage,
+            Err("Full plan display is disabled".into()),
+        )
+    };
+    print_plan_if_requested(display_full_plan, &plan, &evidence_coverage, &intelligence);
     let default_root;
     let root = if let Some(root) = workspace_root {
         root
@@ -856,7 +920,11 @@ fn contribute(
     contribution_cli::report_application(&report)
 }
 
-fn print_plan(plan: &planning::ContributionPlan, coverage: &EvidenceCoverageSummary) {
+fn print_plan(
+    plan: &planning::ContributionPlan,
+    coverage: &EvidenceCoverageSummary,
+    intelligence: &Result<crate::intelligence::IntelligenceReport, String>,
+) {
     terminal::presentation::section_title("HECATE — CONTRIBUTION PLAN (FOR HUMAN REVIEW)");
     safe_line!("Repository: {}", plan.repository_url);
     safe_line!("Issue: #{} {}", plan.issue_number, plan.issue_title);
@@ -950,6 +1018,7 @@ fn print_plan(plan: &planning::ContributionPlan, coverage: &EvidenceCoverageSumm
     ) {
         safe_line!("  {line}");
     }
+    println!("{}", plan_intelligence_text(intelligence));
     terminal::presentation::section_title("Structural analysis coverage");
     for line in evidence_coverage_lines(coverage) {
         safe_line!("  {line}");
@@ -958,6 +1027,259 @@ fn print_plan(plan: &planning::ContributionPlan, coverage: &EvidenceCoverageSumm
     safe_line!(
         "This is a heuristic investigation plan, not a confirmed diagnosis or code change. Review it and select/approve any future implementation yourself."
     );
+}
+
+fn print_plan_if_requested(
+    display_full_plan: bool,
+    plan: &planning::ContributionPlan,
+    coverage: &EvidenceCoverageSummary,
+    intelligence: &Result<crate::intelligence::IntelligenceReport, String>,
+) {
+    if display_full_plan {
+        print_plan(plan, coverage, intelligence);
+    }
+}
+
+pub(crate) fn plan_intelligence_text(
+    result: &Result<crate::intelligence::IntelligenceReport, String>,
+) -> String {
+    use crate::intelligence::{
+        Claim, Observation, PlanCitation, PlanLookupOutcome, ReviewAction, Uncertainty,
+    };
+    const MAX_SECTION: usize = 12_000;
+    const RESERVED_NOTICE: usize = 300;
+    let mut output = String::from("Plan Intelligence\n");
+    let report = match result {
+        Ok(report) => report,
+        Err(_) => {
+            output.push_str("  Review unavailable: the plan artifact or original snapshot could not be validated.\n");
+            return output;
+        }
+    };
+    for limitation in report.limitations() {
+        let message = match limitation {
+            Uncertainty::OriginalReviewContextUnavailable => {
+                "Original discovery review context unavailable; only stored plan observations are shown."
+            }
+            Uncertainty::DiscoveryEvidenceTruncated => {
+                "Discovery retained incomplete scope evidence."
+            }
+            Uncertainty::LegacyMetadataUnavailable => {
+                "Legacy justification metadata is unavailable; lookup completeness is unknown."
+            }
+            Uncertainty::ReportOutputTruncated => {
+                "Evaluator output limit: some location findings or evidence were omitted."
+            }
+            Uncertainty::PlanMapTruncated(Some(
+                crate::planning::PlanTruncationReason::CandidateLimit,
+            )) => "Input plan candidate limit: candidate rows were omitted.",
+            Uncertainty::PlanMapTruncated(Some(
+                crate::planning::PlanTruncationReason::UpstreamStructuralEvidence,
+            )) => "Input plan: upstream structural evidence was truncated.",
+            Uncertainty::PlanMapTruncated(Some(
+                crate::planning::PlanTruncationReason::RelationshipTargetLimit,
+            )) => "Input plan relationship-target limit: target details were omitted.",
+            Uncertainty::PlanMapTruncated(Some(
+                crate::planning::PlanTruncationReason::TestCandidateLimit,
+            )) => "Input plan test-candidate limit: test candidates were omitted.",
+            Uncertainty::PlanMapTruncated(None) => {
+                "Legacy input plan reports truncation with unavailable reason metadata."
+            }
+            _ => "Additional evidence limitations were recorded.",
+        };
+        let _ = writeln!(output, "  {message}");
+    }
+    if report.findings().is_empty() {
+        output
+            .push_str("  No additional location findings were produced from retained evidence.\n");
+    }
+    let safe = |value: &str| terminal::escape::single_line(&bounded_report_text(value, 180));
+    let mut visible = Vec::new();
+    let mut omitted_evidence = 0;
+    for finding in report.findings().iter().take(6) {
+        let label = match finding.id.claim {
+            Claim::PlanPathReferenceRecorded => "Recorded issue reference",
+            Claim::PlanScopeLead => "Inferred scope lead to investigate",
+            Claim::PlanCandidateRecorded => "Recorded plan context",
+            Claim::PlanJustificationUnavailable => "Justification to investigate",
+            _ => continue,
+        };
+        let mut block = format!(
+            "  F{} {label}: {}\n    Impact: unassessed.\n",
+            visible.len() + 1,
+            safe(&finding.id.subject)
+        );
+        // Show exact-reference citations first for a finding making that claim.
+        let mut citations: Vec<_> = finding
+            .evidence
+            .iter()
+            .filter(|id| report.evidence().contains(id))
+            .collect();
+        citations.sort_by_key(|id| {
+            !matches!(
+                id.record().observation(),
+                Observation::PlanCandidate {
+                    citation: PlanCitation::ExactPathReference { .. },
+                    ..
+                }
+            )
+        });
+        citations.sort_by_key(|id| {
+            !matches!(
+                id.record().observation(),
+                Observation::RecordedPlanScope { .. }
+            )
+        });
+        let mut evidence_count = 0;
+        for id in citations.iter().take(3) {
+            let detail = match id.record().observation() {
+                Observation::RecordedPlanScope {
+                    scope, plan_sha256, ..
+                } => {
+                    let digest: String = plan_sha256.iter().map(|b| format!("{b:02x}")).collect();
+                    let mut detail = format!("artifact {digest}, recorded scope");
+                    for (basis, (row, item)) in &scope.witnesses {
+                        let _ = write!(detail, " {basis:?} (candidate {row}, evidence {item})");
+                    }
+                    if let Some((a, b)) = scope.competing {
+                        let _ = write!(detail, "; competing declaration candidates {a} and {b}");
+                    }
+                    if let Some(language) = &scope.language {
+                        let _ = write!(detail, "; path inventory {language:?}");
+                    }
+                    if scope.parses.is_empty() {
+                        detail.push_str("; no structural file record for this path");
+                    }
+                    for (language, status) in &scope.parses {
+                        let _ = write!(detail, "; {language:?} parse {status:?}");
+                    }
+                    for uncertainty in &scope.uncertainties {
+                        let _ = write!(detail, "; {uncertainty:?}");
+                    }
+                    detail
+                        .push_str(". Relevance to the requested change still needs verification.");
+                    detail
+                }
+                Observation::PlanCandidate {
+                    plan_sha256,
+                    candidate_index,
+                    citation,
+                    evidence_truncated,
+                    ..
+                } => {
+                    let digest: String = plan_sha256.iter().map(|b| format!("{b:02x}")).collect();
+                    let detail = match citation {
+                        PlanCitation::CandidateRow => "candidate row is present".to_owned(),
+                        PlanCitation::ExactPathReference {
+                            evidence_index,
+                            reference,
+                        } => format!(
+                            "evidence index {evidence_index}, recorded reference {}",
+                            safe(reference)
+                        ),
+                    };
+                    format!(
+                        "artifact {digest}, candidate index {candidate_index}: {detail}.{}",
+                        if *evidence_truncated {
+                            " Candidate evidence was truncated in the input plan."
+                        } else {
+                            ""
+                        }
+                    )
+                }
+                Observation::PlanJustificationLookup {
+                    plan_sha256,
+                    outcome,
+                    ..
+                } => {
+                    let digest: String = plan_sha256.iter().map(|b| format!("{b:02x}")).collect();
+                    let detail = match outcome {
+                        PlanLookupOutcome::MissingFromRetainedCandidates => {
+                            "no matching row in the retained map"
+                        }
+                        PlanLookupOutcome::CandidatesTruncated => {
+                            "lookup is incomplete because candidate rows were omitted"
+                        }
+                        PlanLookupOutcome::LegacyMetadataUnavailable => {
+                            "legacy metadata cannot establish lookup completeness"
+                        }
+                    };
+                    format!("artifact {digest}, exact-path lookup: {detail}.")
+                }
+                _ => continue,
+            };
+            evidence_count += 1;
+            let _ = writeln!(block, "    E{evidence_count}: {detail}");
+        }
+        if evidence_count == 0 {
+            continue;
+        }
+        if finding.uncertainties.contains(&Uncertainty::Evidence(
+            crate::analysis::evidence_reporting::EvidenceUncertainty::EvidenceTruncated,
+        )) && !citations.iter().take(3).any(|id| {
+            matches!(
+                id.record().observation(),
+                Observation::PlanCandidate {
+                    evidence_truncated: true,
+                    ..
+                }
+            )
+        }) {
+            block.push_str("    Candidate evidence was truncated in the input plan; its citation is outside this display limit.\n");
+        }
+        if finding.id.claim == Claim::PlanPathReferenceRecorded {
+            block.push_str("    The reference identifies a file; declaration relevance still needs investigation.\n");
+        }
+        if output.chars().count() + block.chars().count() > MAX_SECTION - RESERVED_NOTICE {
+            break;
+        }
+        omitted_evidence += citations.len().saturating_sub(evidence_count);
+        output.push_str(&block);
+        visible.push(&finding.id);
+    }
+    let mut rendered_recommendations = 0;
+    for recommendation in report.recommendations() {
+        if rendered_recommendations == 12 {
+            break;
+        }
+        if !recommendation
+            .findings
+            .iter()
+            .all(|id| visible.contains(&id))
+        {
+            continue;
+        }
+        let action = match recommendation.action {
+            ReviewAction::InspectReferencedLocation => {
+                "Inspect the referenced file against the requested behavior."
+            }
+            ReviewAction::InvestigatePlanJustification => {
+                "Investigate how this location relates to the intended outcome."
+            }
+            _ => continue,
+        };
+        let references = recommendation
+            .findings
+            .iter()
+            .map(|id| format!("F{}", visible.iter().position(|f| *f == id).unwrap() + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let line = format!("  Review ({references}, evidence above): {action}\n");
+        if output.chars().count() + line.chars().count() > MAX_SECTION - RESERVED_NOTICE {
+            break;
+        }
+        output.push_str(&line);
+        rendered_recommendations += 1;
+    }
+    let omitted_findings = report.findings().len() - visible.len();
+    let omitted_recommendations = report.recommendations().len() - rendered_recommendations;
+    if omitted_findings + omitted_recommendations + omitted_evidence > 0 {
+        let _ = writeln!(
+            output,
+            "  CLI display limits: {omitted_findings} finding(s), {omitted_evidence} evidence item(s) within displayed findings, and {omitted_recommendations} recommendation(s) omitted."
+        );
+    }
+    output
 }
 
 fn change_justification_lines(
@@ -2159,6 +2481,7 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
             ClaimSupport::Insufficient => "Insufficient evidence",
         };
         let claim = match finding.id.claim {
+            Claim::RelationshipComparison => "relationship comparison (in-memory only)".to_owned(),
             Claim::IdentifierNamed => format!("issue names identifier {}", finding.id.subject),
             Claim::CandidateRelevance => format!("candidate relevance for {}", finding.id.subject),
             Claim::PathNamed => format!("issue names path {}", finding.id.subject),
@@ -2168,6 +2491,12 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
             }
             Claim::LabelRecorded => format!("issue label {}", finding.id.subject),
             Claim::PlanJustificationUnavailable => "plan justification".to_owned(),
+            Claim::IntentPathCorrespondence | Claim::IntentAlignmentToInvestigate => {
+                "stated edit".to_owned()
+            }
+            Claim::PlanScopeLead => "scope lead".to_owned(),
+            Claim::PlanCandidateRecorded => "candidate recorded in plan".to_owned(),
+            Claim::PlanPathReferenceRecorded => "path reference recorded in plan".to_owned(),
         };
         let _ = writeln!(
             output,
@@ -2219,7 +2548,15 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
                     format!("issue text names {identifier}")
                 }
                 Observation::IssueLabel { label } => format!("issue carries label {label:?}"),
-                Observation::PlanJustificationLookup { path, .. } => {
+                Observation::RelationshipReview { .. } => {
+                    "original-pass relationship observation".to_owned()
+                }
+                Observation::StatedEdit { edit, .. } => format!("stated edit for {}", edit.path),
+                Observation::ArtifactScope { path, .. }
+                | Observation::PlanLocationLookup { path, .. }
+                | Observation::PlanJustificationLookup { path, .. }
+                | Observation::RecordedPlanScope { path, .. }
+                | Observation::PlanCandidate { path, .. } => {
                     format!("plan lookup for {path}")
                 }
                 Observation::PatchOperation { path, .. } => format!("patch operation for {path}"),
@@ -2245,6 +2582,14 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
                 Uncertainty::RepositoryExclusions => "some repository paths were excluded",
                 Uncertainty::CoverageDetailsOmitted => "some coverage details were omitted",
                 Uncertainty::LanguageUnverified => "language attribution is unverified",
+                Uncertainty::PlanMapTruncated(_) => "input plan map was truncated",
+                Uncertainty::ReportOutputTruncated => "report details were omitted",
+                Uncertainty::OriginalReviewContextUnavailable => {
+                    "original review context unavailable"
+                }
+                Uncertainty::DiscoveryEvidenceTruncated => "discovery evidence truncated",
+                Uncertainty::PathScopeUnavailable => "path has no retained scope context",
+                Uncertainty::PathParseStateUnavailable => "path has no retained parse state",
             };
             let _ = writeln!(output, "       Uncertainty: {label}");
         }

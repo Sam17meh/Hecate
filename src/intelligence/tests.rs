@@ -5,7 +5,7 @@ use crate::discovery::{discover_opportunities, discover_opportunities_with_struc
 use std::collections::BTreeSet;
 use std::path::Path;
 
-fn repository() -> GitHubRepository {
+pub(super) fn repository() -> GitHubRepository {
     GitHubRepository {
         owner: "example".into(),
         name: "project".into(),
@@ -15,7 +15,7 @@ fn repository() -> GitHubRepository {
     }
 }
 
-fn issue(number: u64, title: &str) -> GitHubIssue {
+pub(super) fn issue(number: u64, title: &str) -> GitHubIssue {
     GitHubIssue {
         number,
         title: title.into(),

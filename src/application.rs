@@ -198,6 +198,32 @@ pub fn investigate_github_issue_with_coverage(
     Ok((report.github_repository, plan, coverage))
 }
 
+pub(crate) fn investigate_with_plan_intelligence(
+    input: &str,
+    issue_number: u64,
+) -> Result<
+    (
+        GitHubRepository,
+        ContributionPlan,
+        EvidenceCoverageSummary,
+        Result<crate::intelligence::IntelligenceReport, String>,
+    ),
+    String,
+> {
+    let discovery = discover_github_contributions(input)?;
+    let (plan, bound_input) =
+        crate::intelligence::plan::PlanInput::generate_with_plan(&discovery, issue_number)?;
+    let intelligence = bound_input.and_then(|input| evaluate_generated_plan(&input));
+    let coverage = build_evidence_coverage(&discovery.analysis.structural_index());
+    Ok((discovery.github_repository, plan, coverage, intelligence))
+}
+
+pub(crate) fn evaluate_generated_plan(
+    input: &crate::intelligence::plan::PlanInput,
+) -> Result<crate::intelligence::IntelligenceReport, String> {
+    crate::intelligence::plan::evaluate(input).map_err(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -12,6 +12,7 @@ use crate::github::{GitHubIssue, GitHubRepository};
 use crate::inspection::LanguageDetection;
 use sha2::{Digest, Sha256};
 pub mod opportunity;
+pub mod plan;
 use std::sync::Arc;
 
 // A report describes one contribution, even when discovery returns many issues.
@@ -62,6 +63,10 @@ impl ContributionSubject {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Observation {
+    RelationshipReview {
+        plan_sha256: [u8; 32],
+        observation: plan::consistency::RelationshipObservation,
+    },
     ExactPathReference {
         reference: String,
         path: String,
@@ -98,6 +103,34 @@ pub enum Observation {
         path: String,
         outcome: PlanLookupOutcome,
     },
+    /// Zero-based positions in the exact stored artifact. A row citation alone
+    /// establishes presence, including for purely heuristic candidates.
+    PlanCandidate {
+        plan_sha256: [u8; 32],
+        path: String,
+        candidate_index: usize,
+        citation: PlanCitation,
+        evidence_truncated: bool,
+    },
+    RecordedPlanScope {
+        plan_sha256: [u8; 32],
+        path: String,
+        scope: plan::scope::RecordedScope,
+    },
+    ArtifactScope {
+        plan_sha256: [u8; 32],
+        path: String,
+        scope: plan::scope::RecordedScope,
+    },
+    StatedEdit {
+        plan_sha256: [u8; 32],
+        edit: plan::intent::StatedEdit,
+    },
+    PlanLocationLookup {
+        plan_sha256: [u8; 32],
+        path: String,
+        first_location_index: Option<usize>,
+    },
     PatchOperation {
         patch_sha256: [u8; 32],
         path: String,
@@ -116,6 +149,16 @@ pub enum PlanLookupOutcome {
     MissingFromRetainedCandidates,
     CandidatesTruncated,
     LegacyMetadataUnavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PlanCitation {
+    CandidateRow,
+
+    ExactPathReference {
+        evidence_index: usize,
+        reference: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -148,6 +191,7 @@ impl EvidenceRecord {
         mut observation: Observation,
     ) -> Result<EvidenceId, &'static str> {
         match &mut observation {
+            Observation::RelationshipReview { observation, .. } => observation.validate()?,
             Observation::ExactPathReference {
                 reference, path, ..
             } => {
@@ -182,7 +226,17 @@ impl EvidenceRecord {
                 check_field(token)?;
                 check_field(path)?;
             }
-            Observation::PlanJustificationLookup { path, .. }
+            Observation::PlanCandidate { path, citation, .. } => {
+                check_field(path)?;
+                if let PlanCitation::ExactPathReference { reference, .. } = citation {
+                    check_field(reference)?;
+                }
+            }
+            Observation::StatedEdit { edit, .. } => edit.validate()?,
+            Observation::ArtifactScope { path, .. }
+            | Observation::PlanLocationLookup { path, .. }
+            | Observation::RecordedPlanScope { path, .. }
+            | Observation::PlanJustificationLookup { path, .. }
             | Observation::PatchOperation { path, .. } => check_field(path)?,
         }
         Ok(EvidenceId(Arc::new(Self {
@@ -263,9 +317,15 @@ pub enum Layer {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Claim {
+    RelationshipComparison,
+    IntentPathCorrespondence,
+    IntentAlignmentToInvestigate,
     IdentifierNamed,
     CandidateRelevance,
     PlanJustificationUnavailable,
+    PlanCandidateRecorded,
+    PlanScopeLead,
+    PlanPathReferenceRecorded,
     PathNamed,
     FilenameLead,
     LanguageAttribution,
@@ -303,6 +363,12 @@ pub enum Uncertainty {
     RepositoryExclusions,
     CoverageDetailsOmitted,
     LanguageUnverified,
+    PlanMapTruncated(Option<crate::planning::PlanTruncationReason>),
+    ReportOutputTruncated,
+    OriginalReviewContextUnavailable,
+    DiscoveryEvidenceTruncated,
+    PathScopeUnavailable,
+    PathParseStateUnavailable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
