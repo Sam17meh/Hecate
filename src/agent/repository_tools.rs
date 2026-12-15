@@ -1275,12 +1275,12 @@ fn display_path(path: &Path) -> String {
 }
 
 #[cfg(windows)]
-fn git_null_device() -> &'static str {
+pub(crate) fn git_null_device() -> &'static str {
     "NUL"
 }
 
 #[cfg(not(windows))]
-fn git_null_device() -> &'static str {
+pub(crate) fn git_null_device() -> &'static str {
     "/dev/null"
 }
 

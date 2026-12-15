@@ -61,10 +61,21 @@ impl StatedEdit {
     }
 }
 
+// Value comparisons stay deterministic. Only the private allocation identifies acceptance.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Acceptance(Arc<()>);
+
+impl Acceptance {
+    pub(super) fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// The borrow keeps the original input and its review context alive and immutable.
 pub(crate) struct BoundChangeIntent<'a> {
     origin: &'a PlanInput,
     edits: Vec<StatedEdit>,
+    acceptance: Acceptance,
 }
 
 impl<'a> BoundChangeIntent<'a> {
@@ -73,6 +84,9 @@ impl<'a> BoundChangeIntent<'a> {
     }
     pub(super) fn edits(&self) -> &[StatedEdit] {
         &self.edits
+    }
+    pub(super) fn acceptance(&self) -> Acceptance {
+        self.acceptance.clone()
     }
 }
 
@@ -93,6 +107,7 @@ impl PlanInput {
         Ok(BoundChangeIntent {
             origin: self,
             edits,
+            acceptance: Acceptance(Arc::new(())),
         })
     }
 }

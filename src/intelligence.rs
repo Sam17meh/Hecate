@@ -63,6 +63,12 @@ impl ContributionSubject {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Observation {
+    CargoReview(Arc<plan::cargo::CargoObservation>),
+    CargoStatedEdit(Arc<plan::cargo::CargoStatedEdit>),
+    LocalPatternReview {
+        plan_sha256: [u8; 32],
+        observation: plan::consistency::LocalPatternObservation,
+    },
     RelationshipReview {
         plan_sha256: [u8; 32],
         observation: plan::consistency::RelationshipObservation,
@@ -191,6 +197,17 @@ impl EvidenceRecord {
         mut observation: Observation,
     ) -> Result<EvidenceId, &'static str> {
         match &mut observation {
+            Observation::CargoReview(review) => {
+                if review.subject() != subject {
+                    return Err("Cargo observation belongs to another contribution snapshot");
+                }
+            }
+            Observation::CargoStatedEdit(stated) => {
+                if stated.subject() != subject {
+                    return Err("Cargo edit belongs to another contribution snapshot");
+                }
+            }
+            Observation::LocalPatternReview { observation, .. } => observation.validate()?,
             Observation::RelationshipReview { observation, .. } => observation.validate()?,
             Observation::ExactPathReference {
                 reference, path, ..
@@ -317,6 +334,9 @@ pub enum Layer {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Claim {
+    CargoDeclaration,
+    CargoLockfile,
+    LocalPatternComparison,
     RelationshipComparison,
     IntentPathCorrespondence,
     IntentAlignmentToInvestigate,
@@ -440,13 +460,37 @@ impl IntelligenceReport {
             check_field(&finding.id.subject)?;
             canonicalize(&mut finding.evidence, MAX_REFERENCES)?;
             canonicalize(&mut finding.uncertainties, MAX_UNCERTAINTIES)?;
-            if finding.evidence.is_empty()
-                || finding
-                    .evidence
-                    .iter()
-                    .any(|id| evidence.binary_search(id).is_err())
-            {
+            if finding.evidence.is_empty() {
                 return Err("finding needs retained evidence");
+            }
+            let mut cargo = matches!(
+                finding.id.claim,
+                Claim::CargoDeclaration | Claim::CargoLockfile
+            );
+            for id in &finding.evidence {
+                let index = evidence
+                    .binary_search(id)
+                    .map_err(|_| "finding needs retained evidence")?;
+                // Equal content can belong to a different acceptance. Require the sealed citation.
+                let retained = match (
+                    id.record().observation(),
+                    evidence[index].record().observation(),
+                ) {
+                    (Observation::CargoReview(a), Observation::CargoReview(b)) => {
+                        a.same_acceptance(b)
+                    }
+                    (Observation::CargoStatedEdit(a), Observation::CargoStatedEdit(b)) => {
+                        a.same_acceptance(b)
+                    }
+                    _ => continue,
+                };
+                if !retained {
+                    return Err("Cargo citation differs from retained evidence");
+                }
+                cargo = true;
+            }
+            if cargo {
+                plan::cargo::validate_finding(layer, finding)?;
             }
         }
         findings.sort_unstable_by(|a, b| a.id.cmp(&b.id));

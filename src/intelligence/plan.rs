@@ -1,5 +1,6 @@
 //! Read-only, file-level observations about one validated plan artifact.
 use super::*;
+pub(crate) mod cargo;
 pub(crate) mod consistency;
 pub(crate) mod intent;
 pub(crate) mod scope;
@@ -12,7 +13,7 @@ use crate::workspace::{decode_plan, encode_plan};
 use std::collections::BTreeSet;
 
 /// Retain this pair at generation time. Schema v1 cannot reconstruct it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OriginalPlanBinding {
     subject: ContributionSubject,
     digest: [u8; 32],

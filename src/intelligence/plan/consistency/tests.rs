@@ -113,6 +113,769 @@ fn integrity(report: &IntelligenceReport, count: usize) {
     );
 }
 
+fn rust_fixture(lib: &str, files: &[(&str, &str)]) -> PlanInput {
+    rust_fixture_with(lib, files, |_| {})
+}
+
+fn rust_fixture_with(
+    lib: &str,
+    files: &[(&str, &str)],
+    prepare: impl FnOnce(&mut DiscoveryReport),
+) -> PlanInput {
+    use std::{fs, time::SystemTime};
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("hecate-pattern-{}-{nonce}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    for (path, source) in std::iter::once(("src/lib.rs", lib)).chain(files.iter().copied()) {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source).unwrap();
+    }
+    // Keep the reviewed file outside the plan so unresolved imports don't enter stored plan rows.
+    fs::write(root.join("src/anchor.rs"), "pub fn refresh_cache() {}").unwrap();
+    let mut report = crate::intelligence::plan::tests::discovery_at(&root, "src/anchor.rs");
+    prepare(&mut report);
+    let input = PlanInput::generate_with_relationships(&report, 1).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    input
+}
+
+fn source_review(
+    input: &PlanInput,
+    path: &str,
+    mut check: LocalPatternCheck,
+) -> (LocalPatternOutcome, usize, usize) {
+    check.edit.path = path.into();
+    local_outcome(&local_review(input, &[check]))
+}
+
+#[test]
+fn grouped_wildcards_block_only_their_import_context() {
+    for group in ["*", "Named, *", "Named, nested::{*}"] {
+        let source = format!("use crate::a;\nuse crate::b;\nuse crate::utilities::{{{group}}};");
+        let input = rust_fixture_with(&source, &[], |d| {
+            let imports = &d.analysis.imports;
+            assert_eq!(imports.unsupported_groups.records.len(), 1);
+            let glob = &imports.unsupported_groups.records[0];
+            assert_eq!(glob.line, 3);
+            assert_eq!(
+                glob.inherited_glob.as_deref().unwrap(),
+                if group.contains("nested") {
+                    "crate::utilities::nested"
+                } else {
+                    "crate::utilities"
+                }
+            );
+            assert_eq!(imports.imports.len(), if group == "*" { 2 } else { 3 });
+        });
+        assert_eq!(
+            source_review(&input, "src/lib.rs", import_check(RustImportForm::Crate)).0,
+            LocalPatternOutcome::Unavailable
+        );
+    }
+    let input = rust_fixture(
+        "use crate::a;\nuse crate::b;\nmod other { use crate::utilities::{*}; }",
+        &[],
+    );
+    assert_eq!(
+        source_review(&input, "src/lib.rs", import_check(RustImportForm::Crate)),
+        (LocalPatternOutcome::MatchesLocalExamples, 2, 0)
+    );
+}
+
+#[test]
+fn absolute_groups_are_unsupported_without_adding_ranked_imports() {
+    for group in [
+        "::{std::collections::*}",
+        "::{std::fmt::Debug, std::collections::*}",
+        "::{std::{fmt::Debug, collections::{*}}}",
+        "{::{std::collections::*}}",
+    ] {
+        let source = format!("use crate::a;\nuse crate::b;\nuse {group};");
+        let input = rust_fixture_with(&source, &[], |d| {
+            let imports = &d.analysis.imports;
+            assert_eq!(imports.imports.len(), 2, "{group}");
+            let records = &imports.unsupported_groups.records;
+            assert_eq!(records.len(), 1, "{group}");
+            assert!(records[0].inherited_glob.is_none());
+            assert_eq!(records[0].line, 3);
+        });
+        for form in [RustImportForm::Crate, RustImportForm::Bare] {
+            assert_eq!(
+                source_review(&input, "src/lib.rs", import_check(form)).0,
+                LocalPatternOutcome::Unavailable,
+                "{group}"
+            );
+        }
+    }
+}
+
+#[test]
+fn exhausted_group_budget_withholds_comparisons_after_discarding_records() {
+    let source = format!(
+        "use crate::a;\nuse {}::{{{}}};\nuse crate::b;",
+        "x".repeat(3830),
+        "*,".repeat(513)
+    );
+    let input = rust_fixture_with(&source, &[], |d| {
+        let imports = &d.analysis.imports;
+        assert_eq!(imports.imports.len(), 2);
+        assert!(imports.unsupported_groups.incomplete);
+        assert!(imports.unsupported_groups.records.is_empty());
+    });
+    for form in [RustImportForm::Crate, RustImportForm::Bare] {
+        assert_eq!(
+            source_review(&input, "src/lib.rs", import_check(form)),
+            (LocalPatternOutcome::Unavailable, 2, 0)
+        );
+    }
+}
+
+#[test]
+fn decoy_imports_and_descendants_inherit_uncertain_ownership() {
+    for (lib, extra) in [
+        ("#[path = \"custom/a.rs\"]\nmod a;", "src/custom/a.rs"),
+        (
+            "#[cfg_attr(feature = \"alt\", path = \"custom/a.rs\")]\nmod a;",
+            "src/custom/a.rs",
+        ),
+        ("mod a;", "src/a/mod.rs"),
+    ] {
+        let input = rust_fixture_with(
+            lib,
+            &[
+                ("src/a.rs", "mod child;\nuse crate::one;\nuse crate::two;"),
+                ("src/a/child.rs", "use crate::one;\nuse crate::two;"),
+                (extra, ""),
+            ],
+            |d| {
+                assert_eq!(d.analysis.structural.imports.len(), 4);
+                assert!(
+                    d.analysis
+                        .module_index
+                        .modules
+                        .iter()
+                        .any(|m| m.file == "src/a.rs")
+                );
+            },
+        );
+        for file in ["src/a.rs", "src/a/child.rs"] {
+            assert_eq!(
+                source_review(&input, file, import_check(RustImportForm::Crate)).0,
+                LocalPatternOutcome::Unavailable,
+                "{lib} {file}"
+            );
+        }
+    }
+}
+
+#[test]
+fn both_patterns_use_the_generated_input_after_repository_deletion() {
+    let input = rust_fixture(
+        "mod a; mod b;",
+        &[
+            ("src/a.rs", "use crate::one;\nuse crate::two;"),
+            ("src/b.rs", ""),
+        ],
+    );
+    let mut layout = module_check("src/new.rs");
+    layout.edit.path = "src/lib.rs".into();
+    let mut imports = import_check(RustImportForm::Crate);
+    imports.edit.path = "src/a.rs".into();
+    let report = local_review(&input, &[layout, imports]);
+    assert_eq!(report.findings().len(), 2);
+    for finding in report.findings() {
+        assert_eq!(finding.impact, Impact::Unassessed);
+        assert!(finding.evidence.iter().any(|e| matches!(
+            e.record().observation(),
+            Observation::LocalPatternReview {
+                observation: LocalPatternObservation::Comparison {
+                    outcome: LocalPatternOutcome::MatchesLocalExamples,
+                    examples: 2,
+                    ..
+                },
+                ..
+            }
+        )));
+    }
+}
+
+#[test]
+fn import_declaration_lines_bound_independence() {
+    for source in [
+        "use crate::a; use crate::b;",
+        "use crate::{a, b};",
+        "use crate::{a::{b, c}, d};",
+        "use crate::{\n a,\n b,\n};",
+    ] {
+        let d = rust_fixture(source, &[]);
+        assert_eq!(
+            source_review(&d, "src/lib.rs", import_check(RustImportForm::Crate)),
+            (LocalPatternOutcome::InsufficientExamples, 1, 0),
+            "{source}"
+        );
+        let d = rust_fixture_with(source, &[], |d| {
+            let a = &mut d.analysis.structural;
+            assert!(a.imports.len() >= 2);
+            let mut duplicate = a.imports[0].clone();
+            let mut edge = a
+                .relationships
+                .iter()
+                .find(|r| r.source == duplicate.id)
+                .unwrap()
+                .clone();
+            duplicate.id.0.push_str("-duplicate");
+            edge.source = duplicate.id.clone();
+            a.imports.push(duplicate);
+            a.relationships.push(edge);
+        });
+        assert_eq!(
+            source_review(&d, "src/lib.rs", import_check(RustImportForm::Crate)),
+            (LocalPatternOutcome::InsufficientExamples, 1, 0)
+        );
+    }
+}
+
+#[test]
+fn oversized_import_context_is_omitted_before_retention() {
+    let input = rust_fixture_with("use crate::a;\nuse crate::b;\nuse crate::c;", &[], |d| {
+        let LanguageImportDetails::Rust(details) = &mut d.analysis.structural.imports[2].details
+        else {
+            unreachable!()
+        };
+        details.module_context = vec!["nested".into(); 65];
+    });
+    assert!(
+        input.consistency.as_ref().unwrap().paths["src/lib.rs"]
+            .coverage
+            .facts_omitted
+    );
+    let mut c = import_check(RustImportForm::Crate);
+    c.edit.path = "src/lib.rs".into();
+    assert_eq!(
+        local_outcome(&local_review(&input, &[c])).0,
+        LocalPatternOutcome::Unavailable
+    );
+}
+
+#[test]
+fn import_owners_must_agree() {
+    let source = "use crate::a;\nuse crate::b;";
+    let d = rust_fixture_with(
+        "mod shared;",
+        &[("src/main.rs", "mod shared;"), ("src/shared.rs", source)],
+        |d| assert_eq!(d.analysis.structural.imports.len(), 4),
+    );
+    assert_eq!(
+        source_review(&d, "src/shared.rs", import_check(RustImportForm::Crate)).0,
+        LocalPatternOutcome::Unavailable
+    );
+    let d = rust_fixture_with(source, &[], |d| {
+        d.analysis.structural.imports[0].parent_scope = Some(StructuralId("different".into()));
+    });
+    assert_eq!(
+        source_review(&d, "src/lib.rs", import_check(RustImportForm::Crate)).0,
+        LocalPatternOutcome::Unavailable
+    );
+}
+
+#[test]
+fn import_qualifiers_and_unsupported_properties_are_local() {
+    let check = import_check(RustImportForm::Crate);
+    let d = rust_fixture(
+        "use crate ::a;\nuse crate ::b;\nmod inner { use crate::c as C; }",
+        &[],
+    );
+    assert_eq!(
+        source_review(&d, "src/lib.rs", check.clone()),
+        (LocalPatternOutcome::MatchesLocalExamples, 2, 0)
+    );
+    let d = rust_fixture(
+        "use crate /* comment */ ::a;\nuse crate /* comment */ ::b;",
+        &[],
+    );
+    assert_eq!(
+        source_review(&d, "src/lib.rs", check.clone()).0,
+        LocalPatternOutcome::Unavailable
+    );
+    let d = rust_fixture("use crate::a; use self::b;\nuse crate::c;", &[]);
+    assert_eq!(
+        source_review(&d, "src/lib.rs", check).0,
+        LocalPatternOutcome::Unavailable
+    );
+}
+
+#[test]
+fn conventional_decoys_and_competing_targets_block_layout() {
+    let check = module_check("src/new.rs");
+    let files = [("src/a.rs", ""), ("src/b.rs", ""), ("src/c.rs", "")];
+    for (source, extra) in [
+        (
+            "#[path = \"custom/a.rs\"]\nmod a; mod b; mod c;",
+            "src/custom/a.rs",
+        ),
+        ("mod a; mod b; mod c;", "src/a/mod.rs"),
+    ] {
+        let mut fixture = files.to_vec();
+        fixture.push((extra, ""));
+        let d = rust_fixture_with(source, &fixture, |d| {
+            assert!(
+                d.analysis
+                    .dependency_graph
+                    .dependencies
+                    .iter()
+                    .any(|dep| dep.target == "src/a.rs")
+            );
+        });
+        assert_eq!(
+            source_review(&d, "src/lib.rs", check.clone()).0,
+            LocalPatternOutcome::Unavailable
+        );
+    }
+    let d = rust_fixture("mod a; mod b; mod c;", &files);
+    assert_eq!(
+        source_review(&d, "src/lib.rs", check.clone()).0,
+        LocalPatternOutcome::MatchesLocalExamples
+    );
+    let d = rust_fixture_with("mod a; mod b; mod c;", &files, |d| {
+        let a = &mut d.analysis.structural;
+        let edge = a
+            .relationships
+            .iter_mut()
+            .find(|r| r.kind == RelationshipKind::ModuleDependency)
+            .unwrap();
+        edge.target_candidates = a.files.iter().map(|f| f.id.clone()).collect();
+    });
+    assert_eq!(
+        source_review(&d, "src/lib.rs", check).0,
+        LocalPatternOutcome::Unavailable
+    );
+}
+
+#[test]
+fn saturated_pattern_reports_show_the_late_contradiction() {
+    let input = rust_fixture(
+        "use crate::a;\nuse crate::b;\nuse crate::c;\nuse crate::d;\nuse crate::e;\nuse crate::f;\nuse self::g;",
+        &[],
+    );
+    let mut checks: Vec<_> = (0..MAX_CHECKS)
+        .map(|n| {
+            let mut c = import_check(RustImportForm::Crate);
+            c.edit.path = "src/lib.rs".into();
+            c.edit.description = Some(format!("statement {n}"));
+            c
+        })
+        .collect();
+    let r = local_review(&input, &checks);
+    checks.reverse();
+    assert_eq!(r, local_review(&input, &checks));
+    assert_eq!(
+        local_outcome(&r),
+        (LocalPatternOutcome::ConflictingExamples, 7, 2)
+    );
+    assert_eq!(r.findings().len(), MAX_CHECKS);
+    assert_eq!(r.recommendations().len(), MAX_CHECKS);
+    assert!(r.evidence().len() <= MAX_EVIDENCE);
+    for f in r.findings() {
+        assert_eq!(f.impact, Impact::Unassessed);
+        assert_eq!(f.evidence.len(), 8);
+        assert!(f.evidence.iter().all(|e| r.evidence().contains(e)));
+        assert!(
+            r.recommendations()
+                .iter()
+                .any(|rec| rec.findings == [f.id.clone()])
+        );
+        let forms: BTreeSet<_> = f
+            .evidence
+            .iter()
+            .filter_map(|e| match e.record().observation() {
+                Observation::LocalPatternReview {
+                    observation:
+                        LocalPatternObservation::Fact(RelationshipFact {
+                            detail: RelationshipDetail::RustImport { form, .. },
+                            ..
+                        }),
+                    ..
+                } => *form,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            forms,
+            BTreeSet::from([RustImportForm::Crate, RustImportForm::SelfModule])
+        );
+    }
+}
+
+fn local_review(input: &PlanInput, checks: &[LocalPatternCheck]) -> IntelligenceReport {
+    let edits: BTreeSet<_> = checks.iter().map(|c| c.edit.clone()).collect();
+    let intent = input
+        .bind_intent(&edits.into_iter().collect::<Vec<_>>())
+        .unwrap();
+    let bound = input.bind_local_pattern_checks(&intent, checks).unwrap();
+    evaluate_local_patterns(input, &intent, &bound).unwrap()
+}
+
+fn local_outcome(report: &IntelligenceReport) -> (LocalPatternOutcome, usize, usize) {
+    let finding = &report.findings()[0];
+    assert_eq!(finding.impact, Impact::Unassessed);
+    assert!(
+        finding
+            .evidence
+            .iter()
+            .all(|e| report.evidence().contains(e))
+    );
+    assert!(
+        finding
+            .evidence
+            .iter()
+            .any(|e| matches!(e.record().observation(), Observation::StatedEdit { .. }))
+    );
+    report
+        .evidence()
+        .iter()
+        .find_map(|e| match e.record().observation() {
+            Observation::LocalPatternReview {
+                observation:
+                    LocalPatternObservation::Comparison {
+                        outcome,
+                        examples,
+                        omitted,
+                        ..
+                    },
+                ..
+            } => Some((*outcome, *examples, *omitted)),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn module_check(path: &str) -> LocalPatternCheck {
+    LocalPatternCheck {
+        edit: check("outside.rs", "target.rs").edit,
+        pattern: LocalPattern::RustSiblingModuleLayout {
+            module_context: vec![],
+            module_name: "new".into(),
+            proposed_path: path.into(),
+        },
+    }
+}
+
+fn add_module(d: &mut DiscoveryReport, name: &str, directory: bool) {
+    let target = if directory {
+        format!("outside/{name}/mod.rs")
+    } else {
+        format!("outside/{name}.rs")
+    };
+    file(d, &target, LanguageId::Rust, ParseStatus::Complete);
+    let mut r = relation("outside.rs", &target);
+    d.analysis
+        .dependency_graph
+        .dependencies
+        .push(crate::analysis::dependencies::Dependency {
+            source: "outside.rs".into(),
+            target,
+            module_name: name.into(),
+            module_context: vec![],
+            conventional_layout: true,
+        });
+    r.details = LanguageRelationshipDetails::RustModuleDeclaration {
+        module_name: name.into(),
+        module_context: vec![],
+    };
+    d.analysis.structural.relationships.push(r);
+}
+
+fn import_check(form: RustImportForm) -> LocalPatternCheck {
+    LocalPatternCheck {
+        edit: check("outside.rs", "target.rs").edit,
+        pattern: LocalPattern::RustImportForm {
+            module_context: vec![],
+            proposed: form,
+        },
+    }
+}
+
+fn add_import(d: &mut DiscoveryReport, id: &str, line: usize, spelling: &str, alias: Option<&str>) {
+    use crate::analysis::structural::{
+        ImportKind, ImportResolution, LanguageImportDetails, RustImportDetails, StructuralImport,
+    };
+    d.analysis.structural.imports.push(StructuralImport {
+        id: StructuralId(id.into()),
+        file: "outside.rs".into(),
+        language: LanguageId::Rust,
+        spelling: spelling.into(),
+        kind: ImportKind::Use,
+        range: SourceRange::from_lines(line, line).unwrap(),
+        parent_scope: Some(StructuralId("outside".into())),
+        resolution: ImportResolution::Resolved,
+        target_file: None,
+        target_symbol: None,
+        details: LanguageImportDetails::Rust(RustImportDetails {
+            crate_root: "outside.rs".into(),
+            module_context: vec![],
+            alias: alias.map(str::to_owned),
+            is_glob: false,
+            cargo_dependency: None,
+        }),
+    });
+    d.analysis
+        .structural
+        .relationships
+        .push(StructuralRelationship {
+            source: StructuralId(id.into()),
+            target: None,
+            target_candidates: vec![],
+            target_path: None,
+            kind: RelationshipKind::ImportTarget,
+            details: LanguageRelationshipDetails::RustImport,
+        });
+}
+
+#[test]
+fn module_patterns_require_complete_agreeing_independent_declarations() {
+    let mut d = fixture();
+    d.analysis.structural.relationships.clear();
+    add_module(&mut d, "a", false);
+    let one = PlanInput::generate_with_relationships(&d, 1).unwrap();
+    assert_eq!(
+        local_outcome(&local_review(&one, &[module_check("outside/new.rs")])).0,
+        LocalPatternOutcome::InsufficientExamples
+    );
+    d.analysis
+        .structural
+        .relationships
+        .push(d.analysis.structural.relationships.last().unwrap().clone());
+    let duplicate = PlanInput::generate_with_relationships(&d, 1).unwrap();
+    assert_eq!(
+        local_outcome(&local_review(&duplicate, &[module_check("outside/new.rs")])).1,
+        1
+    );
+    add_module(&mut d, "b", false);
+    let agreeing = PlanInput::generate_with_relationships(&d, 1).unwrap();
+    assert_eq!(
+        local_outcome(&local_review(&agreeing, &[module_check("outside/new.rs")])).0,
+        LocalPatternOutcome::MatchesLocalExamples
+    );
+    assert_eq!(
+        local_outcome(&local_review(
+            &agreeing,
+            &[module_check("outside/new/mod.rs")]
+        ))
+        .0,
+        LocalPatternOutcome::DiffersFromLocalExamples
+    );
+    assert_eq!(
+        local_outcome(&local_review(&agreeing, &[module_check("custom/new.rs")])).0,
+        LocalPatternOutcome::Unavailable
+    );
+    let mut custom = fixture();
+    custom.analysis.structural.relationships.clear();
+    add_module(&mut custom, "a", false);
+    add_module(&mut custom, "b", false);
+    let relation = custom.analysis.structural.relationships.iter_mut().find(|r| matches!(&r.details, LanguageRelationshipDetails::RustModuleDeclaration { module_name, .. } if module_name == "b")).unwrap();
+    relation.target = Some(StructuralId("target.rs".into()));
+    relation.target_path = Some("target.rs".into());
+    let custom = PlanInput::generate_with_relationships(&custom, 1).unwrap();
+    assert_eq!(
+        local_outcome(&local_review(&custom, &[module_check("outside/new.rs")])).0,
+        LocalPatternOutcome::Unavailable
+    );
+    for n in ["c", "d", "e", "f"] {
+        add_module(&mut d, n, false);
+    }
+    add_module(&mut d, "z", true);
+    let conflicting = PlanInput::generate_with_relationships(&d, 1).unwrap();
+    assert_eq!(
+        local_outcome(&local_review(
+            &conflicting,
+            &[module_check("outside/new.rs")]
+        )),
+        (LocalPatternOutcome::ConflictingExamples, 7, 2)
+    );
+    d.analysis.structural.relationships.reverse();
+    d.analysis.structural.files.reverse();
+    let reordered = PlanInput::generate_with_relationships(&d, 1).unwrap();
+    assert_eq!(
+        local_review(&conflicting, &[module_check("outside/new.rs")]),
+        local_review(&reordered, &[module_check("outside/new.rs")])
+    );
+}
+
+#[test]
+fn import_patterns_deduplicate_grouped_leaves_and_reject_unsupported_or_ambiguous_facts() {
+    let mut d = fixture();
+    d.analysis
+        .module_index
+        .modules
+        .push(crate::analysis::module_index::ModuleRecord {
+            file: "outside.rs".into(),
+            crate_root: "outside.rs".into(),
+            module_path: vec![],
+        });
+    add_import(&mut d, "one", 1, "crate::a", None);
+    add_import(&mut d, "group-a", 2, "crate::b", None);
+    add_import(&mut d, "group-b", 2, "crate::c", None);
+    let agreeing = PlanInput::generate_with_relationships(&d, 1).unwrap();
+    assert_eq!(
+        local_outcome(&local_review(
+            &agreeing,
+            &[import_check(RustImportForm::Crate)]
+        )),
+        (LocalPatternOutcome::MatchesLocalExamples, 2, 0)
+    );
+    assert_eq!(
+        local_outcome(&local_review(
+            &agreeing,
+            &[import_check(RustImportForm::Bare)]
+        ))
+        .0,
+        LocalPatternOutcome::DiffersFromLocalExamples
+    );
+    d.analysis.structural.imports.retain(|i| i.id.0 != "one");
+    d.analysis
+        .structural
+        .relationships
+        .retain(|r| r.source.0 != "one");
+    let grouped_only = PlanInput::generate_with_relationships(&d, 1).unwrap();
+    assert_eq!(
+        local_outcome(&local_review(
+            &grouped_only,
+            &[import_check(RustImportForm::Crate)]
+        )),
+        (LocalPatternOutcome::InsufficientExamples, 1, 0)
+    );
+    add_import(&mut d, "aliased", 3, "crate::d", Some("D"));
+    let unsupported = PlanInput::generate_with_relationships(&d, 1).unwrap();
+    assert_eq!(
+        local_outcome(&local_review(
+            &unsupported,
+            &[import_check(RustImportForm::Crate)]
+        ))
+        .0,
+        LocalPatternOutcome::Unavailable
+    );
+    d.analysis
+        .structural
+        .imports
+        .retain(|i| i.id.0 != "aliased");
+    d.analysis
+        .structural
+        .relationships
+        .retain(|r| r.source.0 != "aliased");
+    let mut collision = d.analysis.structural.imports[0].clone();
+    collision.spelling = "self::different".into();
+    d.analysis.structural.imports.push(collision);
+    let ambiguous = PlanInput::generate_with_relationships(&d, 1).unwrap();
+    assert_eq!(
+        local_outcome(&local_review(
+            &ambiguous,
+            &[import_check(RustImportForm::Crate)]
+        ))
+        .0,
+        LocalPatternOutcome::Unavailable
+    );
+    d.analysis.structural.imports.reverse();
+    d.analysis.structural.relationships.reverse();
+    let ambiguous_reordered = PlanInput::generate_with_relationships(&d, 1).unwrap();
+    assert_eq!(
+        local_review(&ambiguous, &[import_check(RustImportForm::Crate)]),
+        local_review(&ambiguous_reordered, &[import_check(RustImportForm::Crate)])
+    );
+    d.analysis.structural.imports.reverse();
+    d.analysis.structural.relationships.reverse();
+    d.analysis.structural.imports.pop();
+    add_import(&mut d, "different", 4, "self::other", None);
+    let conflicting = PlanInput::generate_with_relationships(&d, 1).unwrap();
+    assert_eq!(
+        local_outcome(&local_review(
+            &conflicting,
+            &[import_check(RustImportForm::Crate)]
+        ))
+        .0,
+        LocalPatternOutcome::ConflictingExamples
+    );
+    d.analysis.structural.imports.reverse();
+    d.analysis.structural.relationships.reverse();
+    let reordered = PlanInput::generate_with_relationships(&d, 1).unwrap();
+    assert_eq!(
+        local_review(&conflicting, &[import_check(RustImportForm::Crate)]),
+        local_review(&reordered, &[import_check(RustImportForm::Crate)])
+    );
+    d.analysis
+        .structural
+        .relationships
+        .retain(|r| r.source.0 != "different");
+    let missing_projection = PlanInput::generate_with_relationships(&d, 1).unwrap();
+    assert_eq!(
+        local_outcome(&local_review(
+            &missing_projection,
+            &[import_check(RustImportForm::Crate)]
+        ))
+        .0,
+        LocalPatternOutcome::Unavailable
+    );
+}
+
+#[test]
+fn local_patterns_withhold_comparison_for_missing_incomplete_or_truncated_scope_and_wrong_binding()
+{
+    let mut d = fixture();
+    d.analysis.structural.relationships.clear();
+    add_module(&mut d, "a", false);
+    add_module(&mut d, "b", false);
+    let original = PlanInput::generate_with_relationships(&d, 1).unwrap();
+    let c = module_check("outside/new.rs");
+    let intent = original.bind_intent(&[c.edit.clone()]).unwrap();
+    let other_intent = original.bind_intent(&[c.edit.clone()]).unwrap();
+    let bound = original
+        .bind_local_pattern_checks(&intent, &[c.clone()])
+        .unwrap();
+    assert!(evaluate_local_patterns(&original, &other_intent, &bound).is_err());
+    let other = PlanInput::generate_with_relationships(&d, 1).unwrap();
+    assert!(
+        other
+            .bind_local_pattern_checks(&intent, &[c.clone()])
+            .is_err()
+    );
+    assert!(evaluate_local_patterns(&other, &intent, &bound).is_err());
+    d.analysis
+        .structural
+        .files
+        .iter_mut()
+        .find(|f| f.path == "outside.rs")
+        .unwrap()
+        .parse_status = ParseStatus::Partial;
+    let incomplete = PlanInput::generate_with_relationships(&d, 1).unwrap();
+    assert_eq!(
+        local_outcome(&local_review(&incomplete, &[c.clone()])).0,
+        LocalPatternOutcome::Unavailable
+    );
+    let missing = PlanInput::generate_with_relationships(&discovery(), 1).unwrap();
+    assert_eq!(
+        local_outcome(&local_review(&missing, &[c.clone()])).0,
+        LocalPatternOutcome::Unavailable
+    );
+    let mut d = fixture();
+    d.analysis.structural.relationships.clear();
+    for n in 0..=MAX_FACTS {
+        add_module(&mut d, &format!("m{n:03}"), false);
+    }
+    let truncated = PlanInput::generate_with_relationships(&d, 1).unwrap();
+    assert!(
+        truncated.consistency.as_ref().unwrap().paths["outside.rs"]
+            .coverage
+            .facts_omitted
+    );
+    assert_eq!(
+        local_outcome(&local_review(&truncated, &[c])).0,
+        LocalPatternOutcome::Unavailable
+    );
+}
+
 #[test]
 fn outside_plan_path_uses_original_projection_and_preserves_plan_and_existing_reports() {
     let mut d = fixture();
@@ -560,9 +1323,23 @@ fn assert_same_context(expected: &ConsistencyContext, actual: &ConsistencyContex
         paths.keys().collect::<Vec<_>>(),
         actual.paths.keys().collect::<Vec<_>>()
     );
-    for (path, CapturedPath { coverage, facts }) in paths {
+    for (
+        path,
+        CapturedPath {
+            coverage,
+            facts,
+            imports_unavailable,
+            glob_contexts,
+        },
+    ) in paths
+    {
         let retained = &actual.paths[path];
+        assert_eq!(glob_contexts, &retained.glob_contexts);
         assert_eq!(coverage, &retained.coverage, "coverage for {path}");
+        assert_eq!(
+            imports_unavailable, &retained.imports_unavailable,
+            "import projection for {path}"
+        );
         // Avoid dumping multi-megabyte facts on assertion failure.
         assert!(
             facts == &retained.facts,

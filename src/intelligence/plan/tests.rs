@@ -6,13 +6,17 @@ use crate::{
 use std::path::Path;
 
 pub(crate) fn discovery() -> DiscoveryReport {
-    let repository = super::super::tests::repository();
-    let mut issue = super::super::tests::issue(1, "Trace refresh_cache in src/lib.rs");
-    issue.body = "Check src/lib.rs".into();
-    let analysis = analyze_local_repository(
+    discovery_at(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambiguous_identifier"),
+        "src/lib.rs",
     )
-    .unwrap();
+}
+
+pub(crate) fn discovery_at(root: &Path, path: &str) -> DiscoveryReport {
+    let repository = super::super::tests::repository();
+    let mut issue = super::super::tests::issue(1, &format!("Trace refresh_cache in {path}"));
+    issue.body = format!("Check {path}");
+    let analysis = analyze_local_repository(root).unwrap();
     let issues = vec![issue];
     let opportunities = discover_opportunities_with_structural(
         &issues,

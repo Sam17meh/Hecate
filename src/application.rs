@@ -17,6 +17,21 @@ use crate::inspection::{RepositoryInfo, inspect_local};
 use crate::planning::{ContributionPlan, plan_discovered_issue};
 use std::path::Path;
 
+#[allow(dead_code)] // No automatic dependency checks.
+pub(crate) mod verified_cargo;
+#[allow(dead_code)] // Opt-in object capture has no automatic caller.
+pub(crate) mod verified_git;
+
+/// Only the application may attest to protected, stable custody of this store,
+/// its ancestors and the trusted native Git installation for the entire borrow.
+/// Neither a discovery checkout nor a caller-supplied path supplies that authority.
+struct TrustedBareStore<'a> {
+    repository: &'a GitHubRepository,
+    directory: &'a cap_std::fs::Dir,
+    path: &'a Path,
+    git: &'a Path,
+}
+
 #[derive(Debug)]
 pub struct RepositoryAnalysis {
     pub repository: RepositoryInfo,

@@ -1138,7 +1138,7 @@ fn windows_file_ids_match(
 }
 
 #[cfg(windows)]
-fn is_reparse_file(metadata: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse_file(metadata: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     metadata.file_attributes()
         & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
@@ -1146,7 +1146,7 @@ fn is_reparse_file(metadata: &std::fs::Metadata) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_reparse_file(metadata: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse_file(metadata: &std::fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
@@ -1263,7 +1263,7 @@ fn validate_plan_for_repository(
     Ok(())
 }
 
-fn validate_repository(repository: &GitHubRepository) -> Result<(), String> {
+pub(crate) fn validate_repository(repository: &GitHubRepository) -> Result<(), String> {
     if !valid_component(&repository.owner) || !valid_component(&repository.name) {
         return Err("Invalid GitHub owner or repository name".to_string());
     }

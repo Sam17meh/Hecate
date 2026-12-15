@@ -192,6 +192,7 @@ mod tests {
 
         let dependency_graph = DependencyGraph {
             dependencies: vec![Dependency {
+                conventional_layout: true,
                 source: "src/main.rs".to_string(),
                 target: "src/lib.rs".to_string(),
                 module_name: "lib".to_string(),
@@ -244,6 +245,7 @@ mod tests {
 
         let dependency_graph = DependencyGraph {
             dependencies: vec![Dependency {
+                conventional_layout: true,
                 source: "src/main.rs".to_string(),
                 target: "src/lib.rs".to_string(),
                 module_name: "lib".to_string(),

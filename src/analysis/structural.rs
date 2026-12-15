@@ -1062,7 +1062,7 @@ mod tests {
             &TestGapAnalysis::default(),
             &ImportResolutionAnalysis {
                 imports,
-                diagnostics: Vec::new(),
+                ..Default::default()
             },
             &ArchitectureMap {
                 files: Vec::new(),

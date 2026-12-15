@@ -85,13 +85,17 @@ CLI integration is a separate follow-up. This evaluator cannot identify issues o
 
 The `discover` command evaluates only its existing top ten displayed opportunities after discovery ranking. It renders bounded, terminal-safe evidence explanations and review suggestions linked to retained findings. Direct observations, inferred leads, ambiguity, incomplete repository coverage, and report truncation remain visible. Empty reports state that missing evidence is neutral. A real inspected C/C++ ambiguous-header fixture verifies path-specific language candidates and the investigation suggestion. Ranking, match text, and ordering remain unchanged.
 
+### Milestone 8C — Plan Intelligence (complete)
+
+Milestone 8C.3.3 is complete across all three slices. Relationship review, local-pattern comparisons and verified Cargo checks are opt-in, in-memory capabilities. The CLI continues to display the planned-location review.
+
 ### Milestone 8C.1 — Plan Intelligence evaluator (implemented in memory)
 
 For each retained planned location, the evaluator reports a recorded exact issue-path reference, candidate row presence, or an investigation finding for a lookup miss. Citations identify the exact plan artifact and original contribution snapshot. A stored schema-v1 plan requires independently retained original provenance. File-level evidence leaves the necessity of individual edits and their impact unassessed.
 
 ### Milestone 8C.2 — Plan Intelligence CLI integration (implemented)
 
-The full plan display in `plan` and `prepare` shows a bounded review of planned file locations after the change justification map. Review suggestions cite findings and evidence visible in the section. Empty and unavailable reports have distinct messages. Architecture, dependency consistency, and alternative approaches remain future assessments.
+The full plan display in `plan` and `prepare` shows a bounded review of planned file locations after the change justification map. Review suggestions cite findings and evidence visible in the section. Empty and unavailable reports have distinct messages.
 
 ### Milestone 8C.3.1 — Evidence for recorded candidate scope (implemented)
 
@@ -103,7 +107,17 @@ Callers can bind explicit add, modify, delete, or description-only statements to
 
 ### Milestone 8C.3.3 Slice 1 — Concrete relationship review (implemented in memory)
 
-Opt-in plan generation retains bounded relationship observations from the original analysis independently of planned locations. Later explicit checks can inspect retained outside-plan paths without reading files again. Each check cites its caller statement and an exact-path relationship lookup; missing context, omitted facts, ambiguous targets and incomplete analysis remain explicit. Negative lookups describe only the complete retained Rust relationship model, never general absence from repository contents. Checks require the exact originating plan input and bound intent. No automatic caller or CLI section was added. Local-pattern predicates (Slice 2), verified Cargo dependency evidence (Slice 3), general architecture assessment and alternatives remain deferred.
+Opt-in plan generation retains bounded relationship observations from the original analysis independently of planned locations. Later explicit checks can inspect retained outside-plan paths without reading files again. Each check cites its caller statement and an exact-path relationship lookup; missing context, omitted facts, ambiguous targets and incomplete analysis remain explicit. Negative lookups describe only the complete retained Rust relationship model, never general absence from repository contents. Checks require the exact originating plan input and bound intent. No automatic caller or CLI section was added.
+
+### Milestone 8C.3.3 Slice 2 — Typed local-pattern comparisons (implemented in memory)
+
+Explicit checks can compare a proposed Rust sibling module layout or Rust import qualifier with complete retained examples from the edit's source path and module context. At least two independent agreeing examples are required. Contradictions are checked before display witnesses are capped. Conflict reports cite both forms. Grouped import leaves and separate declarations starting on the same line count at most once. Ambiguous ownership, competing module targets, custom module paths, unsupported import forms, missing or incomplete analysis, and truncated scope do not yield a match or difference. Findings cite the exact accepted edit and original-pass facts, keep impact unassessed, and describe only cited local examples.
+
+### Milestone 8C.3.3 Slice 3 — Verified Cargo dependency evidence (complete)
+
+An explicit check uses a trusted bare Git store to verify the commit, tree and blob identities of the Cargo files it reads. Bounded interpretation covers one selected package, supported literal workspaces and the owning lockfile. A negative declaration lookup requires complete supported manifest coverage. Lockfile observations are separate, so a missing lockfile leaves verified declarations intact.
+
+Evaluation uses immutable evidence bound to the original plan input and exact accepted intent. Report construction checks that each Cargo observation and cited edit share that acceptance. Findings leave impact unassessed and make no claims about dependency necessity, source usage, feature activation or successful resolution.
 
 ### Milestone 4D.2.1 — Approval Foundation (implemented)
 

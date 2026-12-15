@@ -5,6 +5,7 @@ use tree_sitter::{Language, Parser};
 
 #[derive(Debug)]
 pub struct ModuleDeclaration {
+    pub custom_path: bool,
     pub source: String,
     pub module_name: String,
     pub module_context: Vec<String>,
@@ -32,6 +33,7 @@ pub struct ParseError {
 
 #[derive(Debug)]
 pub struct Dependency {
+    pub conventional_layout: bool,
     pub source: String,
     pub target: String,
     pub module_name: String,
@@ -43,6 +45,13 @@ pub(crate) fn resolve_module_path(
     declaration: &ModuleDeclaration,
     available_files: &[String],
 ) -> Option<String> {
+    module_targets(declaration, available_files).next().cloned()
+}
+
+fn module_targets<'a>(
+    declaration: &ModuleDeclaration,
+    available_files: &'a [String],
+) -> impl Iterator<Item = &'a String> + use<'a> {
     let source_path = Path::new(&declaration.source);
 
     let parent = source_path.parent().unwrap_or_else(|| Path::new(""));
@@ -74,16 +83,11 @@ pub(crate) fn resolve_module_path(
     ];
 
     // Only resolve files that actually exist in our repository scan.
-    for candidate in candidates {
-        if let Some(found) = available_files
+    candidates.into_iter().filter_map(move |candidate| {
+        available_files
             .iter()
             .find(|file| Path::new(file.as_str()) == candidate.as_path())
-        {
-            return Some(found.clone());
-        }
-    }
-
-    None
+    })
 }
 
 // Build a dependency graph from the repository's Rust module declarations.
@@ -115,10 +119,12 @@ pub fn build_dependency_graph(repository: &RepositoryInfo) -> Result<DependencyG
         };
 
         for declaration in declarations {
-            if let Some(target) = resolve_module_path(&declaration, &repository.source_files) {
+            let mut targets = module_targets(&declaration, &repository.source_files);
+            if let Some(target) = targets.next() {
                 dependencies.push(Dependency {
                     source: source_file.clone(),
-                    target,
+                    target: target.clone(),
+                    conventional_layout: !declaration.custom_path && targets.next().is_none(),
                     module_name: declaration.module_name,
                     module_context: declaration.module_context,
                 });
@@ -166,6 +172,7 @@ pub fn extract_module_declarations(
         tree.root_node(),
         source_code,
         file_path,
+        false,
         &mut module_context,
         &mut dependencies,
     )?;
@@ -177,12 +184,32 @@ fn collect_module_declarations(
     parent_node: tree_sitter::Node,
     source_code: &str,
     file_path: &str,
+    inherited_path: bool,
     module_context: &mut Vec<String>,
     dependencies: &mut Vec<ModuleDeclaration>,
 ) -> Result<(), String> {
     let mut cursor = parent_node.walk();
 
+    let mut path_attribute = false;
     for node in parent_node.named_children(&mut cursor) {
+        match node.kind() {
+            "attribute_item" => {
+                // Conditional attributes can also override the module path.
+                if let Some(attribute) = node.named_child(0) {
+                    let mut children = attribute.walk();
+                    path_attribute |= attribute
+                        .named_children(&mut children)
+                        .find(|n| !n.is_extra())
+                        .is_none_or(|n| {
+                            matches!(&source_code[n.byte_range()], "path" | "r#path" | "cfg_attr")
+                        });
+                }
+                continue;
+            }
+            "line_comment" | "block_comment" => continue,
+            _ => {}
+        }
+        let custom_path = std::mem::take(&mut path_attribute) || inherited_path;
         if node.kind() != "mod_item" {
             continue;
         }
@@ -204,6 +231,7 @@ fn collect_module_declarations(
                 body,
                 source_code,
                 file_path,
+                custom_path,
                 module_context,
                 dependencies,
             )?;
@@ -212,6 +240,7 @@ fn collect_module_declarations(
         } else {
             // An out-of-line module refers to another source file.
             dependencies.push(ModuleDeclaration {
+                custom_path,
                 source: file_path.to_string(),
                 module_name,
                 module_context: module_context.clone(),
@@ -229,6 +258,7 @@ mod tests {
     #[test]
     fn resolves_module_rs_file() {
         let declaration = ModuleDeclaration {
+            custom_path: false,
             source: "src/main.rs".to_string(),
             module_name: "inspection".to_string(),
             module_context: vec![],
@@ -244,6 +274,7 @@ mod tests {
     #[test]
     fn resolves_module_mod_rs_file() {
         let declaration = ModuleDeclaration {
+            custom_path: false,
             source: "src/main.rs".to_string(),
             module_name: "inspection".to_string(),
             module_context: vec![],
@@ -259,6 +290,7 @@ mod tests {
     #[test]
     fn resolves_nested_module_file() {
         let declaration = ModuleDeclaration {
+            custom_path: false,
             source: "src/analysis/mod.rs".to_string(),
             module_name: "dependencies".to_string(),
             module_context: vec![],
@@ -274,6 +306,7 @@ mod tests {
     #[test]
     fn returns_none_for_unresolved_module() {
         let declaration = ModuleDeclaration {
+            custom_path: false,
             source: "src/main.rs".to_string(),
             module_name: "missing".to_string(),
             module_context: vec![],

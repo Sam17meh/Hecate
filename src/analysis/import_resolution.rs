@@ -1,4 +1,4 @@
-use super::imports::{ImportDeclaration, extract_imports};
+use super::imports::{ImportDeclaration, UnsupportedGroups, extract_imports};
 use super::module_index::{ModuleIndex, ModuleRecord};
 use super::symbols::{Symbol, SymbolAnalysis};
 use crate::inspection::RepositoryInfo;
@@ -187,6 +187,7 @@ pub struct ImportResolutionDiagnostic {
 #[derive(Debug, Default)]
 pub struct ImportResolutionAnalysis {
     pub imports: Vec<ResolvedImport>,
+    pub unsupported_groups: UnsupportedGroups,
     pub diagnostics: Vec<ImportResolutionDiagnostic>,
 }
 
@@ -430,16 +431,17 @@ pub fn build_import_resolution(
             }
         };
 
-        let declarations = match extract_imports(&source, &module.file) {
-            Ok(imports) => imports,
-            Err(error) => {
-                analysis.diagnostics.push(ImportResolutionDiagnostic {
-                    file: module.file.clone(),
-                    message: error,
-                });
-                continue;
-            }
-        };
+        let declarations =
+            match extract_imports(&source, &module.file, &mut analysis.unsupported_groups) {
+                Ok(imports) => imports,
+                Err(error) => {
+                    analysis.diagnostics.push(ImportResolutionDiagnostic {
+                        file: module.file.clone(),
+                        message: error,
+                    });
+                    continue;
+                }
+            };
 
         let matching_modules: Vec<&ModuleRecord> = module_index
             .modules

@@ -2481,7 +2481,9 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
             ClaimSupport::Insufficient => "Insufficient evidence",
         };
         let claim = match finding.id.claim {
+            Claim::CargoDeclaration | Claim::CargoLockfile => continue,
             Claim::RelationshipComparison => "relationship comparison (in-memory only)".to_owned(),
+            Claim::LocalPatternComparison => "local pattern comparison (in-memory only)".to_owned(),
             Claim::IdentifierNamed => format!("issue names identifier {}", finding.id.subject),
             Claim::CandidateRelevance => format!("candidate relevance for {}", finding.id.subject),
             Claim::PathNamed => format!("issue names path {}", finding.id.subject),
@@ -2512,6 +2514,7 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
             .take(OPPORTUNITY_EVIDENCE_DISPLAY_LIMIT)
         {
             let detail = match evidence.record().observation() {
+                Observation::CargoReview(_) | Observation::CargoStatedEdit(_) => continue,
                 Observation::Declaration {
                     language,
                     path,
@@ -2550,6 +2553,9 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
                 Observation::IssueLabel { label } => format!("issue carries label {label:?}"),
                 Observation::RelationshipReview { .. } => {
                     "original-pass relationship observation".to_owned()
+                }
+                Observation::LocalPatternReview { .. } => {
+                    "original-pass local pattern observation".to_owned()
                 }
                 Observation::StatedEdit { edit, .. } => format!("stated edit for {}", edit.path),
                 Observation::ArtifactScope { path, .. }

@@ -30,6 +30,18 @@ No model-controlled command or path is passed as an executable command. Workspac
 
 Git is still a native process operating on workspace metadata. Fixed arguments and environment controls reduce exposure; they do not turn Git into a sandbox. Do not introduce arbitrary Git subcommands, external diff drivers, filters, hooks, or executable repository tooling without a separate security design.
 
+### Verified Git evidence (internal, opt-in)
+
+The [object reader](../src/application/verified_git.rs) requires the application to attest to stable custody of a self-contained bare store, the Git installation and their ancestors. It retains an open executable handle and compares file identity before and after spawn. Windows also denies sharing for writes and deletion. These checks cannot authenticate an installation or exclude a hostile concurrent owner. Object hashes establish membership in the supplied commit. Repository attribution comes from the original trusted discovery snapshot.
+
+On Windows the reader creates Git suspended, assigns it to a private kill-on-close job with no breakaway and at most eight active processes, then resumes the verified thread. Setup failure aborts capture. This covers ordinary Git for Windows launchers and descendants in that job. An accounting failure invalidates capture and triggers explicit cleanup. Successful cleanup of an assigned job requires job termination, direct-child exit, zero active processes and signaled exit for each retained process handle. Enumeration and termination are separate operations. A descendant created between them is subject to job termination but can lack individual exit confirmation.
+
+On Unix the producer must supply direct Git that stays in its new process group and does not daemonize. Error cleanup signals that group and reaps the direct child. Unix has no equivalent descendant-exit verification here.
+
+The 15-second budget starts at admission. The reader reserves a quarter of the remaining time, capped at one second, for cleanup. It polls pipe availability, cancellation and process exit without a blocking worker or an indefinite wait. Timeout, cancellation and cleanup failures withhold evidence. The deadline bounds polling under responsive OS calls. It cannot preempt filesystem access, process creation, a stalled kernel call or OS scheduling. A failed termination or unconfirmed exit must be treated as a cleanup error. This is not a native CPU or memory sandbox.
+
+The supported commit header order is one tree, zero or more parent lines, one author and one committer. Identities require a nonempty UTF-8 name and angle-bracketed nonempty address without whitespace, canonical nonnegative signed-64-bit-range seconds and a signed four-digit offset through 14:00. Optional extensions are one encoding label followed by at most one folded SSH or PGP armored signature (`gpgsig` or `gpgsig-sha256`). PGP requires a blank separator and allows a checksum line. The reader checks framing and payload syntax only. It rejects other extensions, including embedded tags, and does not verify signatures.
+
 ## Write and execution boundaries
 
 Milestone 4D.1 adds `PatchValidator`, a read-only validator for structured exact-replacement and new-file proposals. The bounded local-CLI threat model assumes no malicious concurrent process running as the same OS user with write access to the selected workspace parent. HECATE does not defend against that actor, and this is not an adversarial filesystem boundary or an OS sandbox.
