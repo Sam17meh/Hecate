@@ -17,6 +17,7 @@ use crate::inspection::{RepositoryInfo, inspect_local};
 use crate::planning::{ContributionPlan, plan_discovered_issue};
 use std::path::Path;
 
+pub(crate) mod patch_review;
 #[allow(dead_code)] // No automatic dependency checks.
 pub(crate) mod verified_cargo;
 #[allow(dead_code)] // Opt-in object capture has no automatic caller.
@@ -225,12 +226,29 @@ pub(crate) fn investigate_with_plan_intelligence(
     ),
     String,
 > {
+    let (repository, plan, coverage, bound_input) =
+        investigate_with_plan_input(input, issue_number)?;
+    let intelligence = bound_input.and_then(|input| evaluate_generated_plan(&input));
+    Ok((repository, plan, coverage, intelligence))
+}
+
+pub(crate) fn investigate_with_plan_input(
+    input: &str,
+    issue_number: u64,
+) -> Result<
+    (
+        GitHubRepository,
+        ContributionPlan,
+        EvidenceCoverageSummary,
+        Result<crate::intelligence::plan::PlanInput, String>,
+    ),
+    String,
+> {
     let discovery = discover_github_contributions(input)?;
     let (plan, bound_input) =
         crate::intelligence::plan::PlanInput::generate_with_plan(&discovery, issue_number)?;
-    let intelligence = bound_input.and_then(|input| evaluate_generated_plan(&input));
     let coverage = build_evidence_coverage(&discovery.analysis.structural_index());
-    Ok((discovery.github_repository, plan, coverage, intelligence))
+    Ok((discovery.github_repository, plan, coverage, bound_input))
 }
 
 pub(crate) fn evaluate_generated_plan(

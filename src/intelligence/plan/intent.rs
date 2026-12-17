@@ -39,7 +39,7 @@ impl StatedEdit {
         }
     }
 
-    pub(super) fn identity(&self, binding: &OriginalPlanBinding) -> String {
+    pub(in crate::intelligence) fn identity(&self, binding: &OriginalPlanBinding) -> String {
         let subject = &binding.subject;
         let mut hash = Sha256::new();
         hash.update(b"hecate:stated-edit:v1");
@@ -63,10 +63,10 @@ impl StatedEdit {
 
 // Value comparisons stay deterministic. Only the private allocation identifies acceptance.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Acceptance(Arc<()>);
+pub(in crate::intelligence) struct Acceptance(Arc<()>);
 
 impl Acceptance {
-    pub(super) fn same_instance(&self, other: &Self) -> bool {
+    pub(in crate::intelligence) fn same_instance(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
@@ -79,13 +79,13 @@ pub(crate) struct BoundChangeIntent<'a> {
 }
 
 impl<'a> BoundChangeIntent<'a> {
-    pub(super) fn origin(&self) -> &'a PlanInput {
+    pub(crate) fn origin(&self) -> &'a PlanInput {
         self.origin
     }
-    pub(super) fn edits(&self) -> &[StatedEdit] {
+    pub(in crate::intelligence) fn edits(&self) -> &[StatedEdit] {
         &self.edits
     }
-    pub(super) fn acceptance(&self) -> Acceptance {
+    pub(in crate::intelligence) fn acceptance(&self) -> Acceptance {
         self.acceptance.clone()
     }
 }

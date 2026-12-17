@@ -172,7 +172,8 @@ fn finding_action(id: &FindingId, lead: &mut Lead) -> (ClaimSupport, Option<Revi
             (DirectObservation, Some(VerifyCanonicalIssue))
         }
         Claim::LabelRecorded => (DirectObservation, Some(VerifyReportedFix)),
-        Claim::CargoDeclaration
+        Claim::Patch(_)
+        | Claim::CargoDeclaration
         | Claim::CargoLockfile
         | Claim::LocalPatternComparison
         | Claim::RelationshipComparison

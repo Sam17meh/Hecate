@@ -206,11 +206,11 @@ fn approve_with_confirmation<W: Write>(
         .revalidate_patch_snapshot(&patch)
         .map_err(map_snapshot_error)?;
 
-    let repository = escape_terminal_text(&patch.workspace.repository_url)
+    let repository = escape_terminal_text(&patch.workspace().repository_url)
         .map_err(|error| ApprovalError::Input(error.to_string()))?;
-    let commit = escape_terminal_text(&patch.workspace.checkout_commit)
+    let commit = escape_terminal_text(&patch.workspace().checkout_commit)
         .map_err(|error| ApprovalError::Input(error.to_string()))?;
-    let branch = escape_terminal_text(&patch.workspace.branch)
+    let branch = escape_terminal_text(&patch.workspace().branch)
         .map_err(|error| ApprovalError::Input(error.to_string()))?;
     writeln!(output, "HECATE PATCH REVIEW")
         .and_then(|_| writeln!(output, "Repository: {repository}"))
@@ -267,7 +267,7 @@ fn approve_with_confirmation<W: Write>(
         .as_secs();
     let record = ApprovalRecord {
         patch_sha256: patch.patch_sha256().to_string(),
-        workspace: patch.workspace.clone(),
+        workspace: patch.workspace().clone(),
         session_id: session_id.to_string(),
         operations: approved_operations(&patch),
         approved_at_unix_seconds,
@@ -512,7 +512,7 @@ pub(crate) fn verify_record_binding(
     patch: &ValidatedPatch,
 ) -> Result<(), ApprovalError> {
     if record.patch_sha256 != patch.patch_sha256()
-        || record.workspace != patch.workspace
+        || record.workspace() != patch.workspace()
         || record.operations != approved_operations(patch)
     {
         return Err(ApprovalError::BindingMismatch);
@@ -975,18 +975,13 @@ mod tests {
             approved.verify_binding(&second),
             Err(ApprovalError::BindingMismatch)
         );
-        let mut substituted = first;
-        substituted.workspace.checkout_object_id.push_str("-other");
+        let substituted = first.with_foreign_checkout_for_test();
         assert_eq!(
             approved.verify_binding(&substituted),
             Err(ApprovalError::BindingMismatch)
         );
 
-        let mut foreign_workspace = fixture.patch("changed");
-        foreign_workspace
-            .workspace
-            .checkout_object_id
-            .push_str("-other");
+        let foreign_workspace = fixture.patch("changed").with_foreign_checkout_for_test();
         let challenge = format!("approve {}\n", foreign_workspace.patch_sha256());
         let mut output = Vec::new();
         assert!(matches!(

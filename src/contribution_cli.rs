@@ -5,12 +5,16 @@ use crate::agent::patch_application::{ApplicationReport, ApplicationStatus, Oper
 use crate::agent::patch_approval::{ApprovalError, ApprovedPatch};
 use crate::agent::patch_validation::PatchValidator;
 use crate::agent::session::ContributionContext;
+use crate::application::patch_review::ValidatedReview;
+use crate::intelligence::plan::intent::BoundChangeIntent;
 use crate::terminal::escape::single_line;
 use crate::workspace::WorkspaceResult;
 use std::fs::{self, File};
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+mod patch_review;
 
 /// Serialized input is bounded before serde allocates the proposal structure. The validator then
 /// enforces the smaller semantic/file/edit limits.
@@ -121,26 +125,25 @@ pub(crate) fn new_cli_session_id() -> Result<String, String> {
 
 /// Keep the order of trust transitions explicit and testable. The callbacks are narrow seams for
 /// terminal approval and application; the production path supplies HECATE's existing APIs.
-pub(crate) fn validate_approve_apply<Review, Approve, Apply>(
+pub(crate) fn validate_approve_apply<Approve, Apply>(
     prepared: &WorkspaceResult,
     context: &ContributionContext,
     proposal: &PatchProposal,
     session_id: &str,
-    review: Review,
+    intent: Option<&BoundChangeIntent<'_>>,
+    output: &mut impl Write,
     approve: Approve,
     apply: Apply,
 ) -> Result<ApplicationReport, String>
 where
-    Review: FnOnce(&ValidatedPatch, &PatchValidator) -> Result<(), String>,
     Approve: FnOnce(ValidatedPatch, &PatchValidator, &str) -> Result<ApprovedPatch, ApprovalError>,
     Apply: FnOnce(ApprovedPatch) -> ApplicationReport,
 {
-    let validator = PatchValidator::new(prepared, context)
-        .map_err(|error| format!("Could not validate prepared workspace: {error}"))?;
-    let patch = validator
-        .validate(proposal)
-        .map_err(|error| format!("Patch proposal was rejected: {error}"))?;
-    review(&patch, &validator)?;
+    let (validator, review) = ValidatedReview::validate(prepared, context, proposal, intent)
+        .map_err(|error| format!("Patch validation failed: {error}"))?;
+    let advisory = patch_review::render(&review);
+    let patch = review.into_patch();
+    print_review_context(output, context, &prepared.path, &patch, &advisory)?;
     let approved = approve(patch, &validator, session_id).map_err(|error| match error {
         ApprovalError::Rejected => {
             "Patch approval was rejected; the workspace was preserved and no patch was applied."
@@ -154,28 +157,31 @@ where
     Ok(apply(approved))
 }
 
-pub(crate) fn print_review_context(
-    repository_url: &str,
-    issue_number: u64,
-    issue_title: &str,
+fn print_review_context(
+    output: &mut impl Write,
+    context: &ContributionContext,
     workspace_path: &Path,
     patch: &ValidatedPatch,
+    advisory: &str,
 ) -> Result<(), String> {
-    let repository = safe_text(repository_url)?;
-    let title = safe_text(issue_title)?;
+    let repository = safe_text(&context.repository_url)?;
+    let title = safe_text(&context.issue_title)?;
+    let issue_number = context.issue_number;
     let workspace = safe_text(&workspace_path.display().to_string())?;
-    let commit = safe_text(&patch.workspace.checkout_commit)?;
-    let branch = safe_text(&patch.workspace.branch)?;
-    println!("HECATE CONTRIBUTION PATCH REVIEW");
-    println!("Repository: {repository}");
-    println!("Issue: #{issue_number} {title}");
-    println!("Pinned commit: {commit}");
-    println!("Contribution branch: {branch}");
-    println!("Prepared workspace: {workspace}");
-    println!("Operations: {}", patch.changes().len());
-    println!("Patch SHA-256: {}", patch.patch_sha256());
-    println!("The complete diff follows; review it before entering the full hash.");
-    Ok(())
+    let commit = safe_text(&patch.workspace().checkout_commit)?;
+    let branch = safe_text(&patch.workspace().branch)?;
+    writeln!(
+        output,
+        "HECATE CONTRIBUTION PATCH REVIEW\n\
+         Repository: {repository}\nIssue: #{issue_number} {title}\n\
+         Pinned commit: {commit}\nContribution branch: {branch}\n\
+         Prepared workspace: {workspace}\nOperations: {}\nPatch SHA-256: {}\n\n\
+         {advisory}\nThe complete diff follows. Review it before entering the full hash.",
+        patch.changes().len(),
+        patch.patch_sha256(),
+    )
+    .and_then(|_| output.flush())
+    .map_err(|error| format!("Could not display patch review: {error}"))
 }
 
 pub(crate) fn render_application_report(report: &ApplicationReport) -> Result<String, String> {
@@ -255,6 +261,8 @@ fn safe_text(value: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    mod patch_review;
+
     use super::*;
     use crate::agent::patch::{FilePatch, PatchOperation, TextEdit};
     use crate::agent::patch_application::apply_approved_patch;
@@ -428,12 +436,14 @@ mod tests {
         let fixture = Fixture::new();
         let proposal = fixture.proposal();
         let apply_count = Cell::new(0);
+        let mut output = Vec::new();
         let report = validate_approve_apply(
             &fixture.prepared,
             &fixture.context,
             &proposal,
             "cli-test-session",
-            |_patch, _validator| Ok(()),
+            None,
+            &mut output,
             |patch, validator, session| {
                 let hash = patch.patch_sha256().to_string();
                 Ok(approve_with_io(
@@ -454,6 +464,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(apply_count.get(), 1);
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("Review unavailable — original plan binding")
+        );
         assert_eq!(report.status, ApplicationStatus::AppliedAndVerified);
         assert_eq!(
             fs::read(fixture.prepared.checkout_path.join("src/lib.rs")).unwrap(),
@@ -487,7 +502,8 @@ mod tests {
             &fixture.context,
             &proposal,
             "cli-test-session",
-            |_patch, _validator| Ok(()),
+            None,
+            &mut Vec::new(),
             |patch, validator, session| {
                 approvals.set(approvals.get() + 1);
                 let hash = patch.patch_sha256().to_string();
@@ -520,7 +536,8 @@ mod tests {
             &fixture.context,
             &fixture.proposal(),
             "cli-test-session",
-            |_patch, _validator| Ok(()),
+            None,
+            &mut Vec::new(),
             |_patch, _validator, _session| Err(ApprovalError::Rejected),
             |approved| {
                 applications.set(applications.get() + 1);

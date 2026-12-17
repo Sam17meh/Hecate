@@ -12,6 +12,7 @@ use crate::github::{GitHubIssue, GitHubRepository};
 use crate::inspection::LanguageDetection;
 use sha2::{Digest, Sha256};
 pub mod opportunity;
+pub(crate) mod patch;
 pub mod plan;
 use std::sync::Arc;
 
@@ -137,11 +138,8 @@ pub enum Observation {
         path: String,
         first_location_index: Option<usize>,
     },
-    PatchOperation {
-        patch_sha256: [u8; 32],
-        path: String,
-        operation: OperationKind,
-    },
+    PatchOperation(Arc<patch::Operation>),
+    PatchComparison(Arc<patch::correspondence::Comparison>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -197,6 +195,18 @@ impl EvidenceRecord {
         mut observation: Observation,
     ) -> Result<EvidenceId, &'static str> {
         match &mut observation {
+            Observation::PatchComparison(row) => {
+                if row.subject() != subject {
+                    return Err("patch comparison belongs to another contribution snapshot");
+                }
+                check_field(row.path())?;
+            }
+            Observation::PatchOperation(op) => {
+                if op.subject() != subject {
+                    return Err("patch operation belongs to another contribution snapshot");
+                }
+                check_field(op.path())?;
+            }
             Observation::CargoReview(review) => {
                 if review.subject() != subject {
                     return Err("Cargo observation belongs to another contribution snapshot");
@@ -253,8 +263,7 @@ impl EvidenceRecord {
             Observation::ArtifactScope { path, .. }
             | Observation::PlanLocationLookup { path, .. }
             | Observation::RecordedPlanScope { path, .. }
-            | Observation::PlanJustificationLookup { path, .. }
-            | Observation::PatchOperation { path, .. } => check_field(path)?,
+            | Observation::PlanJustificationLookup { path, .. } => check_field(path)?,
         }
         Ok(EvidenceId(Arc::new(Self {
             subject: subject.clone(),
@@ -334,6 +343,7 @@ pub enum Layer {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Claim {
+    Patch(patch::correspondence::Assessment),
     CargoDeclaration,
     CargoLockfile,
     LocalPatternComparison,
@@ -402,6 +412,7 @@ pub struct ContributionFinding {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ReviewAction {
+    Patch(patch::correspondence::Review),
     InvestigateWhichDeclarationIsRelevant,
     InvestigatePlanJustification,
     InspectReferencedLocation,
@@ -512,6 +523,7 @@ impl IntelligenceReport {
             }
         }
         canonicalize(&mut recommendations, MAX_RECOMMENDATIONS)?;
+        patch::check_origins(layer, &evidence, &findings, &recommendations, &limitations)?;
         Ok(Self {
             layer,
             subject,

@@ -15,8 +15,8 @@ use std::collections::BTreeSet;
 /// Retain this pair at generation time. Schema v1 cannot reconstruct it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OriginalPlanBinding {
-    subject: ContributionSubject,
-    digest: [u8; 32],
+    pub(super) subject: ContributionSubject,
+    pub(super) digest: [u8; 32],
 }
 
 impl OriginalPlanBinding {
@@ -36,6 +36,21 @@ pub struct PlanInput {
 }
 
 impl PlanInput {
+    pub(super) fn scope_for_path(&self, path: &str) -> (scope::RecordedScope, bool) {
+        match self
+            .review
+            .as_ref()
+            .and_then(|review| review.paths.get(path))
+        {
+            Some(scope) => (scope.clone(), true),
+            None => (scope::RecordedScope::artifact(path, &self.plan), false),
+        }
+    }
+
+    pub(crate) fn generated_plan(&self) -> Option<&ContributionPlan> {
+        self.review.as_ref().map(|_| &self.plan)
+    }
+
     /// Retain original-pass relationship observations without additional repository IO.
     pub(crate) fn generate_with_relationships(
         report: &DiscoveryReport,
@@ -122,7 +137,7 @@ impl PlanInput {
     }
 }
 
-fn input_limitations(input: &PlanInput) -> Result<BTreeSet<Uncertainty>, &'static str> {
+pub(super) fn input_limitations(input: &PlanInput) -> Result<BTreeSet<Uncertainty>, &'static str> {
     let plan = &input.plan;
     let mut limitations = BTreeSet::new();
     match &input.review {
@@ -322,7 +337,10 @@ pub fn evaluate(input: &PlanInput) -> Result<IntelligenceReport, &'static str> {
     )
 }
 
-fn scope_uncertainties(scope: &scope::RecordedScope, uncertainties: &mut BTreeSet<Uncertainty>) {
+pub(super) fn scope_uncertainties(
+    scope: &scope::RecordedScope,
+    uncertainties: &mut BTreeSet<Uncertainty>,
+) {
     use crate::planning::PlanUncertainty as P;
     use EvidenceUncertainty as U;
     for (recorded, uncertainty) in [

@@ -1,4 +1,5 @@
 use crate::github::{GitHubClient, GitHubRepository};
+use crate::intelligence::plan::PlanInput;
 use crate::planning::ContributionPlan;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions, OpenOptionsExt};
@@ -40,9 +41,14 @@ pub struct WorkspaceResult {
     checkout_capability: Dir,
     manifest_sha256: String,
     plan_sha256: String,
+    patch_input: Option<PlanInput>,
 }
 
 impl WorkspaceResult {
+    pub(crate) fn patch_input(&self) -> Option<&PlanInput> {
+        self.patch_input.as_ref()
+    }
+
     pub(crate) fn validation_capabilities(&self) -> (&Dir, &Dir, &OsStr, &Dir, &Dir, &str, &str) {
         (
             &self.workspace_capability,
@@ -144,6 +150,29 @@ pub fn preview_workspace(
         path,
         branch,
     })
+}
+
+// Only the producer of the workspace can retain provenance. There is no
+// post-hoc attachment by path or by matching schema-v1 bytes.
+pub(crate) fn create_for_patch(
+    repository: &GitHubRepository,
+    issue_number: u64,
+    input: PlanInput,
+    root: &Path,
+    approved: bool,
+) -> Result<WorkspaceResult, String> {
+    create_with_input(input, |plan| {
+        create_workspace(repository, issue_number, plan, root, approved)
+    })
+}
+
+fn create_with_input(
+    input: PlanInput,
+    create: impl FnOnce(&ContributionPlan) -> Result<WorkspaceResult, String>,
+) -> Result<WorkspaceResult, String> {
+    let mut workspace = create(input.generated_plan().ok_or("Expected a generated plan")?)?;
+    workspace.patch_input = Some(input);
+    Ok(workspace)
 }
 
 pub fn create_workspace(
@@ -476,6 +505,7 @@ fn create_workspace_from_source(
         checkout_capability,
         manifest_sha256: metadata_sha256(&expected_manifest_bytes),
         plan_sha256: metadata_sha256(&expected_plan_bytes),
+        patch_input: None,
     })
 }
 
@@ -1386,7 +1416,7 @@ fn ensure_success(operation: &str, output: Output) -> Result<Output, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::planning::ContributionPlan;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1563,6 +1593,21 @@ mod tests {
         assert!(git(&root, &["add", "README.md"]).status.success());
         assert!(git(&root, &["commit", "-m", "initial"]).status.success());
         root
+    }
+
+    pub(crate) fn patch_fixture(
+        discovery: &mut crate::application::DiscoveryReport,
+    ) -> (PathBuf, WorkspaceResult) {
+        let source = init_source_repository();
+        discovery.github_repository.commit = git_text(&source, ["rev-parse", "HEAD"]).unwrap();
+        let repo = &discovery.github_repository;
+        let preview = preview_workspace(repo, 1, &source.join("workspaces")).unwrap();
+        let input = PlanInput::generate(discovery, 1).unwrap();
+        let workspace = create_with_input(input, |plan| {
+            create_workspace_from_source(repo, plan, &preview, source.to_str().unwrap())
+        })
+        .unwrap();
+        (source, workspace)
     }
 
     #[test]

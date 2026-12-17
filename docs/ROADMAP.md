@@ -119,6 +119,28 @@ An explicit check uses a trusted bare Git store to verify the commit, tree and b
 
 Evaluation uses immutable evidence bound to the original plan input and exact accepted intent. Report construction checks that each Cargo observation and cited edit share that acceptance. Findings leave impact unassessed and make no claims about dependency necessity, source usage, feature activation or successful resolution.
 
+### Milestone 8D — Evidence-backed Patch Intelligence (implemented)
+
+Extend the contribution evidence trail to validated patch operations. Review remains advisory. Automatic architecture, dependency and test assessments, independent model review, repository execution and new approval gates are outside this milestone.
+
+#### 8D.1 — Validated patch evidence and original contribution provenance (implemented)
+
+Retain original contribution provenance from the single plan generation pass and project validated create and replace operations into bounded, deterministic evidence in memory.
+
+Acceptance requires binding every operation to its exact patch, generated plan, repository revision and issue snapshot. Missing or substituted context must never produce attributed evidence. Cover multiple operations and adversarial substitutions without additional discovery, issue fetches, plan generation, schema changes or changes to validation, approval or application behavior.
+
+#### 8D.2 — Advisory patch-to-plan correspondence evaluator (implemented in memory)
+
+The [in-memory evaluator](ARCHITECTURE.md#8d2--advisory-patch-correspondence) compares validated create and replace operations with accepted edit statements, planned locations and retained candidate evidence. It reports exact matches, kind conflicts, indirect leads, paths outside recorded scope, unavailable assessments and untouched paths. Review remains advisory.
+
+The bounded, deterministic Patch report cites each validated operation and its sealed comparison. Missing or mismatched original bindings leave review unavailable. Input and output truncation remain explicit. Generic plan observations remain excluded even with a matching digest. Correspondence does not establish edit correctness, and an unrecorded or untouched path alone does not establish a defect.
+
+#### 8D.3 — Contribution CLI integration, regression coverage and documentation (implemented)
+
+Both proposal sources share the [advisory contribution review](ARCHITECTURE.md#8d3--contribution-cli-review) after validation and before the complete diff and interactive approval. The review uses the original generated plan and authenticated operations. The CLI discloses missing intent, unavailable provenance, uncertainty and truncation. A match does not guarantee semantic correctness or maintainer acceptance.
+
+Regression coverage checks equivalent output for equivalent file and mock-generated proposals, bounded terminal-safe citations, contextual statements with bound intent, and availability of the existing full-hash approval flow after conflicting findings. Approval, one-use application, rollback and recovery remain independent of the advisory result.
+
 ### Milestone 4D.2.1 — Approval Foundation (implemented)
 
 Private in-memory approval records bind the exact validated patch and retained workspace, and require interactive full-hash confirmation. The `contribute` command uses this foundation without serializing or reconstructing approval authority.

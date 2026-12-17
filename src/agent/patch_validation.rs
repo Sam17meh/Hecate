@@ -5,7 +5,6 @@
 use crate::agent::patch::{
     FilePatch, PATCH_PROPOSAL_SCHEMA_VERSION, PatchOperation, PatchProposal, PatchSummary,
     PatchValidationError, PatchWorkspaceBinding, TextEdit, ValidatedFileChange, ValidatedOperation,
-    ValidatedPatch,
 };
 use crate::agent::repository_tools;
 use crate::agent::session::{ContributionContext, PlanReviewStatus};
@@ -18,11 +17,69 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-const MAX_PATCH_FILES: usize = 20;
+pub(crate) const MAX_PATCH_FILES: usize = 20;
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 const MAX_EDIT_BYTES: usize = 64 * 1024;
 const MAX_TOTAL_PATCH_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+
+/// Trusted result constructed only after every proposal operation validates successfully.
+/// This type is neither deserializable nor writable to a filesystem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedPatch {
+    patch_sha256: String,
+    changes: Vec<ValidatedFileChange>,
+    origin: Option<crate::intelligence::plan::OriginalPlanBinding>,
+    summary: PatchSummary,
+    workspace: PatchWorkspaceBinding,
+}
+
+impl ValidatedPatch {
+    pub(crate) fn workspace(&self) -> &PatchWorkspaceBinding {
+        &self.workspace
+    }
+
+    pub(crate) fn origin(&self) -> Option<&crate::intelligence::plan::OriginalPlanBinding> {
+        self.origin.as_ref()
+    }
+
+    pub fn patch_sha256(&self) -> &str {
+        &self.patch_sha256
+    }
+
+    pub fn changes(&self) -> &[ValidatedFileChange] {
+        &self.changes
+    }
+
+    pub fn summary(&self) -> &PatchSummary {
+        &self.summary
+    }
+}
+
+#[cfg(test)]
+impl ValidatedPatch {
+    pub(crate) fn with_foreign_checkout_for_test(&self) -> Self {
+        let mut copy = self.clone();
+        copy.workspace.checkout_object_id.push_str("-other");
+        copy
+    }
+
+    pub(crate) fn invalid_provenance_for_test(&self) -> Vec<Self> {
+        let mut cases = Vec::new();
+        for invalid in ["bad".into(), "z".repeat(64), "0".repeat(64)] {
+            let mut copy = self.clone();
+            copy.workspace.plan_sha256 = invalid;
+            cases.push(copy);
+        }
+        let mut repository = self.clone();
+        repository.workspace.repository_url.push_str("-other");
+        cases.push(repository);
+        let mut revision = self.clone();
+        revision.workspace.checkout_commit = "b".repeat(40);
+        cases.push(revision);
+        cases
+    }
+}
 
 /// Trusted HECATE workspace binding. Construct this from application/session context, never from
 /// model arguments. The proposal contains no workspace path or repository identity.
@@ -35,6 +92,7 @@ pub struct PatchValidator {
     manifest_sha256: String,
     plan_sha256: String,
     workspace_binding: PatchWorkspaceBinding,
+    origin: Option<crate::intelligence::plan::OriginalPlanBinding>,
     context: ContributionContext,
 }
 
@@ -119,6 +177,9 @@ impl PatchValidator {
             manifest_sha256: manifest_sha256.to_string(),
             plan_sha256: plan_sha256.to_string(),
             workspace_binding,
+            origin: prepared_workspace
+                .patch_input()
+                .map(|input| input.original_binding().clone()),
             context: context.clone(),
         })
     }
@@ -138,6 +199,7 @@ impl PatchValidator {
             manifest_sha256: self.manifest_sha256.clone(),
             plan_sha256: self.plan_sha256.clone(),
             workspace_binding: self.workspace_binding.clone(),
+            origin: self.origin.clone(),
             context: self.context.clone(),
         })
     }
@@ -393,6 +455,7 @@ impl PatchValidator {
             preview,
         };
         Ok(ValidatedPatch {
+            origin: self.origin.clone(),
             patch_sha256: sha256(&hash_bytes),
             changes,
             summary,
@@ -961,6 +1024,16 @@ mod tests {
             )]))
             .unwrap();
         let change = &result.changes()[0];
+        assert!(result.origin().is_none());
+        let input = crate::intelligence::plan::PlanInput::generate(
+            &crate::intelligence::plan::tests::discovery(),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::intelligence::patch::capture(&input, &result).unwrap_err(),
+            "original patch context unavailable"
+        );
         assert_eq!(change.original_content(), Some(ORIGINAL));
         assert_eq!(change.resulting_content(), "alpha\nfinal\nomega\n");
         assert_eq!(

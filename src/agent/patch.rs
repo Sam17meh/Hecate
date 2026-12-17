@@ -141,29 +141,8 @@ pub(crate) struct PatchWorkspaceBinding {
     pub(crate) branch: String,
 }
 
-/// Trusted result constructed only after every proposal operation validates successfully.
-/// This type is neither deserializable nor writable to a filesystem.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidatedPatch {
-    pub(crate) patch_sha256: String,
-    pub(crate) changes: Vec<ValidatedFileChange>,
-    pub(crate) summary: PatchSummary,
-    pub(crate) workspace: PatchWorkspaceBinding,
-}
-
-impl ValidatedPatch {
-    pub fn patch_sha256(&self) -> &str {
-        &self.patch_sha256
-    }
-
-    pub fn changes(&self) -> &[ValidatedFileChange] {
-        &self.changes
-    }
-
-    pub fn summary(&self) -> &PatchSummary {
-        &self.summary
-    }
-}
+// Only the validator can construct or change the validated operation set and its identity.
+pub use super::patch_validation::ValidatedPatch;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatchValidationError {

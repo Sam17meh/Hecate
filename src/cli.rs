@@ -703,16 +703,17 @@ fn prepare_workspace_with_proposal(
     terminal::presentation::information(
         "Verifying the open issue and generating its contribution plan...",
     );
-    let (repository, plan, evidence_coverage, intelligence) = if display_full_plan {
-        application::investigate_with_plan_intelligence(repository_input, issue_number)?
-    } else {
-        let (repository, plan, coverage) =
-            application::investigate_github_issue_with_coverage(repository_input, issue_number)?;
+    let (repository, plan, evidence_coverage, bound_input) =
+        application::investigate_with_plan_input(repository_input, issue_number)?;
+    let (intelligence, patch_input) = if display_full_plan {
         (
-            repository,
-            plan,
-            coverage,
+            bound_input.and_then(|input| application::evaluate_generated_plan(&input)),
+            None,
+        )
+    } else {
+        (
             Err("Full plan display is disabled".into()),
+            bound_input.ok(),
         )
     };
     print_plan_if_requested(display_full_plan, &plan, &evidence_coverage, &intelligence);
@@ -769,9 +770,17 @@ fn prepare_workspace_with_proposal(
     }
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
-    let result = contribution_cli::confirm_and_create_workspace(&mut input, &mut output, || {
-        workspace::create_workspace(&repository, issue_number, &plan, root, true)
-    })?;
+    let result =
+        contribution_cli::confirm_and_create_workspace(
+            &mut input,
+            &mut output,
+            || match patch_input {
+                Some(input) => {
+                    workspace::create_for_patch(&repository, issue_number, input, root, true)
+                }
+                None => workspace::create_workspace(&repository, issue_number, &plan, root, true),
+            },
+        )?;
     let Some(result) = result else {
         return Ok(None);
     };
@@ -899,15 +908,8 @@ fn contribute(
         &context,
         &proposal,
         &session_id,
-        |patch, _validator| {
-            contribution_cli::print_review_context(
-                &prepared.repository.url,
-                issue_number,
-                &prepared.plan.issue_title,
-                &prepared.workspace.path,
-                patch,
-            )
-        },
+        None, // Neither proposal source supplies accepted change intent.
+        &mut std::io::stdout(),
         agent::patch_approval::approve_interactively,
         agent::patch_application::apply_approved_patch,
     )
@@ -2481,7 +2483,7 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
             ClaimSupport::Insufficient => "Insufficient evidence",
         };
         let claim = match finding.id.claim {
-            Claim::CargoDeclaration | Claim::CargoLockfile => continue,
+            Claim::Patch(_) | Claim::CargoDeclaration | Claim::CargoLockfile => continue,
             Claim::RelationshipComparison => "relationship comparison (in-memory only)".to_owned(),
             Claim::LocalPatternComparison => "local pattern comparison (in-memory only)".to_owned(),
             Claim::IdentifierNamed => format!("issue names identifier {}", finding.id.subject),
@@ -2514,7 +2516,9 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
             .take(OPPORTUNITY_EVIDENCE_DISPLAY_LIMIT)
         {
             let detail = match evidence.record().observation() {
-                Observation::CargoReview(_) | Observation::CargoStatedEdit(_) => continue,
+                Observation::PatchComparison(_)
+                | Observation::CargoReview(_)
+                | Observation::CargoStatedEdit(_) => continue,
                 Observation::Declaration {
                     language,
                     path,
@@ -2565,7 +2569,7 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
                 | Observation::PlanCandidate { path, .. } => {
                     format!("plan lookup for {path}")
                 }
-                Observation::PatchOperation { path, .. } => format!("patch operation for {path}"),
+                Observation::PatchOperation(op) => format!("patch operation for {}", op.path()),
             };
             let detail = bounded_report_text(&detail, OPPORTUNITY_TEXT_DISPLAY_LIMIT);
             let escaped = terminal::escape::single_line(&detail);
@@ -2631,6 +2635,7 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
         .take(OPPORTUNITY_RECOMMENDATION_DISPLAY_LIMIT)
     {
         let action = match recommendation.action {
+            ReviewAction::Patch(_) => continue,
             ReviewAction::InvestigateWhichDeclarationIsRelevant => {
                 "Investigate which declaration is relevant"
             }

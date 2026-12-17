@@ -264,11 +264,7 @@ fn observation_identity_includes_the_source_and_the_fact() {
     let operation = |hash, kind| {
         EvidenceRecord::identify(
             &subject,
-            Observation::PatchOperation {
-                patch_sha256: [hash; 32],
-                path: "a.py".into(),
-                operation: kind,
-            },
+            patch::test_operation(&subject, [hash; 32], "a.py", kind),
         )
         .unwrap()
     };
