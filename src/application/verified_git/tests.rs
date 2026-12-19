@@ -322,6 +322,9 @@ impl Fixture {
                 .as_nanos()
         ));
         fs::create_dir(&root).unwrap();
+        // Resolve symlinked Unix temp ancestors. Git for Windows rejects verbatim index paths.
+        #[cfg(unix)]
+        let root = fs::canonicalize(&root).unwrap();
         let bare = root.join("bare");
         for dir in ["refs/heads", "objects/info", "objects/pack"] {
             fs::create_dir_all(bare.join(dir)).unwrap();
