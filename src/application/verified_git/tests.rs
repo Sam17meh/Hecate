@@ -338,6 +338,9 @@ impl Fixture {
         let exec = Command::new("git").arg("--exec-path").output().unwrap();
         let git = Path::new(std::str::from_utf8(&exec.stdout).unwrap().trim())
             .join(format!("git{}", std::env::consts::EXE_SUFFIX));
+        // The exec-path entry can link to the installed Git binary.
+        #[cfg(unix)]
+        let git = fs::canonicalize(git).unwrap();
         let mut f = Self {
             root,
             bare,
@@ -731,8 +734,10 @@ fn fixed_reader_rejects_excess_output_and_kills_blocked_process() {
             &mut cmd,
             &admitted.control,
             &admitted.executable,
-            |input, _| {
+            |input, output| {
                 writeln!(input, "contents {}", f.repo.commit)?;
+                // Buffer the extra output while Git is still waiting for another command.
+                output.fill_buf()?;
                 Ok(())
             }
         ),

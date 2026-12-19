@@ -254,12 +254,10 @@ impl OpenAiCompatibleProvider {
                 })?;
 
             let status = response.status();
-            if (status.as_u16() == 429 || status.is_server_error()) && attempt < MAX_RETRIES {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining > RETRY_BACKOFF {
-                    thread::sleep(RETRY_BACKOFF);
-                    continue;
-                }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if should_retry(status, attempt, remaining) {
+                thread::sleep(RETRY_BACKOFF);
+                continue;
             }
             if !status.is_success() {
                 return Err(status_error(status.as_u16()));
@@ -700,6 +698,12 @@ fn is_loopback(host: &str) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
+fn should_retry(status: reqwest::StatusCode, attempt: u8, remaining: Duration) -> bool {
+    (status.as_u16() == 429 || status.is_server_error())
+        && attempt < MAX_RETRIES
+        && remaining > RETRY_BACKOFF
+}
+
 fn status_error(status: u16) -> ProviderError {
     let (kind, message) = match status {
         401 | 403 => (
@@ -1104,21 +1108,12 @@ mod tests {
     }
 
     #[test]
-    fn does_not_retry_when_remaining_time_is_below_backoff() {
-        let server = MockHttpServer::start(vec![
-            MockHttpResponse::json(429, "rate limited").delayed(Duration::from_millis(700)),
-        ]);
-        let config = OpenAiCompatibleConfig::new(TEST_KEY, &server.base_url, "local-test-model")
-            .unwrap()
-            .with_request_timeout(Duration::from_millis(800))
-            .unwrap();
-        let mut provider = OpenAiCompatibleProvider::new(config).unwrap();
-        assert_eq!(
-            provider.complete(model_request()).unwrap_err().kind,
-            ProviderErrorKind::RateLimited
-        );
-        assert_eq!(server.requests().len(), 1);
-        server.finish();
+    fn retry_requires_more_time_than_backoff() {
+        let status = reqwest::StatusCode::TOO_MANY_REQUESTS;
+        let tick = Duration::from_nanos(1);
+        assert!(!should_retry(status, 0, RETRY_BACKOFF - tick));
+        assert!(!should_retry(status, 0, RETRY_BACKOFF));
+        assert!(should_retry(status, 0, RETRY_BACKOFF + tick));
     }
 
     #[test]
