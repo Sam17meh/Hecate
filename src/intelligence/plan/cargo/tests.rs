@@ -473,6 +473,7 @@ fn declaration_and_lock_preserve_distinct_verified_facts() {
     let proof: Vec<_> = s.files().iter().map(FileProof::from).collect();
     let checks = [check("renamed"), check("other"), check("unknown")];
     let r = review(s, "child/Cargo.toml", &checks);
+    assert!(r.recommendations().is_empty());
     let scope = &observation(&r.findings()[0]).question().scope;
     assert_eq!(scope.files, proof);
     assert!(scope.snapshot_verified);

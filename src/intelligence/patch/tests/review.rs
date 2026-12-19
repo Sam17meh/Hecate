@@ -169,11 +169,20 @@ fn intent_kinds_are_exact_and_reordering_is_deterministic() {
                 })
                 .unwrap();
             let kinds: Vec<_> = cited.iter().map(|edit| edit.operation).collect();
-            match finding.id.claim {
-                Claim::Patch(Direct) => assert_eq!(kinds, [Add, Add]),
-                Claim::Patch(KindMismatch) => assert_eq!(kinds, [Delete]),
+            let advice = match finding.id.claim {
+                Claim::Patch(Direct) => {
+                    assert_eq!(kinds, [Add, Add]);
+                    correspondence::Review::InspectEditAgainstStatement
+                }
+                Claim::Patch(KindMismatch) => {
+                    assert_eq!(kinds, [Delete]);
+                    correspondence::Review::ReconcileOperationKinds
+                }
                 _ => panic!("unexpected assessment"),
-            }
+            };
+            assert!(report.recommendations().iter().any(|r| {
+                r.action == ReviewAction::Patch(advice) && r.findings == [finding.id.clone()]
+            }));
         }
         assert_eq!(
             report
@@ -474,6 +483,19 @@ fn equal_acceptances_and_foreign_patches_cannot_supply_citations() {
         let b = run("one");
         assert_eq!(a, b);
         let c = run("two");
+        assert_eq!(a.subject, c.subject);
+        assert_eq!(a.recommendations(), c.recommendations());
+        fn direct(report: &IntelligenceReport) -> &ContributionFinding {
+            report
+                .findings()
+                .iter()
+                .find(|f| f.id.claim == Claim::Patch(Direct) && f.id.subject == "new.md")
+                .unwrap()
+        }
+        let first = direct(&a);
+        let second = direct(&c);
+        assert_eq!(first.id, second.id);
+        assert_ne!(first.evidence, second.evidence);
         for other in [&b, &c] {
             let mut mixed = a.clone();
             mixed.findings[0] = other.findings[0].clone();
@@ -587,5 +609,45 @@ fn saturation_keeps_every_operation_and_never_infers_absence_from_output_limits(
             .evidence
             .resize(MAX_EVIDENCE + 1, report.evidence[0].clone());
         assert!(rebuild(&oversized).is_err());
+    });
+}
+
+#[test]
+fn exact_path_across_reports_without_accepted_intent_stays_planned() {
+    use crate::analysis::evidence_reporting::build_evidence_coverage;
+
+    let path = "src/lib.rs";
+    with_workspace(plan::tests::discovery(), |workspace, context, discovery| {
+        std::fs::create_dir(workspace.checkout_path.join("src")).unwrap();
+        let opportunity = opportunity::evaluate(
+            &discovery.github_repository,
+            &discovery.opportunities[0],
+            &discovery.analysis.repository.inventory,
+            &build_evidence_coverage(&discovery.analysis.structural_index()),
+        )
+        .unwrap();
+        let plan = plan::evaluate(workspace.patch_input().unwrap()).unwrap();
+        let proposal = PatchProposal::new(vec![FilePatch {
+            path: path.into(),
+            operation: PatchOperation::Create {
+                content: "example".into(),
+            },
+        }]);
+        let (_, review) = ValidatedReview::validate(workspace, context, &proposal, None).unwrap();
+        let patch = evaluate(&review).unwrap();
+        for (report, claim) in [
+            (&opportunity, Claim::PathNamed),
+            (&plan, Claim::PlanPathReferenceRecorded),
+        ] {
+            assert_eq!(report.subject, patch.subject);
+            assert!(report.recommendations().iter().any(|r| {
+                r.action == ReviewAction::InspectReferencedLocation
+                    && r.findings
+                        .iter()
+                        .any(|id| id.claim == claim && id.subject == path)
+            }));
+        }
+        assert!(has(&patch, path, Planned));
+        assert!(!has(&patch, path, Direct));
     });
 }

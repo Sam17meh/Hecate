@@ -689,6 +689,9 @@ fn disposition_suggestions_require_an_explicit_label_and_keep_its_spelling() {
     op.issue.labels = vec!["possibly resolved".into(), "not a duplicate".into()];
     let empty = opportunity::evaluate(&repository(), &op, &inventory, &coverage).unwrap();
     assert!(empty.findings().is_empty() && empty.recommendations().is_empty());
+    assert!(empty.limitations().contains(&Uncertainty::Evidence(
+        EvidenceUncertainty::NoSupportingEvidence
+    )));
     op.issue
         .labels
         .extend(["Duplicate".into(), "resolved".into(), "Duplicate".into()]);
@@ -760,4 +763,23 @@ fn bounded_opportunity_reports_preserve_citations_under_permutation() {
             }
         }
     }
+}
+
+#[test]
+fn disposition_labels_coexist_with_path_advice_without_changing_subject() {
+    let (mut op, inventory, coverage) = path_scenario();
+    let evaluate = |op: &ContributionOpportunity| {
+        opportunity::evaluate(&repository(), op, &inventory, &coverage).unwrap()
+    };
+    let original = evaluate(&op);
+    op.issue.labels = vec!["resolved".into(), "duplicate".into()];
+    let labeled = evaluate(&op);
+    assert_eq!(original.subject, labeled.subject);
+    let actions: Vec<_> = labeled.recommendations().iter().map(|r| r.action).collect();
+    assert!(actions.contains(&ReviewAction::InspectReferencedLocation));
+    assert!(actions.contains(&ReviewAction::VerifyCanonicalIssue));
+    assert!(actions.contains(&ReviewAction::VerifyReportedFix));
+    assert!(actions.is_sorted());
+    op.issue.labels.reverse();
+    assert_eq!(evaluate(&op), labeled);
 }
