@@ -11,6 +11,7 @@ use crate::discovery::{
 use crate::github::{GitHubIssue, GitHubRepository};
 use crate::inspection::LanguageDetection;
 use sha2::{Digest, Sha256};
+mod decision;
 pub mod opportunity;
 pub(crate) mod patch;
 pub mod plan;

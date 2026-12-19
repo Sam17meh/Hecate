@@ -126,6 +126,10 @@ Neither CLI source collects accepted intent. The review states that intent corre
 
 The advisory section is bounded to 12,000 characters. It prioritizes kind conflicts and operations over untouched paths, escapes terminal controls, marks shortened paths and descriptions, and reports omitted findings and descriptions. Input truncation and evaluator limits are separate from display limits. Correspondence cannot establish semantic correctness, edit necessity or maintainer acceptance. The complete escaped diff and full-hash confirmation follow independently. Only the resulting one-use approval permits application, with existing rollback and recovery handling.
 
+### 9B — Single-report decision selection
+
+The private [decision module](../src/intelligence/decision.rs) selects one existing human check or abstains for one stage and one required assessment. It borrows the original report and recommendation, keeping finding IDs local and retaining all citations and limits. The caller must know the producer. Observable report shape alone cannot authenticate it. Selection runs entirely in memory and has no CLI or authorization caller. See [Milestone 9B](MILESTONE_9B.md) for precedence and outcomes.
+
 ## CLI data flow
 
 ```mermaid
