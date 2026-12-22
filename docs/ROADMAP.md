@@ -41,6 +41,15 @@ The candidate builds and package checks have run locally on Windows. The hosted 
 
 ## Milestone status and future work
 
+### Milestone 9 — Windows-first acceptance review
+
+9A–9D are complete at source and documentation level. The corrected Windows
+x64 candidate passed 526 native tests. [9E.4](MILESTONE_9E.md#windows-first-acceptance-scope)
+awaits independent review of Windows source readiness. A future milestone
+will assess native Linux x64 and Apple silicon macOS. Full cross-platform
+acceptance remains open. Hosted Windows packaging and clean-machine checks
+remain separate release gates.
+
 ### Milestone 7E — Multi-language structural analysis foundation (implemented with partial language coverage)
 
 The registry contains partial Tree-sitter-backed structural adapters for all requested languages except deferred Go, alongside the existing Rust and Python analyzers. Fifteen grammar crates reuse the existing Tree-sitter runtime and results aggregate into `RepositoryAnalysis.structural`. The generic Tree-sitter implementation is divided into grammar/path helpers, declaration mapping, bounded traversal, and separate tests. Rust discovery/planning and Python behavior remain isolated. Tests exercise each added grammar, representative declarations, ranges, selected imports, deterministic results, malformed/empty/oversized input, duplicate identifiers, mixed-language separation, ambiguous C/C++ headers, and unsupported Zsh syntax. These tests establish integrated syntax projections, not broad conformance to each language grammar. Every added language remains structural `Partial` and repository-intelligence `Unsupported`; Python remains structural `Supported`, Rust structural `Partial`/repository-intelligence `Partial`, and Go is detection `Supported` with structural and repository-intelligence `Unsupported`. The CLI reports these capability levels separately; grammar registration does not indicate full language understanding. The per-language matrix and specific extraction gaps are documented in [ARCHITECTURE.md](ARCHITECTURE.md).

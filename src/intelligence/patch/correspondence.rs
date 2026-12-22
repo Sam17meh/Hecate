@@ -33,7 +33,7 @@ pub(crate) enum Review {
 }
 
 impl Assessment {
-    fn advice(self) -> (ClaimSupport, Review) {
+    pub(in crate::intelligence) fn advice(self) -> (ClaimSupport, Review) {
         use ClaimSupport::*;
         use Review::*;
         match self {
@@ -277,7 +277,14 @@ fn assess(
     OutsideRecordedScope
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn evaluate(review: &ValidatedReview<'_>) -> Result<IntelligenceReport, &'static str> {
+    #[cfg(test)]
+    EVALUATIONS.set(EVALUATIONS.get() + 1);
     // At most one match and one kind conflict per operation. Even an omission
     // can cite every operation plus its sealed lookup without cutting evidence.
     const {

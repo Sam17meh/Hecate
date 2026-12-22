@@ -11,13 +11,13 @@ enum Stage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Unavailable {
+pub(crate) enum Unavailable {
     NotRequested,
     Failed,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum InputError {
+pub(crate) enum InputError {
     WrongLayer,
     UnsupportedSource,
     UnsupportedAdvice,
@@ -25,7 +25,7 @@ enum InputError {
 
 // Declaration order is review precedence. Recommendation::Ord breaks ties.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Priority {
+pub(crate) enum Priority {
     OperationConflict,
     Duplicate,
     Resolved,
@@ -35,7 +35,7 @@ enum Priority {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Outcome<'a> {
+pub(crate) enum Outcome<'a> {
     RequiredAssessmentUnavailable(Unavailable),
     InsufficientEvidence(Option<&'a Recommendation>),
     PrioritizedNextAction(Priority, &'a Recommendation),
@@ -49,7 +49,7 @@ struct Decision<'a> {
     outcome: Outcome<'a>,
 }
 
-fn gap(f: &ContributionFinding) -> bool {
+pub(super) fn gap(f: &ContributionFinding) -> bool {
     use EvidenceUncertainty::*;
     f.support == ClaimSupport::Insufficient
         || f.id.claim == Claim::PlanJustificationUnavailable
@@ -136,7 +136,10 @@ fn admit(stage: Stage, report: &IntelligenceReport) -> Result<(), InputError> {
     valid.then_some(()).ok_or(InputError::UnsupportedSource)
 }
 
-fn priority(action: ReviewAction, f: &ContributionFinding) -> Result<Priority, InputError> {
+pub(super) fn priority(
+    action: ReviewAction,
+    f: &ContributionFinding,
+) -> Result<Priority, InputError> {
     use Claim::*;
     use Priority::*;
     use ReviewAction::*;
@@ -206,6 +209,13 @@ fn unanswered_gap(report: &IntelligenceReport) -> bool {
         | PlanMapTruncated(None | Some(CandidateLimit | UpstreamStructuralEvidence)) => candidate,
         _ => false,
     })
+}
+
+/// Discover always requests the displayed opportunity. Keep producer errors private.
+pub(crate) fn discover<'a>(
+    source: Result<&'a IntelligenceReport, &str>,
+) -> Result<Outcome<'a>, InputError> {
+    evaluate(Stage::Discover, source.map_err(|_| Unavailable::Failed)).map(|d| d.outcome)
 }
 
 fn evaluate(

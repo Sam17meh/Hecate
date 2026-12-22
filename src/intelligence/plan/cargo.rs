@@ -167,6 +167,12 @@ pub(crate) struct BoundCargoChecks<'a, 'b> {
     rows: Vec<(&'b StatedEdit, [Arc<CargoObservation>; 2])>,
 }
 
+impl BoundCargoChecks<'_, '_> {
+    pub(super) fn accepts(&self, intent: &BoundChangeIntent<'_>) -> bool {
+        std::ptr::eq(self.intent, intent)
+    }
+}
+
 fn declaration_bytes(d: &Declaration) -> usize {
     let source = match &d.source {
         Source::Registry(r) => r.as_ref().map_or(0, String::len),
@@ -447,7 +453,7 @@ pub(crate) fn evaluate_cargo(
     bound: &BoundCargoChecks<'_, '_>,
 ) -> Result<IntelligenceReport, &'static str> {
     if !std::ptr::eq(input, bound.origin)
-        || !std::ptr::eq(intent, bound.intent)
+        || !bound.accepts(intent)
         || !std::ptr::eq(input, intent.origin())
     {
         return Err("Cargo evidence belongs to another input or intent");

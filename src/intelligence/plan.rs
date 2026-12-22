@@ -1,5 +1,7 @@
 //! Read-only, file-level observations about one validated plan artifact.
 use super::*;
+mod assembly;
+pub(crate) use assembly::{PlanReview, advisory};
 pub(crate) mod cargo;
 pub(crate) mod consistency;
 pub(crate) mod intent;
@@ -33,6 +35,7 @@ pub struct PlanInput {
     binding: OriginalPlanBinding,
     review: Option<scope::ReviewContext>,
     consistency: Option<consistency::ConsistencyContext>,
+    assessments: Option<Box<assembly::Assessments>>,
 }
 
 impl PlanInput {
@@ -107,6 +110,7 @@ impl PlanInput {
             binding,
             review: Some(review),
             consistency: None,
+            assessments: None,
         })
     }
 
@@ -133,6 +137,7 @@ impl PlanInput {
             binding: original.clone(),
             review: None,
             consistency: None,
+            assessments: None,
         })
     }
 }

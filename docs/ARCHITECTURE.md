@@ -92,7 +92,7 @@ Milestone 8B.2 renders those reports for only the existing top ten displayed opp
 
 Milestone 8C.1 adds an in-memory Plan evaluator in [src/intelligence/plan.rs](../src/intelligence/plan.rs). Its generation adapter takes the selected opportunity's original issue and repository revision and binds their contribution subject to the SHA-256 of the validated schema-v1 artifact. Evaluating stored bytes requires the digest and subject retained together by the original producer. The stored schema alone lacks the original commit and full issue text. The evaluator joins distinct planned file paths to retained candidate rows. Exact path references cite candidate and evidence positions within the artifact. Other matches establish row presence. Lookup misses invite investigation. The report distinguishes missing legacy metadata, map truncation reasons, incomplete row evidence, and its own output limits.
 
-The full plan display in `plan` and `prepare` includes Plan Intelligence after the change justification map. The application generates the plan once and evaluates it using the selected opportunity from the same discovery pass. Each displayed review suggestion points to visible findings and citations. Citation indices are zero-based positions in the plan identified by the displayed SHA-256 digest. The CLI bounds and escapes path text and distinguishes input truncation, evaluator limits, and display limits. If the review is unavailable, the CLI still displays the generated plan. The `contribute` path skips this full Plan Intelligence display and evaluation. It retains the original generated input for Patch Intelligence.
+The full plan display in `plan` and `prepare` includes Plan Intelligence after the change justification map. The application generates the plan once and evaluates it using the selected opportunity from the same discovery pass. Each displayed review suggestion points to visible findings and citations. Citation indices are zero-based positions in the plan identified by the displayed SHA-256 digest. The CLI bounds and escapes path text and distinguishes input truncation, evaluator limits, and display limits. If the review is unavailable, the CLI still displays the generated plan. The `contribute` path skips the full Plan display and retains the generated input with its Opportunity and Base Plan assessments for later review.
 
 Milestone 8C.3.1 captures candidate-scope context inside the same generation binding. For each bounded planned path it keeps a representative candidate/evidence index per evidence kind, a competing declaration pair when established, and same-pass inventory and structural parse states. The evaluator checks the artifact digest and contribution subject before using this context. Scope citations share the existing report and CLI limits. Loading stored bytes supplies the artifact review only.
 
@@ -128,7 +128,42 @@ The advisory section is bounded to 12,000 characters. It prioritizes kind confli
 
 ### 9B — Single-report decision selection
 
-The private [decision module](../src/intelligence/decision.rs) selects one existing human check or abstains for one stage and one required assessment. It borrows the original report and recommendation, keeping finding IDs local and retaining all citations and limits. The caller must know the producer. Observable report shape alone cannot authenticate it. Selection runs entirely in memory and has no CLI or authorization caller. See [Milestone 9B](MILESTONE_9B.md) for precedence and outcomes.
+The private [decision module](../src/intelligence/decision.rs) selects one existing human check or abstains for one stage and one required assessment. It borrows the original report and recommendation, keeping finding IDs local and retaining all citations and limits. The caller must know the producer. Observable report shape alone cannot authenticate it. Discover uses this in-memory selection for each displayed issue. Authorization never depends on selection. See [Milestone 9B](MILESTONE_9B.md) for precedence and outcomes.
+
+### 9C.1 — Same-discovery Opportunity and Base Plan
+
+The private [assembly module](../src/intelligence/plan/assembly.rs) can capture two bounded assessments on one generated `PlanInput` before discovery is dropped. Opportunity uses the planner's selected member and the same analysis. Assembly borrows both slots only from the same live generated owner and checks each available report's layer and subject. Finding IDs stay local to their source role. Stored plans and independent generations cannot substitute. Plan, Prepare and Contribute use this capture path. See [Milestone 9C.1](MILESTONE_9C.md).
+
+### 9C.2 — Bound Plan, intent and Patch sources
+
+The private [review chain](../src/intelligence/plan/assembly/chain.rs) borrows the admitted 9C.1 pair, its generated input, any accepted intent and any validated review. Relationship and local pattern checks use the original analysis projection. Cargo checks use an already captured context. Each supplied check must belong to the exact acceptance. A supplied patch must be the object held by the review, with the same input and intent presence and identity. Only the existing sealed correspondence evaluator produces Patch advice.
+
+Seven fixed slots preserve the original reports and distinguish skipped work, failure and available results. Finding references borrow their issuing assembly. The CLI borrows this chain for synthesis. Chain assembly performs no new evidence acquisition or authorization. See [Milestone 9C.2](MILESTONE_9C.md#milestone-9c2--exact-plan-intent-and-patch-assembly).
+
+### 9C.3 — Bounded advisory synthesis
+
+The private [synthesis view](../src/intelligence/plan/assembly/chain/synthesis.rs) borrows an admitted chain. Plan and Prepare require Base Plan and exclude Patch Correspondence. Contribute requires Patch Correspondence. Discover remains standalone. The view resolves complete recommendation citations in their original roles and orders the existing checks for human review. Only matching, unambiguous issue-reference inspections can share a group.
+
+One [analysis pass](../src/intelligence/plan/assembly/chain/synthesis/bounds.rs) classifies unary observations and at most 100,128 unordered pairs. The selected question and its original citation determine which relationships affect its outcome. Up to 256 relationships survive in priority order, including any selected conflict. The outcome borrows that conflict inside the limit. A reconciliation request leaves the conflict open.
+
+Pair coverage, omissions by relationship class and producer limitations are independent. An unexamined comparison that could change the selected answer requires abstention unless a selected conflict is already established. Retention pressure alone leaves the outcome unchanged. All original sources remain accessible. See [9C.3 synthesis](MILESTONE_9C.md#bounded-synthesis) for the exact rules. CLI presentation consumes this result without affecting authorization.
+
+### 9D — Advisory CLI integration
+
+The [advisory formatter](../src/cli/advisory.rs) presents one outcome and at most one primary check. Discover shares one Opportunity evaluation per displayed issue with the detailed renderer. Plan and Prepare borrow the original assessments through the [scoped adapter](../src/intelligence/plan/assembly/chain/synthesis/advisory.rs). Prepare releases those borrows before workspace confirmation.
+
+Contribute moves the assessment-bearing input into the workspace. After validation, controlled capture evaluates correspondence once for an eligible review. The Contribute analysis and [Patch Intelligence](../src/contribution_cli/patch_review.rs) borrow that same assessment. If assembly fails, only the retained original can supply standalone detail. The complete preview and interactive approval follow independently.
+
+Labels identify original report members within one review. A Patch citation ordinal can differ from the sorted detail number, preview operation number and zero-based plan index. The formatter distinguishes acquisition, producer coverage and truncation, pair processing, retention omissions and display omissions. See [9D](MILESTONE_9D.md#limits-and-terminal-safety) for display budgets.
+
+### 9E — Windows evidence boundary
+
+The [Windows-first review](MILESTONE_9E.md#windows-first-acceptance-scope)
+covers native x64 MSVC. It includes the corrected Windows job-accounting
+fixture and an elevated reparse-point exclusion check. Only the focused exclusion
+check required elevation on the validation host. Advisory output cannot grant
+approval. Workspace path races and non-atomic multi-file recovery remain
+limitations. Linux x64 and Apple silicon macOS await future native validation.
 
 ## CLI data flow
 

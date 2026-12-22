@@ -188,12 +188,19 @@ fn finding_action(id: &FindingId, lead: &mut Lead) -> (ClaimSupport, Option<Revi
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn evaluate(
     repo: &GitHubRepository,
     opportunity: &ContributionOpportunity,
     inventory: &RepositoryInventory,
     coverage: &EvidenceCoverageSummary,
 ) -> Result<IntelligenceReport> {
+    #[cfg(test)]
+    EVALUATIONS.set(EVALUATIONS.get() + 1);
     let subject = ContributionSubject::new(repo, &opportunity.issue)?;
     let mut leads = Leads::default();
     for entry in &opportunity.structural_evidence {

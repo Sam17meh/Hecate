@@ -1598,11 +1598,18 @@ pub(crate) mod tests {
     pub(crate) fn patch_fixture(
         discovery: &mut crate::application::DiscoveryReport,
     ) -> (PathBuf, WorkspaceResult) {
+        patch_fixture_with(discovery, |d| PlanInput::generate(d, 1).unwrap())
+    }
+
+    pub(crate) fn patch_fixture_with(
+        discovery: &mut crate::application::DiscoveryReport,
+        generate: impl FnOnce(&crate::application::DiscoveryReport) -> PlanInput,
+    ) -> (PathBuf, WorkspaceResult) {
         let source = init_source_repository();
         discovery.github_repository.commit = git_text(&source, ["rev-parse", "HEAD"]).unwrap();
         let repo = &discovery.github_repository;
         let preview = preview_workspace(repo, 1, &source.join("workspaces")).unwrap();
-        let input = PlanInput::generate(discovery, 1).unwrap();
+        let input = generate(discovery);
         let workspace = create_with_input(input, |plan| {
             create_workspace_from_source(repo, plan, &preview, source.to_str().unwrap())
         })

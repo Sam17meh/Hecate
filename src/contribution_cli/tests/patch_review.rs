@@ -1,11 +1,16 @@
 use super::*;
+use crate::intelligence::patch::correspondence::EVALUATIONS;
 use crate::intelligence::plan::{
     intent::{IntentOperation::*, StatedEdit},
     tests::discovery,
 };
-use crate::workspace::tests::patch_fixture;
+use crate::workspace::tests::{patch_fixture, patch_fixture_with};
 
 fn prepared(truncated: bool) -> Fixture {
+    prepare_review(truncated, true)
+}
+
+fn prepare_review(truncated: bool, with_assessments: bool) -> Fixture {
     let mut report = discovery();
     let opportunity = &mut report.opportunities[0];
     opportunity.structural_evidence.clear();
@@ -18,7 +23,17 @@ fn prepared(truncated: bool) -> Fixture {
         .repository
         .source_files
         .push("widget_test.rs".into());
-    let (root, prepared) = patch_fixture(&mut report);
+    let (root, prepared) = if with_assessments {
+        patch_fixture_with(&mut report, |d| {
+            crate::intelligence::plan::PlanReview::generate(d, 1)
+                .unwrap()
+                .into_patch_input()
+                .1
+                .unwrap()
+        })
+    } else {
+        patch_fixture(&mut report)
+    };
     let plan = prepared.patch_input().unwrap().generated_plan().unwrap();
     let context = ContributionContext {
         repository_url: plan.repository_url.clone(),
@@ -92,6 +107,17 @@ fn conflict_and_context_precede_complete_diff_and_explicit_approval() {
         |patch, validator, session| {
             assert!(!target.exists());
             let shown = fs::read_to_string(&transcript).unwrap();
+            assert!(
+                shown.find("Review advisory — Unresolved conflict").unwrap()
+                    < shown.find("The complete diff follows").unwrap()
+            );
+            let conflict = shown
+                .lines()
+                .find(|s| s.contains("Conflicting requirements for operation kind"))
+                .expect(&shown);
+            assert_eq!(conflict.matches("Patch/F").count(), 2);
+            assert!(conflict.contains("Add") && conflict.contains("Delete"));
+            assert!(shown.contains("Intent: available"));
             assert!(shown.contains("Operation-kind mismatch"));
             assert!(shown.contains(patch.patch_sha256()));
             let hash = patch.patch_sha256().to_owned();
@@ -150,6 +176,7 @@ fn reject(
     intent: Option<&BoundChangeIntent<'_>>,
 ) -> String {
     let mut output = Vec::new();
+    let before = EVALUATIONS.get();
     let result = validate_approve_apply(
         &fixture.prepared,
         &fixture.context,
@@ -157,10 +184,27 @@ fn reject(
         "review",
         intent,
         &mut output,
-        |_, _, _| Err(ApprovalError::Rejected),
+        |patch, validator, session| {
+            let mut preview = Vec::new();
+            let expected = patch.summary().preview.clone();
+            let prompt = format!("Type `approve {}`", patch.patch_sha256());
+            let result = approve_with_io(
+                patch,
+                validator,
+                session,
+                true,
+                true,
+                Cursor::new("approve wrong\n"),
+                &mut preview,
+            );
+            let text = std::str::from_utf8(&preview).unwrap();
+            assert!(text.find(&expected).unwrap() < text.find(&prompt).unwrap());
+            result
+        },
         |_| panic!("application after rejection"),
     );
     assert!(result.unwrap_err().contains("approval was rejected"));
+    assert_eq!(EVALUATIONS.get(), before + 1);
     assert!(!fixture.prepared.checkout_path.join("new.md").exists());
     String::from_utf8(output).unwrap()
 }
@@ -189,8 +233,85 @@ fn file_and_generated_proposals_show_the_same_review() {
     )
     .unwrap();
     let text = reject(&fixture, &loaded, None);
+    assert!(text.contains("Review advisory —"), "{text}");
+    assert!(text.contains("PatchCorrespondence: available"));
+    for role in ["Intent", "Relationships", "LocalPatterns", "Cargo"] {
+        assert!(text.contains(&format!("{role}: not requested.")), "{text}");
+    }
     assert!(text.contains("Planned location"));
     assert_eq!(text, reject(&fixture, &generated.proposal, None));
+}
+
+#[test]
+fn selected_conflict_keeps_other_operation_conflicts_visible() {
+    let fixture = prepared(false);
+    let paths = ["new.md", "other.md"];
+    let edits: Vec<_> = paths
+        .into_iter()
+        .flat_map(|path| {
+            [Add, Delete].map(|operation| StatedEdit {
+                path: path.into(),
+                operation,
+                description: None,
+            })
+        })
+        .collect();
+    let intent = fixture
+        .prepared
+        .patch_input()
+        .unwrap()
+        .bind_intent(&edits)
+        .unwrap();
+    let text = reject(
+        &fixture,
+        &PatchProposal::new(paths.map(create).to_vec()),
+        Some(&intent),
+    );
+    let summary = text.split_once("Path and kind matches").unwrap().0;
+    assert!(summary.chars().count() <= 3_000);
+    for path in paths {
+        let line = summary
+            .lines()
+            .find(|line| line.contains("Conflicting requirements") && line.contains(path))
+            .expect(summary);
+        assert_eq!(line.matches("Patch/F").count(), 2);
+        assert_eq!(line.matches(path).count(), 2);
+    }
+}
+
+#[test]
+fn standalone_review_keeps_original_detail_when_assembly_fails() {
+    let fixture = prepare_review(false, false);
+    let text = reject(
+        &fixture,
+        &PatchProposal::new(vec![create("widget.rs")]),
+        None,
+    );
+    assert!(text.contains("Combined advisory unavailable"));
+    assert!(text.contains("Intent: not requested."));
+    assert!(!text.contains("Intent assessment unavailable"));
+    assert!(!text.contains("Review advisory —"));
+    assert!(text.contains("Planned location"));
+    assert!(text.contains("The complete diff follows"));
+
+    let intent = fixture
+        .prepared
+        .patch_input()
+        .unwrap()
+        .bind_intent(&[StatedEdit {
+            path: "widget.rs".into(),
+            operation: Add,
+            description: None,
+        }])
+        .unwrap();
+    let text = reject(
+        &fixture,
+        &PatchProposal::new(vec![create("widget.rs")]),
+        Some(&intent),
+    );
+    assert!(text.contains("Combined advisory unavailable. Accepted intent supplied"));
+    assert!(!text.contains("Intent: not requested"));
+    assert!(text.contains("Direct correspondence"));
 }
 
 #[test]

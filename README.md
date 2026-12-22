@@ -128,6 +128,8 @@ hecate discover owner/repo
 
 Discovery retrieves the default-branch source archive and paginated open issues, excludes pull requests, then applies the existing Rust analyzers and deterministic text matching to suggest possible files and symbols. Results include factor scores and matching evidence. GitHub JSON responses are limited to 8 MiB each; issue pagination is limited to 64 MiB of aggregate response data and 10,000 issues.
 
+For each of the top ten issues, `discover` shows a review advisory before the detailed evidence. The advisory highlights an existing check or explains why the available evidence is insufficient. It leaves the issue ranking unchanged.
+
 Select an issue number from the discovery results to investigate it and generate a reviewable contribution plan:
 
 ```bash
@@ -136,6 +138,8 @@ hecate plan https://github.com/owner/repo 123
 ```
 
 Planning retrieves the same cached repository snapshot and current open issues, then includes issue metadata, candidate code locations, module/import relationships, applicable heuristic test-gap signals, and relevant README/CONTRIBUTING/docs excerpts. It proposes implementation steps, test recommendations, validation commands, risks, assumptions, and unresolved questions. The command only reads and analyzes repository content; it does not implement the issue or modify the target repository. Review the plan and confirm issue scope before any future implementation.
+
+Both `plan` and `prepare` show the advisory after the change justification map. Labels such as `Opportunity/F1` and `BasePlan/F1` refer to separate findings in this review. Missing evidence, omitted results and unresolved conflicts limit what you can conclude. You still decide whether to create the workspace.
 
 After reviewing a plan, prepare an isolated local clone for that issue. HECATE retrieves/analyzes the repository first (which may populate its source cache), then shows the target and asks for explicit confirmation before creating the contribution workspace:
 
@@ -153,6 +157,8 @@ hecate contribute owner/repo 123 --generate
 ```
 
 The two proposal inputs are exclusive. `--proposal` takes UTF-8 JSON `PatchProposal` schema version `1`, with exact `replace` operations (original SHA-256 and text edits) or `create` operations (new UTF-8 content). Input is capped at 8 MiB before parsing. `--generate` uses the configured OpenAI-compatible provider and HECATE's native runtime with only the six registered read-only repository tools; set `HECATE_API_KEY`, `HECATE_BASE_URL`, and `HECATE_MODEL`. The plan, tool definitions, and repository excerpts/results may be sent to that provider. Configure only a provider trusted with the repository data; workspace creation confirmation is not a separate provider disclosure consent prompt.
+
+After validation, both proposal modes show an advisory and Patch Intelligence before the complete diff. Neither mode supplies accepted change intent or requests relationship, local pattern or Cargo checks. If the combined advisory is unavailable, HECATE shows any original correspondence detail it can verify. No advisory grants approval.
 
 Both modes create a fresh issue workspace and retain its trusted capabilities in memory through validation, complete escaped preview, exact full-hash interactive approval, application, and outcome reporting. Workspace creation and patch application each require explicit interactive confirmation; there is no `--yes` or environment approval. Generated proposals are untrusted and must pass the same validator; no model response can approve or apply changes. HECATE does not run tests or other repository commands, commit, push, or create pull requests. Failed or rejected workflows preserve the prepared workspace. Multi-file changes are not atomic as a group; review recovery instructions and preserved artifacts if application reports recovery required.
 
@@ -272,6 +278,12 @@ When `contribute --generate` uses the native runtime, conversation context, repo
 The runtime includes a real provider adapter and deterministic reliability/integration coverage. The `contribute --generate` workflow lets the model inspect through read-only tools and propose a patch, but HECATE validation and human approval are still mandatory before application. Independent review/verification is not implemented.
 
 ## Project status
+
+The [Milestone 9 Windows review](docs/MILESTONE_9E.md#windows-first-acceptance-scope)
+covers Windows x64 MSVC. All 526 native tests passed on the identified
+source candidate. Independent readiness review, hosted package verification
+and clean-machine testing remain open. Native Linux x64 and Apple silicon
+macOS validation are deferred to a future milestone.
 
 **Hecate is in early implementation.** The CLI supports local inspection, public GitHub repository retrieval, Rust source analysis, open-issue retrieval, heuristic issue-to-code mapping and contribution ranking, evidence-backed draft plans, explicitly approved isolated local Git workspaces, and `contribute` flows for user-supplied or model-generated replacement/new-file proposals with full-hash approval. The model agent is limited to six read-only repository tools; patch application is restricted to validated human-approved operations. There is no general-purpose write tool, shell tool, or validation runner. Planning and reference matching remain heuristic; HECATE does not execute repository code or tests. HECATE is dual-licensed under MIT OR Apache-2.0.
 

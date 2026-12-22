@@ -1040,6 +1040,13 @@ pub fn plan_discovered_issue(
     report: &DiscoveryReport,
     issue_number: u64,
 ) -> Result<ContributionPlan, String> {
+    plan_with_opportunity(report, issue_number).map(|(plan, _)| plan)
+}
+
+pub(crate) fn plan_with_opportunity(
+    report: &DiscoveryReport,
+    issue_number: u64,
+) -> Result<(ContributionPlan, &ContributionOpportunity), String> {
     let opportunity = report
         .opportunities
         .iter()
@@ -1049,12 +1056,13 @@ pub fn plan_discovered_issue(
                 "Issue #{issue_number} was not found among this repository's open issue candidates"
             )
         })?;
-    Ok(build_plan(
+    let plan = build_plan(
         &opportunity.issue,
         opportunity,
         &report.analysis,
         &report.github_repository.url,
-    ))
+    );
+    Ok((plan, opportunity))
 }
 
 fn build_plan(

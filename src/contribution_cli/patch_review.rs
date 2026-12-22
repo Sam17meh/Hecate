@@ -1,7 +1,7 @@
 //! Presentation only. Approval still renders the complete validated preview.
 use crate::analysis::evidence_reporting::{EvidenceUncertainty, evidence_uncertainty_label};
 use crate::application::patch_review::ValidatedReview;
-use crate::intelligence::patch::correspondence::{Assessment, Review, evaluate};
+use crate::intelligence::patch::correspondence::{Assessment, Review};
 use crate::intelligence::plan::intent::IntentOperation;
 use crate::intelligence::{Claim, Observation, ReviewAction, Uncertainty};
 use crate::terminal::escape::single_line;
@@ -10,16 +10,39 @@ use std::fmt::Write;
 const MAX_SECTION: usize = 12_000;
 
 fn field(text: &str) -> String {
+    const MARKER: &str = "… [shortened]";
     let escaped = single_line(text);
-    let mut chars = escaped.chars();
-    let mut value: String = chars.by_ref().take(180).collect();
-    if chars.next().is_some() {
-        value.push_str("… [shortened]");
+    if escaped.chars().count() <= 180 {
+        return escaped;
     }
-    value
+    // Clip between input characters so the marker never splits an escape.
+    let mut output = String::new();
+    let mut remaining = 180 - MARKER.chars().count();
+    for ch in text.chars() {
+        let unit = single_line(ch.encode_utf8(&mut [0; 4]));
+        let width = unit.chars().count();
+        if width > remaining {
+            break;
+        }
+        output.push_str(&unit);
+        remaining -= width;
+    }
+    output + MARKER
 }
 
-fn assessment(value: Assessment) -> &'static str {
+#[test]
+fn shortening_keeps_terminal_escapes_whole_and_counts_the_marker() {
+    let value = field(&format!("{}\x1b[31m", "a".repeat(179)));
+    let prefix = value.strip_suffix("… [shortened]").unwrap();
+    assert!(!prefix.contains('\\'), "{value}");
+    assert!(value.chars().count() <= 180);
+    assert_eq!(
+        field(&format!("{}\x1b", "a".repeat(176))),
+        format!("{}\\x1b", "a".repeat(176))
+    );
+}
+
+pub(crate) fn assessment(value: Assessment) -> &'static str {
     use Assessment::*;
     match value {
         Direct => "Direct correspondence — path and accepted operation kind match",
@@ -34,7 +57,7 @@ fn assessment(value: Assessment) -> &'static str {
     }
 }
 
-fn advice(action: Review) -> &'static str {
+pub(crate) fn advice(action: Review) -> &'static str {
     use Review::*;
     match action {
         InspectEditAgainstStatement => "Compare the diff with the stated change.",
@@ -78,18 +101,42 @@ fn limitation(value: Uncertainty) -> String {
 pub(super) fn render(review: &ValidatedReview<'_>) -> String {
     let mut out = String::from("PATCH INTELLIGENCE (advisory)\n");
     let Ok((patch, _, intent)) = review.inputs() else {
-        out.push_str("Review unavailable — original plan binding missing or intent mismatched. Intent correspondence unavailable.\n");
+        out.push_str("Review unavailable — original plan binding missing or intent mismatched. Intent correspondence unavailable.\nNot requested: Relationships, LocalPatterns, Cargo.\n");
         return out;
     };
     if intent.is_none() {
         out.push_str("Intent correspondence unavailable — no accepted change intent supplied.\n");
     }
-    let Ok(report) = evaluate(review) else {
-        out.push_str("Review unavailable — could not verify the original evidence.\n");
-        return out;
-    };
+    review.with_contribution_advisory(|view, report| {
+        match view {
+            Some(view) => out.push_str(&crate::cli::advisory::summary(view)),
+            None => {
+                out.push_str("Combined advisory unavailable. ");
+                if intent.is_some() {
+                    out.push_str("Accepted intent supplied. Intent assessment status unknown. ");
+                } else {
+                    out.push_str("Intent: not requested. ");
+                }
+                out.push_str("Not requested: Relationships, LocalPatterns, Cargo.\n");
+            }
+        }
+        match report {
+            Some(report) => render_detail(out, patch, report),
+            None => {
+                out.push_str("Review unavailable — could not verify the original evidence.\n");
+                out
+            }
+        }
+    })
+}
+
+fn render_detail(
+    mut out: String,
+    patch: &crate::agent::patch::ValidatedPatch,
+    report: &crate::intelligence::IntelligenceReport,
+) -> String {
     if report.findings().is_empty() {
-        out.push_str("Review unavailable — no correspondence findings to display.\n");
+        out.push_str("No correspondence findings to display.\n");
         return out;
     }
     out.push_str("Path and kind matches cannot establish correctness, causality or maintainer acceptance.\nUntouched paths may be investigation leads. Impact is unassessed.\n");

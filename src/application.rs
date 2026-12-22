@@ -217,40 +217,12 @@ pub fn investigate_github_issue_with_coverage(
 pub(crate) fn investigate_with_plan_intelligence(
     input: &str,
     issue_number: u64,
-) -> Result<
-    (
-        GitHubRepository,
-        ContributionPlan,
-        EvidenceCoverageSummary,
-        Result<crate::intelligence::IntelligenceReport, String>,
-    ),
-    String,
-> {
-    let (repository, plan, coverage, bound_input) =
-        investigate_with_plan_input(input, issue_number)?;
-    let intelligence = bound_input.and_then(|input| evaluate_generated_plan(&input));
-    Ok((repository, plan, coverage, intelligence))
-}
-
-pub(crate) fn investigate_with_plan_input(
-    input: &str,
-    issue_number: u64,
-) -> Result<
-    (
-        GitHubRepository,
-        ContributionPlan,
-        EvidenceCoverageSummary,
-        Result<crate::intelligence::plan::PlanInput, String>,
-    ),
-    String,
-> {
+) -> Result<crate::intelligence::plan::PlanReview, String> {
     let discovery = discover_github_contributions(input)?;
-    let (plan, bound_input) =
-        crate::intelligence::plan::PlanInput::generate_with_plan(&discovery, issue_number)?;
-    let coverage = build_evidence_coverage(&discovery.analysis.structural_index());
-    Ok((discovery.github_repository, plan, coverage, bound_input))
+    crate::intelligence::plan::PlanReview::generate(&discovery, issue_number)
 }
 
+#[cfg(test)]
 pub(crate) fn evaluate_generated_plan(
     input: &crate::intelligence::plan::PlanInput,
 ) -> Result<crate::intelligence::IntelligenceReport, String> {

@@ -34,6 +34,17 @@ pub struct RelationshipCheck {
     pub target_path: String,
 }
 impl RelationshipCheck {
+    pub(super) fn finding_subject(&self, binding: &OriginalPlanBinding) -> String {
+        check_subject(
+            b"hecate:relationship-check:v1",
+            [
+                self.edit.identity(binding),
+                format!("{:?}", self.kind),
+                self.target_path.clone(),
+            ],
+        )
+    }
+
     fn validate(&self) -> Result<(), &'static str> {
         self.edit.validate()?;
         path_valid(&self.target_path)
@@ -114,6 +125,13 @@ pub struct LocalPatternCheck {
 }
 
 impl LocalPatternCheck {
+    pub(super) fn finding_subject(&self, binding: &OriginalPlanBinding) -> String {
+        check_subject(
+            b"hecate:local-pattern-check:v1",
+            [self.edit.identity(binding), format!("{:?}", self.pattern)],
+        )
+    }
+
     fn validate(&self) -> Result<(), &'static str> {
         self.edit.validate()?;
         let context = match &self.pattern {
@@ -138,6 +156,17 @@ impl LocalPatternCheck {
         }
         Ok(())
     }
+}
+
+// Keep the producer's length-delimited encoding identical at admission.
+fn check_subject(domain: &[u8], parts: impl IntoIterator<Item = String>) -> String {
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    for part in parts {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
 }
 
 fn import_form(spelling: &str) -> Option<RustImportForm> {
@@ -878,6 +907,12 @@ pub(crate) struct BoundConsistencyChecks<'a, 'b> {
     checks: Vec<RelationshipCheck>,
 }
 
+impl BoundConsistencyChecks<'_, '_> {
+    pub(super) fn accepts(&self, intent: &BoundChangeIntent<'_>) -> bool {
+        std::ptr::eq(self.intent, intent)
+    }
+}
+
 impl PlanInput {
     pub(crate) fn bind_consistency_checks<'a, 'b>(
         &'a self,
@@ -921,7 +956,7 @@ pub(crate) fn evaluate_consistency(
     bound: &BoundConsistencyChecks<'_, '_>,
 ) -> Result<IntelligenceReport, &'static str> {
     if !std::ptr::eq(input, bound.origin)
-        || !std::ptr::eq(intent, bound.intent)
+        || !bound.accepts(intent)
         || !std::ptr::eq(input, intent.origin())
     {
         return Err("consistency checks belong to another input or intent");
@@ -1076,20 +1111,9 @@ pub(crate) fn evaluate_consistency(
             uncertainties.insert(Uncertainty::ReportOutputTruncated);
             limitations.insert(Uncertainty::ReportOutputTruncated);
         }
-        // Explicit length-delimited semantic identity, never allocation addresses.
-        let mut hash = Sha256::new();
-        hash.update(b"hecate:relationship-check:v1");
-        for part in [
-            check.edit.identity(binding),
-            format!("{:?}", check.kind),
-            check.target_path.clone(),
-        ] {
-            hash.update((part.len() as u64).to_be_bytes());
-            hash.update(part.as_bytes());
-        }
         let id = FindingId {
             claim: Claim::RelationshipComparison,
-            subject: format!("{:x}", hash.finalize()),
+            subject: check.finding_subject(binding),
         };
         recommendations.push(Recommendation {
             action: ReviewAction::InspectReferencedLocation,
@@ -1132,6 +1156,12 @@ pub(crate) struct BoundLocalPatternChecks<'a, 'b> {
     intent: &'b BoundChangeIntent<'a>,
     context: Option<&'a ConsistencyContext>,
     checks: Vec<LocalPatternCheck>,
+}
+
+impl BoundLocalPatternChecks<'_, '_> {
+    pub(super) fn accepts(&self, intent: &BoundChangeIntent<'_>) -> bool {
+        std::ptr::eq(self.intent, intent)
+    }
 }
 
 impl PlanInput {
@@ -1177,7 +1207,7 @@ pub(crate) fn evaluate_local_patterns(
     bound: &BoundLocalPatternChecks<'_, '_>,
 ) -> Result<IntelligenceReport, &'static str> {
     if !std::ptr::eq(input, bound.origin)
-        || !std::ptr::eq(intent, bound.intent)
+        || !bound.accepts(intent)
         || !std::ptr::eq(input, intent.origin())
     {
         return Err("local pattern checks belong to another input or intent");
@@ -1355,15 +1385,9 @@ pub(crate) fn evaluate_local_patterns(
             uncertainties.insert(Uncertainty::ReportOutputTruncated);
             limitations.insert(Uncertainty::ReportOutputTruncated);
         }
-        let mut hash = Sha256::new();
-        hash.update(b"hecate:local-pattern-check:v1");
-        for part in [check.edit.identity(binding), format!("{:?}", check.pattern)] {
-            hash.update((part.len() as u64).to_be_bytes());
-            hash.update(part.as_bytes());
-        }
         let id = FindingId {
             claim: Claim::LocalPatternComparison,
-            subject: format!("{:x}", hash.finalize()),
+            subject: check.finding_subject(binding),
         };
         recommendations.push(Recommendation {
             action: ReviewAction::InspectReferencedLocation,

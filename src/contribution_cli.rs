@@ -15,6 +15,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod patch_review;
+pub(crate) use patch_review::{advice as patch_advice, assessment as patch_assessment};
 
 /// Serialized input is bounded before serde allocates the proposal structure. The validator then
 /// enforces the smaller semantic/file/edit limits.

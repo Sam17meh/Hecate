@@ -2,6 +2,10 @@
 
 The `x86_64-pc-windows-msvc` package is intended for 64-bit Windows 10 and later. Clean-machine compatibility has not yet been verified, so this intended minimum is not a guarantee for every Windows installation.
 
+The [Windows source review](docs/MILESTONE_9E.md#windows-first-acceptance-scope)
+does not establish package availability or clean-machine compatibility.
+The steps below apply only when a separately verified package is available.
+
 1. Download and extract `hecate-v0.1.0-x86_64-pc-windows-msvc.zip`.
 2. Run `hecate.exe --help`, or launch `hecate.exe` in an interactive terminal to open the menu.
 

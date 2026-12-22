@@ -142,7 +142,45 @@ fn windows_descendant_pipes_timeout_and_cancel_after_launcher_exit() {
 #[cfg(windows)]
 #[test]
 fn windows_accounting_failure_terminates_and_confirms_surviving_descendant() {
+    assert!(std::env::var_os("HECATE_TEST_PIPE_ROLE").is_none());
     launcher_cases(&["accounting"]);
+}
+
+#[cfg(windows)]
+struct LauncherDir(PathBuf);
+
+#[cfg(windows)]
+impl Drop for LauncherDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(windows)]
+fn build_launcher() -> LauncherDir {
+    // Build just the std-only test program outside the measured protocol.
+    let dir = std::env::temp_dir().join(format!(
+        "hecate-launcher-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let dir = LauncherDir(dir);
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/verified_git_launcher.rs");
+    let status = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .current_dir(&dir.0)
+        .arg("--edition=2024")
+        .arg(source)
+        .arg("-o")
+        .arg(dir.0.join("launcher.exe"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "Windows fixture compilation failed");
+    dir
 }
 
 #[cfg(windows)]
@@ -150,66 +188,16 @@ fn launcher_cases(cases: &[&str]) {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::{
         Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
-        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        System::{
+            JobObjects::IsProcessInJob,
+            Threading::{
+                GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, WaitForSingleObject,
+            },
+        },
     };
-    const ROLE: &str = "HECATE_TEST_PIPE_ROLE";
-    let exe = std::env::current_exe().unwrap();
-    let helper = |role: &str| {
-        let mut cmd = Command::new(&exe);
-        cmd.args([
-            "--exact",
-            "application::verified_git::tests::windows_descendant_pipes_timeout_and_cancel_after_launcher_exit",
-            "--nocapture",
-        ])
-        .env(ROLE, role);
-        cmd
-    };
-    match std::env::var(ROLE).as_deref() {
-        Ok("quiet launcher") => {
-            use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
-            // Redirecting stdout alone still lets the holder inherit the original pipe handle.
-            let stdout = io::stdout();
-            // SAFETY: only change inheritance of the fixture launcher's live stdout.
-            assert_ne!(
-                unsafe {
-                    SetHandleInformation(stdout.as_raw_handle() as HANDLE, HANDLE_FLAG_INHERIT, 0)
-                },
-                0
-            );
-            let child = helper("quiet holder")
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap();
-            println!("\nPIDS {} {}", std::process::id(), child.id());
-            io::stdout().flush().unwrap();
-            io::stdin().read_exact(&mut [0]).unwrap();
-            std::process::exit(0);
-        }
-        Ok("quiet holder") => {
-            thread::sleep(Duration::from_secs(10));
-            return;
-        }
-        Ok("launcher") => {
-            let child = helper("holder")
-                .env("HECATE_TEST_PARENT", std::process::id().to_string())
-                .spawn()
-                .unwrap();
-            io::stdin().read_exact(&mut [0]).unwrap();
-            drop(child);
-            std::process::exit(0);
-        }
-        Ok("holder") => {
-            println!(
-                "\nPIDS {} {}",
-                std::env::var("HECATE_TEST_PARENT").unwrap(),
-                std::process::id()
-            );
-            io::stdout().flush().unwrap();
-            thread::sleep(Duration::from_secs(10));
-            return;
-        }
-        _ => (),
-    }
+    let dir = build_launcher();
+    let exe = dir.0.join("launcher.exe");
     let file = fs::File::open(&exe).unwrap();
     for &case in cases {
         let cancel = CancellationToken::default();
@@ -220,13 +208,13 @@ fn launcher_cases(cases: &[&str]) {
             deadline: start + limit,
         };
         let mut handles = Vec::new();
+        let mut armed_at = None;
         let accounting = case == "accounting";
-        let role = if accounting {
-            "quiet launcher"
-        } else {
-            "launcher"
-        };
-        let result = run(&mut helper(role), &control, &file, |input, out| {
+        let role = if accounting { "quiet" } else { "launcher" };
+        let mut ready = None;
+        let mut command = Command::new(&exe);
+        command.arg(role);
+        let result = run(&mut command, &control, &file, |input, out| {
             let mut line = String::new();
             loop {
                 line.clear();
@@ -235,12 +223,22 @@ fn launcher_cases(cases: &[&str]) {
                 }
                 if let Some(pids) = line.strip_prefix("PIDS ") {
                     for pid in pids.split_whitespace() {
-                        // SAFETY: only request synchronization on the fixture PIDs.
-                        let h =
-                            unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid.parse().unwrap()) };
+                        // SAFETY: the fixture PIDs request query and wait access only.
+                        let h = unsafe {
+                            OpenProcess(
+                                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                0,
+                                pid.parse().unwrap(),
+                            )
+                        };
                         assert_ne!(h, 0);
                         handles.push(unsafe { OwnedHandle::from_raw_handle(h as _) });
+                        let mut in_job = 0;
+                        // SAFETY: the owned process handle and output remain live.
+                        assert_ne!(unsafe { IsProcessInJob(h, 0, &mut in_job) }, 0);
+                        assert_ne!(in_job, 0);
                     }
+                    eprintln!("{case}: {} in job", line.trim());
                     break;
                 }
             }
@@ -257,21 +255,33 @@ fn launcher_cases(cases: &[&str]) {
                     WAIT_TIMEOUT
                 );
             }
+            ready = Some(start.elapsed());
             if case == "cancel" {
                 cancel.cancel();
             }
             if case == "full stdin" {
-                input.write_all(&vec![0; MIB])?;
+                let error = input.write_all(&vec![0; MIB]).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
                 return Err(Error::Protocol);
             }
             if accounting {
                 process::CONFIRMED_HANDLES.set(0);
                 process::FAIL_ACCOUNTING.set(true);
+                armed_at = Some(start.elapsed());
             }
             Ok(DATA)
         });
         let elapsed = start.elapsed();
-        eprintln!("launcher exited, surviving descendant ({case}): {result:?} after {elapsed:?}");
+        if accounting {
+            assert!(
+                armed_at.is_some(),
+                "handshake failed before accounting injection: {result:?} after {elapsed:?}"
+            );
+        }
+        let ready = ready.unwrap_or_else(|| {
+            panic!("{case} handshake failed before survival check: {result:?} after {elapsed:?}")
+        });
+        eprintln!("{case}: acknowledged and surviving at {ready:?}, {result:?} after {elapsed:?}");
         assert_eq!(
             result,
             Err(if accounting {
@@ -286,11 +296,24 @@ fn launcher_cases(cases: &[&str]) {
         );
         assert!(elapsed < limit);
         assert_eq!(handles.len(), 2);
-        for handle in handles {
+        for (handle, expected) in handles.iter().zip([0, 1]) {
             // SAFETY: poll each retained process handle after cleanup.
             assert_eq!(
                 unsafe { WaitForSingleObject(handle.as_raw_handle() as HANDLE, 0) },
                 WAIT_OBJECT_0
+            );
+            let mut code = 0;
+            // SAFETY: the signaled process handle has query rights.
+            assert_ne!(
+                unsafe { GetExitCodeProcess(handle.as_raw_handle() as HANDLE, &mut code) },
+                0
+            );
+            assert_eq!(code, expected);
+        }
+        eprintln!("{case}: both handles signaled, launcher exit 0, holder exit 1");
+        if let Some(time) = armed_at {
+            eprintln!(
+                "accounting armed at {time:?} with live descendant, injection consumed, both handles signaled"
             );
         }
     }

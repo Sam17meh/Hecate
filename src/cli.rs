@@ -114,6 +114,7 @@ pub(crate) fn help_text() -> String {
     Cli::command().render_help().to_string()
 }
 
+pub(crate) mod advisory;
 mod dispatch;
 
 #[cfg(test)]
@@ -239,27 +240,59 @@ mod evidence_reporting_tests {
     fn plan_and_prepare_show_intelligence_while_contribute_suppresses_full_display() {
         const MODE: &str = "HECATE_TEST_PLAN_DISPLAY_MODE";
         if let Ok(mode) = std::env::var(MODE) {
-            let discovery = crate::intelligence::plan::tests::discovery();
-            let plan = planning::plan_discovered_issue(&discovery, 1).unwrap();
-            let coverage = build_evidence_coverage(&discovery.analysis.structural_index());
-            let result = if mode == "unavailable" {
-                Err("original snapshot unavailable".into())
-            } else {
-                crate::intelligence::plan::PlanInput::generate(&discovery, 1)
-                    .and_then(|input| application::evaluate_generated_plan(&input))
-            };
-            if mode == "plan" {
-                print_plan(&plan, &coverage, &result);
-            } else {
-                print_plan_if_requested(mode != "contribute", &plan, &coverage, &result);
+            let mut discovery = crate::intelligence::plan::tests::discovery();
+            if mode == "plan" || mode == "binding-failure" {
+                if mode == "binding-failure" {
+                    discovery.github_repository.commit.clear();
+                }
+                let review =
+                    crate::intelligence::plan::PlanReview::generate(&discovery, 1).unwrap();
+                print_plan_review(&review);
+                return;
             }
+            if mode == "unavailable" {
+                discovery.opportunities[0].issue.updated_at.clear();
+            }
+            let root =
+                std::env::temp_dir().join(format!("hecate-review-refusal-{}", std::process::id()));
+            assert!(!root.exists());
+            let preview =
+                workspace::preview_workspace(&discovery.github_repository, 1, &root).unwrap();
+            let contribute = mode == "contribute";
+            let result = prepare_discovered_workspace(
+                discovery,
+                1,
+                Some(&root),
+                !contribute,
+                contribute,
+                false,
+            )
+            .unwrap();
+            assert!(result.is_none());
+            assert!(!root.exists());
+            // Compare the rendered paths with the ordinary preview for this exact fixture.
+            println!(
+                "Expected workspace: {}",
+                contribution_cli::safe_cli_error(&preview.path.display().to_string())
+            );
+            println!(
+                "Expected checkout: {}",
+                contribution_cli::safe_cli_error(&preview.checkout_path.display().to_string())
+            );
             return;
         }
         let mut displays = Vec::new();
-        for mode in ["plan", "prepare", "contribute", "unavailable"] {
+        for mode in [
+            "plan",
+            "prepare",
+            "contribute",
+            "unavailable",
+            "binding-failure",
+        ] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "cli::evidence_reporting_tests::plan_and_prepare_show_intelligence_while_contribute_suppresses_full_display", "--nocapture"])
                 .env(MODE, mode)
+                .stdin(std::process::Stdio::null())
                 .output().unwrap();
             assert!(
                 output.status.success(),
@@ -267,6 +300,31 @@ mod evidence_reporting_tests {
                 String::from_utf8_lossy(&output.stderr)
             );
             let text = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(text.contains("Review advisory"), mode != "contribute");
+            if matches!(mode, "prepare" | "unavailable" | "contribute") {
+                let preview = text.find("ISOLATED WORKSPACE PREPARATION").unwrap();
+                let prompt = text.find("Create this workspace? [y/N]").unwrap();
+                assert!(preview < prompt);
+                assert!(text[prompt..].contains("Cancelled. No workspace files were created."));
+                assert!(text[preview..prompt].contains("New branch: hecate/issue-1"));
+                for (label, expected) in [
+                    ("Workspace", "Expected workspace: "),
+                    ("Git checkout", "Expected checkout: "),
+                ] {
+                    let path = text
+                        .lines()
+                        .find_map(|line| line.strip_prefix(expected))
+                        .unwrap();
+                    assert!(text[preview..prompt].contains(&format!("{label}: {path}")));
+                }
+                if mode != "contribute" {
+                    assert!(text.find("Structural analysis coverage").unwrap() < preview);
+                }
+            }
+            assert_eq!(
+                text.contains("Workspace creation still requires your confirmation."),
+                mode == "prepare"
+            );
             if mode == "contribute" {
                 assert!(!text.contains("Plan Intelligence"));
                 assert!(!text.contains("Expected outcome"));
@@ -276,7 +334,18 @@ mod evidence_reporting_tests {
                 let coverage = text.find("Structural analysis coverage").unwrap();
                 assert!(map < intelligence && intelligence < coverage);
                 assert!(text.contains("Expected outcome"));
-                if mode == "unavailable" {
+                if matches!(mode, "plan" | "prepare") {
+                    let summary = text.find("Review advisory").unwrap();
+                    assert!(map < summary && summary < intelligence);
+                    assert!(text[summary..intelligence].contains("Opportunity/F"));
+                    assert!(text[summary..intelligence].chars().count() <= 3_000);
+                    assert!(
+                        text[summary..coverage].trim_end().chars().count() <= PLAN_SECTION_LIMIT
+                    );
+                }
+                if matches!(mode, "unavailable" | "binding-failure") {
+                    assert!(text.contains("Review advisory unavailable"));
+                    assert!(!text.contains("Review this first"));
                     assert!(text.contains("Review unavailable"));
                 }
                 displays.push(text);
@@ -284,11 +353,256 @@ mod evidence_reporting_tests {
         }
         // The additive section leaves the preceding generated-plan display intact.
         let prefix = |text: &str| {
-            text[text.find("Repository:").unwrap()..text.find("Plan Intelligence").unwrap()]
+            text[text.find("Repository:").unwrap()
+                ..text
+                    .find("Review advisory")
+                    .or_else(|| text.find("Plan Intelligence"))
+                    .unwrap()]
                 .to_owned()
         };
         assert_eq!(prefix(&displays[0]), prefix(&displays[1]));
-        assert_eq!(prefix(&displays[0]), prefix(&displays[2]));
+        // The unavailable fixture clears only the issue update timestamp.
+        assert_eq!(
+            prefix(&displays[0]).replace("2026-01-02T00:00:00Z", ""),
+            prefix(&displays[2])
+        );
+        assert_eq!(prefix(&displays[0]), prefix(&displays[3]));
+        let detail = |text: &str| {
+            text[text.find("Plan Intelligence").unwrap()
+                ..text.find("Structural analysis coverage").unwrap()]
+                .to_owned()
+        };
+        assert_eq!(detail(&displays[0]), detail(&displays[1]));
+    }
+
+    #[test]
+    fn discover_shares_one_evaluation_per_displayed_issue() {
+        const CHILD: &str = "HECATE_TEST_DISCOVER_DISPLAY";
+        if std::env::var_os(CHILD).is_some() {
+            use crate::intelligence::opportunity::EVALUATIONS;
+            let mut d = crate::intelligence::plan::tests::discovery();
+            d.issues = (1..=11)
+                .map(|number| {
+                    let mut issue = d.issues[0].clone();
+                    issue.number = number;
+                    issue.url = format!("{}/issues/{number}", d.github_repository.url);
+                    issue.labels = vec![
+                        if number % 2 == 0 {
+                            "resolved"
+                        } else {
+                            "duplicate"
+                        }
+                        .into(),
+                    ];
+                    issue
+                })
+                .collect();
+            let a = &d.analysis;
+            d.opportunities = crate::discovery::discover_opportunities_with_structural(
+                &d.issues,
+                &a.repository,
+                &a.module_index,
+                &a.symbols,
+                &a.imports,
+                &a.architecture,
+                &a.structural_index(),
+            );
+            assert_eq!(d.opportunities.len(), 11);
+            let start = EVALUATIONS.get();
+            print_discovery(&d);
+            assert_eq!(EVALUATIONS.get() - start, 10);
+            for op in d.opportunities.iter().take(10) {
+                println!("Expected issue {}", op.issue.number);
+            }
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::evidence_reporting_tests::discover_shares_one_evaluation_per_displayed_issue",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut blocks = text.split("Review advisory").skip(1);
+        let mut ranked = text.as_str();
+        for (i, number) in text
+            .lines()
+            .filter_map(|line| line.strip_prefix("Expected issue "))
+            .enumerate()
+        {
+            let header = format!("{}. #{number} ", i + 1);
+            ranked = ranked.split_once(&header).unwrap().1;
+            let label = if number.parse::<u64>().unwrap() % 2 == 0 {
+                "resolved"
+            } else {
+                "duplicate"
+            };
+            let (summary, detail) = blocks
+                .next()
+                .unwrap()
+                .split_once("Opportunity intelligence")
+                .unwrap();
+            assert!(summary.contains(&format!("issue carries label \"{label}\"")));
+            assert!(detail.contains(&format!("Observed: issue label {label}")));
+        }
+        assert_eq!(text.matches("Review advisory").count(), 10);
+        assert!(blocks.next().is_none());
+    }
+
+    #[test]
+    fn detail_plan_paths_count_escaped_scalars_and_marker() {
+        use crate::intelligence::{ContributionSubject, plan};
+        let discovery = plan::tests::discovery();
+        let subject =
+            ContributionSubject::new(&discovery.github_repository, &discovery.issues[0]).unwrap();
+        let (mut artifact, _) = plan::PlanInput::generate_with_plan(&discovery, 1).unwrap();
+        artifact.locations.truncate(1);
+        for (path, expected) in [
+            (
+                format!("{}.rs", "a".repeat(190)),
+                format!("{}…", "a".repeat(179)),
+            ),
+            (
+                format!("{}\u{202e}.rs", "é".repeat(171)),
+                format!("{}\\u{{202e}}…", "é".repeat(171)),
+            ),
+            (
+                format!("{}\u{202e}.rs", "b".repeat(172)),
+                format!("{}…", "b".repeat(172)),
+            ),
+            (
+                format!("{}.rs", "c".repeat(177)),
+                format!("{}.rs", "c".repeat(177)),
+            ),
+        ] {
+            artifact.locations[0].file = path.clone();
+            artifact.change_justifications = vec![plan::tests::exact(&path)];
+            let report = plan::evaluate(&plan::tests::stored(&artifact, &subject)).unwrap();
+            let text = plan_detail_text(Some(&report), PLAN_SECTION_LIMIT);
+            assert!(
+                text.contains(&format!("Recorded issue reference: {expected}\n")),
+                "{text}"
+            );
+            assert!(text.contains(&format!("recorded reference {expected}.")));
+            assert!(expected.chars().count() <= 180);
+        }
+    }
+
+    fn filename_report(paths: &[String]) -> crate::intelligence::IntelligenceReport {
+        let mut discovery = crate::intelligence::plan::tests::discovery();
+        let opportunity = &mut discovery.opportunities[0];
+        opportunity.structural_evidence = paths
+            .iter()
+            .map(|path| {
+                let mut entry =
+                    structural_evidence(StructuralEvidenceBasisKind::FileNameTokenOverlap, "cache");
+                entry.file = Some(path.clone());
+                entry.declaration_id = None;
+                entry.symbol_id = None;
+                entry
+            })
+            .collect();
+        crate::intelligence::opportunity::evaluate(
+            &discovery.github_repository,
+            opportunity,
+            &discovery.analysis.repository.inventory,
+            &build_evidence_coverage(&discovery.analysis.structural_index()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn detail_discover_escapes_subjects_before_layout() {
+        let render = |path: &str| opportunity_intelligence_lines(&filename_report(&[path.into()]));
+        let short = render("cache.py");
+        assert!(short.contains("     Inferred lead: filename token lead for cache.py\n"));
+        assert!(
+            short.contains("       Evidence: filename token cache overlaps cache.py (python)\n")
+        );
+        let controls = render("cache\n\r\u{1b}.py");
+        assert_eq!(controls, short.replace("cache.py", "cache\\n\\r\\x1b.py"));
+        let expanded = render(&format!("cache{}.py", "\u{202e}".repeat(30)));
+        for prefix in [
+            "     Inferred lead: ",
+            "       Evidence: ",
+            "     Review suggestion for FilenameLead / ",
+        ] {
+            let field = expanded
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix))
+                .unwrap();
+            let field = field.split(": Check").next().unwrap();
+            assert!(field.chars().count() <= 180);
+            assert!(field.ends_with("\\u{202e}…"));
+        }
+    }
+
+    #[test]
+    fn detail_discover_omits_whole_multi_citation_suggestions() {
+        use crate::intelligence::{IntelligenceReport, Layer, Recommendation};
+        let paths: Vec<_> = (0..6)
+            .map(|i| format!("cache{i}{}.py", "\u{202e}".repeat(30)))
+            .collect();
+        let source = filename_report(&paths);
+        // Today's producer emits singletons. Exercise the report contract with
+        // distinct combinations of its original filename findings and action.
+        let recommendations = (0u32..64)
+            .filter(|mask| mask.count_ones() >= 4)
+            .take(12)
+            .map(|mask| Recommendation {
+                action: source.recommendations()[0].action,
+                findings: source
+                    .findings()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, f)| f.id.clone())
+                    .collect(),
+            })
+            .collect();
+        let report = IntelligenceReport::new(
+            Layer::Opportunity,
+            source.evidence()[0].record().subject().clone(),
+            source.evidence().to_vec(),
+            source.findings().to_vec(),
+            recommendations,
+            source.limitations().to_vec(),
+        )
+        .unwrap();
+        let text = opportunity_intelligence_lines(&report);
+        assert!(text.chars().count() <= 12_000);
+        assert!(text.ends_with("omitted at the display limit.\n"));
+        let mut lines = text
+            .lines()
+            .skip_while(|line| !line.contains("Review suggestion"))
+            .peekable();
+        let mut retained = 0;
+        for recommendation in report.recommendations() {
+            if !lines.peek().unwrap().contains("Review suggestion") {
+                break;
+            }
+            for id in &recommendation.findings {
+                let line = lines.next().unwrap();
+                assert!(line.starts_with(&format!(
+                    "     Review suggestion for FilenameLead / {}",
+                    &id.subject[..6]
+                )));
+                assert!(line.ends_with(
+                    "\\u{202e}…: Check whether the filename match relates to the issue."
+                ));
+            }
+            retained += 1;
+        }
+        assert!((1..12).contains(&retained));
+        assert_eq!(lines.count(), 1);
     }
 
     #[test]
@@ -333,6 +647,11 @@ mod evidence_reporting_tests {
         )
         .unwrap();
         let rendered = opportunity_intelligence_lines(&report);
+        let summary = advisory::discover(Ok(&report));
+        assert!(summary.contains("Review this first"));
+        assert!(summary.contains("Verify the reported fix"));
+        assert!(summary.contains("issue carries label \"resolved\""));
+        assert!(!summary.contains("Check how the project uses this file"));
         assert!(rendered.contains("Observed: issue label"));
         assert!(rendered.contains("Inferred lead"));
         assert!(rendered.contains("multiple or ambiguous candidates were retained"));
@@ -446,6 +765,8 @@ mod evidence_reporting_tests {
         assert!(rendered.contains("Evidence: issue text names visible-00"));
         assert!(rendered.contains("Evidence: issue text names visible-05"));
         assert!(!rendered.contains("Evidence: issue text names visible-07"));
+        // The detail fixture deliberately combines unsupported claims and actions.
+        assert!(advisory::discover(Ok(&report)).contains("Decision unavailable"));
     }
 
     #[test]
@@ -488,6 +809,11 @@ mod evidence_reporting_tests {
         let rendered = opportunity_intelligence_lines(&report);
         assert!(rendered.contains("No additional findings"));
         assert!(rendered.contains("missing evidence is neutral"));
+        assert!(advisory::discover(Ok(&report)).contains("Insufficient evidence"));
+        assert_eq!(
+            advisory::discover(Err("private\u{1b}[2J")),
+            "   Review advisory — Required assessment unavailable."
+        );
     }
 
     fn structural_evidence(
@@ -703,20 +1029,33 @@ fn prepare_workspace_with_proposal(
     terminal::presentation::information(
         "Verifying the open issue and generating its contribution plan...",
     );
-    let (repository, plan, evidence_coverage, bound_input) =
-        application::investigate_with_plan_input(repository_input, issue_number)?;
-    let (intelligence, patch_input) = if display_full_plan {
-        (
-            bound_input.and_then(|input| application::evaluate_generated_plan(&input)),
-            None,
-        )
+    let discovery = application::discover_github_contributions(repository_input)?;
+    prepare_discovered_workspace(
+        discovery,
+        issue_number,
+        workspace_root,
+        display_full_plan,
+        applying_proposal,
+        model_generation,
+    )
+}
+
+fn prepare_discovered_workspace(
+    discovery: application::DiscoveryReport,
+    issue_number: u64,
+    workspace_root: Option<&Path>,
+    display_full_plan: bool,
+    applying_proposal: bool,
+    model_generation: bool,
+) -> Result<Option<PreparedContribution>, String> {
+    let review = crate::intelligence::plan::PlanReview::generate(&discovery, issue_number)?;
+    let repository = discovery.github_repository;
+    let (plan, patch_input) = if display_full_plan {
+        print_review_with_summary(&review, advisory::prepare(&review));
+        (review.into_plan(), None)
     } else {
-        (
-            Err("Full plan display is disabled".into()),
-            bound_input.ok(),
-        )
+        review.into_patch_input()
     };
-    print_plan_if_requested(display_full_plan, &plan, &evidence_coverage, &intelligence);
     let default_root;
     let root = if let Some(root) = workspace_root {
         root
@@ -922,10 +1261,23 @@ fn contribute(
     contribution_cli::report_application(&report)
 }
 
+fn print_plan_review(review: &crate::intelligence::plan::PlanReview) {
+    print_review_with_summary(review, advisory::plan(review));
+}
+
+fn print_review_with_summary(review: &crate::intelligence::plan::PlanReview, summary: String) {
+    let detail = plan_detail_text(review.base(), PLAN_SECTION_LIMIT - summary.chars().count());
+    print_plan(
+        review.plan(),
+        review.coverage(),
+        &format!("{summary}{detail}"),
+    );
+}
+
 fn print_plan(
     plan: &planning::ContributionPlan,
     coverage: &EvidenceCoverageSummary,
-    intelligence: &Result<crate::intelligence::IntelligenceReport, String>,
+    intelligence: &str,
 ) {
     terminal::presentation::section_title("HECATE — CONTRIBUTION PLAN (FOR HUMAN REVIEW)");
     safe_line!("Repository: {}", plan.repository_url);
@@ -1020,7 +1372,7 @@ fn print_plan(
     ) {
         safe_line!("  {line}");
     }
-    println!("{}", plan_intelligence_text(intelligence));
+    println!("{intelligence}");
     terminal::presentation::section_title("Structural analysis coverage");
     for line in evidence_coverage_lines(coverage) {
         safe_line!("  {line}");
@@ -1031,29 +1383,27 @@ fn print_plan(
     );
 }
 
-fn print_plan_if_requested(
-    display_full_plan: bool,
-    plan: &planning::ContributionPlan,
-    coverage: &EvidenceCoverageSummary,
-    intelligence: &Result<crate::intelligence::IntelligenceReport, String>,
-) {
-    if display_full_plan {
-        print_plan(plan, coverage, intelligence);
-    }
-}
+const PLAN_SECTION_LIMIT: usize = 12_000;
 
+#[cfg(test)]
 pub(crate) fn plan_intelligence_text(
     result: &Result<crate::intelligence::IntelligenceReport, String>,
+) -> String {
+    plan_detail_text(result.as_ref().ok(), PLAN_SECTION_LIMIT)
+}
+
+fn plan_detail_text(
+    report: Option<&crate::intelligence::IntelligenceReport>,
+    budget: usize,
 ) -> String {
     use crate::intelligence::{
         Claim, Observation, PlanCitation, PlanLookupOutcome, ReviewAction, Uncertainty,
     };
-    const MAX_SECTION: usize = 12_000;
     const RESERVED_NOTICE: usize = 300;
     let mut output = String::from("Plan Intelligence\n");
-    let report = match result {
-        Ok(report) => report,
-        Err(_) => {
+    let report = match report {
+        Some(report) => report,
+        None => {
             output.push_str("  Review unavailable: the plan artifact or original snapshot could not be validated.\n");
             return output;
         }
@@ -1095,7 +1445,6 @@ pub(crate) fn plan_intelligence_text(
         output
             .push_str("  No additional location findings were produced from retained evidence.\n");
     }
-    let safe = |value: &str| terminal::escape::single_line(&bounded_report_text(value, 180));
     let mut visible = Vec::new();
     let mut omitted_evidence = 0;
     for finding in report.findings().iter().take(6) {
@@ -1109,7 +1458,7 @@ pub(crate) fn plan_intelligence_text(
         let mut block = format!(
             "  F{} {label}: {}\n    Impact: unassessed.\n",
             visible.len() + 1,
-            safe(&finding.id.subject)
+            detail_field(&finding.id.subject)
         );
         // Show exact-reference citations first for a finding making that claim.
         let mut citations: Vec<_> = finding
@@ -1177,7 +1526,7 @@ pub(crate) fn plan_intelligence_text(
                             reference,
                         } => format!(
                             "evidence index {evidence_index}, recorded reference {}",
-                            safe(reference)
+                            detail_field(reference)
                         ),
                     };
                     format!(
@@ -1232,7 +1581,7 @@ pub(crate) fn plan_intelligence_text(
         if finding.id.claim == Claim::PlanPathReferenceRecorded {
             block.push_str("    The reference identifies a file; declaration relevance still needs investigation.\n");
         }
-        if output.chars().count() + block.chars().count() > MAX_SECTION - RESERVED_NOTICE {
+        if output.chars().count() + block.chars().count() > budget - RESERVED_NOTICE {
             break;
         }
         omitted_evidence += citations.len().saturating_sub(evidence_count);
@@ -1267,7 +1616,7 @@ pub(crate) fn plan_intelligence_text(
             .collect::<Vec<_>>()
             .join(", ");
         let line = format!("  Review ({references}, evidence above): {action}\n");
-        if output.chars().count() + line.chars().count() > MAX_SECTION - RESERVED_NOTICE {
+        if output.chars().count() + line.chars().count() > budget - RESERVED_NOTICE {
             break;
         }
         output.push_str(&line);
@@ -2434,14 +2783,17 @@ fn print_discovery(report: &application::DiscoveryReport) {
                 "   Structural evidence collection reached a configured limit; this list may be incomplete."
             );
         }
-        match crate::intelligence::opportunity::evaluate(
+        let assessment = crate::intelligence::opportunity::evaluate(
             &report.github_repository,
             opportunity,
             &report.analysis.repository.inventory,
             &coverage,
-        ) {
+        );
+        let source = assessment.as_ref().map_err(|e| *e);
+        println!("{}", advisory::discover(source));
+        match source {
             Ok(intelligence) => {
-                let rendered = opportunity_intelligence_lines(&intelligence);
+                let rendered = opportunity_intelligence_lines(intelligence);
                 for line in rendered.lines() {
                     println!("{line}");
                 }
@@ -2461,11 +2813,114 @@ const OPPORTUNITY_RECOMMENDATION_DISPLAY_LIMIT: usize = 12;
 const OPPORTUNITY_TEXT_DISPLAY_LIMIT: usize = 180;
 const DISPLAYED_OPPORTUNITY_LIMIT: usize = 10;
 
+fn detail_field(value: &str) -> String {
+    const LIMIT: usize = OPPORTUNITY_TEXT_DISPLAY_LIMIT;
+    let escaped = terminal::escape::single_line(value);
+    if escaped.chars().count() <= LIMIT {
+        return escaped;
+    }
+    // Reserve the ellipsis and keep each escaped scalar indivisible.
+    let mut remaining = LIMIT - 1;
+    let mut result = String::new();
+    for ch in value.chars() {
+        let unit = terminal::escape::single_line(ch.encode_utf8(&mut [0; 4]));
+        let width = unit.chars().count();
+        if width > remaining {
+            break;
+        }
+        result.push_str(&unit);
+        remaining -= width;
+    }
+    result.push('…');
+    result
+}
+
+fn opportunity_evidence(observation: &crate::intelligence::Observation) -> Option<String> {
+    use crate::intelligence::Observation;
+
+    Some(match observation {
+        Observation::PatchComparison(_)
+        | Observation::CargoReview(_)
+        | Observation::CargoStatedEdit(_) => return None,
+        Observation::Declaration {
+            language,
+            path,
+            range,
+            declaration,
+            ..
+        } => format!(
+            "{:?} declaration {} at {}:{}-{}",
+            language, declaration.0, path, range.start_line, range.end_line
+        ),
+        Observation::ExactPathReference {
+            reference,
+            path,
+            candidate_language,
+            ..
+        } => format!(
+            "issue reference {reference} matches repository path {path} ({})",
+            candidate_language
+                .map(|l| l.as_str())
+                .unwrap_or("language unknown")
+        ),
+        Observation::FilenameTokenOverlap {
+            token,
+            path,
+            language,
+        } => format!(
+            "filename token {token} overlaps {path} ({})",
+            language.as_str()
+        ),
+        Observation::PathInventory { path, detection } => {
+            format!("inventory for {path}: {detection:?}")
+        }
+        Observation::IssueNamesIdentifier { identifier } => {
+            format!("issue text names {identifier}")
+        }
+        Observation::IssueLabel { label } => format!("issue carries label {label:?}"),
+        Observation::RelationshipReview { .. } => {
+            "original-pass relationship observation".to_owned()
+        }
+        Observation::LocalPatternReview { .. } => {
+            "original-pass local pattern observation".to_owned()
+        }
+        Observation::StatedEdit { edit, .. } => format!("stated edit for {}", edit.path),
+        Observation::ArtifactScope { path, .. }
+        | Observation::PlanLocationLookup { path, .. }
+        | Observation::PlanJustificationLookup { path, .. }
+        | Observation::RecordedPlanScope { path, .. }
+        | Observation::PlanCandidate { path, .. } => {
+            format!("plan lookup for {path}")
+        }
+        Observation::PatchOperation(op) => format!("patch operation for {}", op.path()),
+    })
+}
+
+fn opportunity_action(action: crate::intelligence::ReviewAction) -> Option<&'static str> {
+    use crate::intelligence::ReviewAction;
+
+    Some(match action {
+        ReviewAction::Patch(_) => return None,
+        ReviewAction::InvestigateWhichDeclarationIsRelevant => {
+            "Investigate which declaration is relevant"
+        }
+        ReviewAction::InvestigatePlanJustification => "Investigate plan justification",
+        ReviewAction::InspectReferencedLocation => "Inspect the referenced location",
+        ReviewAction::InspectFilenameMatch => {
+            "Check whether the filename match relates to the issue"
+        }
+        ReviewAction::CheckLanguageUsage => "Check how the project uses this file",
+        ReviewAction::VerifyCanonicalIssue => "Verify the canonical issue",
+        ReviewAction::VerifyReportedFix => "Verify the reported fix",
+    })
+}
+
 fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceReport) -> String {
     use crate::analysis::evidence_reporting::{EvidenceUncertainty, evidence_uncertainty_label};
-    use crate::intelligence::{Claim, ClaimSupport, Observation, ReviewAction, Uncertainty};
+    use crate::intelligence::{Claim, ClaimSupport, Uncertainty};
 
     let mut output = String::from("   Opportunity intelligence (review leads, not verdicts):\n");
+    let mut complete = vec![output.len()];
     let mut displayed_findings = Vec::new();
     if report.findings().is_empty() {
         output.push_str(
@@ -2502,11 +2957,7 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
             Claim::PlanCandidateRecorded => "candidate recorded in plan".to_owned(),
             Claim::PlanPathReferenceRecorded => "path reference recorded in plan".to_owned(),
         };
-        let _ = writeln!(
-            output,
-            "     {kind}: {}",
-            bounded_report_text(&claim, OPPORTUNITY_TEXT_DISPLAY_LIMIT)
-        );
+        let _ = writeln!(output, "     {kind}: {}", detail_field(&claim));
         if finding.impact == crate::intelligence::Impact::Unassessed {
             output.push_str("       Impact: unassessed.\n");
         }
@@ -2515,65 +2966,10 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
             .iter()
             .take(OPPORTUNITY_EVIDENCE_DISPLAY_LIMIT)
         {
-            let detail = match evidence.record().observation() {
-                Observation::PatchComparison(_)
-                | Observation::CargoReview(_)
-                | Observation::CargoStatedEdit(_) => continue,
-                Observation::Declaration {
-                    language,
-                    path,
-                    range,
-                    declaration,
-                    ..
-                } => format!(
-                    "{:?} declaration {} at {}:{}-{}",
-                    language, declaration.0, path, range.start_line, range.end_line
-                ),
-                Observation::ExactPathReference {
-                    reference,
-                    path,
-                    candidate_language,
-                    ..
-                } => format!(
-                    "issue reference {reference} matches repository path {path} ({})",
-                    candidate_language
-                        .map(|l| l.as_str())
-                        .unwrap_or("language unknown")
-                ),
-                Observation::FilenameTokenOverlap {
-                    token,
-                    path,
-                    language,
-                } => format!(
-                    "filename token {token} overlaps {path} ({})",
-                    language.as_str()
-                ),
-                Observation::PathInventory { path, detection } => {
-                    format!("inventory for {path}: {detection:?}")
-                }
-                Observation::IssueNamesIdentifier { identifier } => {
-                    format!("issue text names {identifier}")
-                }
-                Observation::IssueLabel { label } => format!("issue carries label {label:?}"),
-                Observation::RelationshipReview { .. } => {
-                    "original-pass relationship observation".to_owned()
-                }
-                Observation::LocalPatternReview { .. } => {
-                    "original-pass local pattern observation".to_owned()
-                }
-                Observation::StatedEdit { edit, .. } => format!("stated edit for {}", edit.path),
-                Observation::ArtifactScope { path, .. }
-                | Observation::PlanLocationLookup { path, .. }
-                | Observation::PlanJustificationLookup { path, .. }
-                | Observation::RecordedPlanScope { path, .. }
-                | Observation::PlanCandidate { path, .. } => {
-                    format!("plan lookup for {path}")
-                }
-                Observation::PatchOperation(op) => format!("patch operation for {}", op.path()),
+            let Some(detail) = opportunity_evidence(evidence.record().observation()) else {
+                continue;
             };
-            let detail = bounded_report_text(&detail, OPPORTUNITY_TEXT_DISPLAY_LIMIT);
-            let escaped = terminal::escape::single_line(&detail);
-            let _ = writeln!(output, "       Evidence: {escaped}");
+            let _ = writeln!(output, "       Evidence: {}", detail_field(&detail));
         }
         if finding.evidence.len() > OPPORTUNITY_EVIDENCE_DISPLAY_LIMIT {
             let _ = writeln!(
@@ -2604,6 +3000,7 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
             let _ = writeln!(output, "       Uncertainty: {label}");
         }
         displayed_findings.push(finding.id.clone());
+        complete.push(output.len());
     }
     if report.findings().len() > OPPORTUNITY_FINDING_DISPLAY_LIMIT {
         let _ = writeln!(
@@ -2630,35 +3027,25 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
             "     {omitted_for_finding_limit} review suggestion(s) omitted because one or more supporting findings and evidence were omitted from display."
         );
     }
+    complete.push(output.len());
     for recommendation in displayable_recommendations
         .iter()
         .take(OPPORTUNITY_RECOMMENDATION_DISPLAY_LIMIT)
     {
-        let action = match recommendation.action {
-            ReviewAction::Patch(_) => continue,
-            ReviewAction::InvestigateWhichDeclarationIsRelevant => {
-                "Investigate which declaration is relevant"
-            }
-            ReviewAction::InvestigatePlanJustification => "Investigate plan justification",
-            ReviewAction::InspectReferencedLocation => "Inspect the referenced location",
-            ReviewAction::InspectFilenameMatch => {
-                "Check whether the filename match relates to the issue"
-            }
-            ReviewAction::CheckLanguageUsage => "Check how the project uses this file",
-            ReviewAction::VerifyCanonicalIssue => "Verify the canonical issue",
-            ReviewAction::VerifyReportedFix => "Verify the reported fix",
+        let Some(action) = opportunity_action(recommendation.action) else {
+            continue;
         };
         for finding in &recommendation.findings {
             if displayed_findings.contains(finding) {
-                let subject = bounded_report_text(&finding.subject, OPPORTUNITY_TEXT_DISPLAY_LIMIT);
                 let _ = writeln!(
                     output,
                     "     Review suggestion for {:?} / {}: {action}.",
                     finding.claim,
-                    terminal::escape::single_line(&subject)
+                    detail_field(&finding.subject)
                 );
             }
         }
+        complete.push(output.len());
     }
     if displayable_recommendations.len() > OPPORTUNITY_RECOMMENDATION_DISPLAY_LIMIT {
         let _ = writeln!(
@@ -2712,6 +3099,13 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
     {
         output.push_str("     Some legacy metadata is unavailable.\n");
     }
-    let escaped = terminal::escape::multiline(&output);
-    bounded_report_text(&escaped, 12_000)
+    const LIMIT: usize = 12_000;
+    const NOTICE: &str = "     Additional intelligence details omitted at the display limit.\n";
+    if output.chars().count() > LIMIT {
+        // Cut only after an entire finding or all citations of a suggestion.
+        let (cut, _) = output.char_indices().nth(LIMIT - NOTICE.len()).unwrap();
+        output.truncate(complete.into_iter().rev().find(|&end| end <= cut).unwrap());
+        output.push_str(NOTICE);
+    }
+    output
 }
