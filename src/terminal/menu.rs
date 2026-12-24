@@ -1,16 +1,29 @@
+use super::design::{Design, Tone, table};
 use crate::cli::Command;
-use dialoguer::{Select, console::Term, theme::SimpleTheme};
+use dialoguer::{
+    Select,
+    console::{Key, Term},
+    theme::Theme,
+};
+use std::fmt;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-const MENU_ITEMS: [&str; 7] = [
-    "Inspect a repository",
-    "Discover contribution opportunities",
-    "Plan a contribution",
-    "Prepare a workspace",
-    "Contribute to an issue",
-    "Help and documentation",
-    "Exit",
+const LOGO: &[&str] = &[
+    "  _   _   _____    ____      _      _____   _____",
+    " | | | | | ____|  / ___|    / \\    |_   _| | ____|",
+    " | |_| | |  _|   | |       / _ \\     | |   |  _|",
+    " |  _  | | |___  | |___   / ___ \\    | |   | |___",
+    " |_| |_| |_____|  \\____| /_/   \\_\\   |_|   |_____|",
+];
+const MENU_ITEMS: [(&str, &str); 7] = [
+    ("Inspect", "Explore a repository"),
+    ("Discover", "Find contribution opportunities"),
+    ("Plan", "Review an issue and plan a change"),
+    ("Prepare", "Preview an isolated workspace"),
+    ("Contribute", "Propose and review a patch"),
+    ("Help", "Commands and documentation"),
+    ("Exit", "Leave HECATE"),
 ];
 const MAX_PROMPT_LINE_BYTES: usize = 128 * 1024;
 
@@ -48,8 +61,9 @@ enum PromptResult<T> {
 }
 
 pub(crate) fn run() -> Result<(), String> {
+    let mut first = true;
     run_loop(
-        select_action,
+        || select_action(std::mem::take(&mut first)),
         collect_action,
         crate::cli::dispatch_command,
         || print_help().map_err(|error| format!("Could not display command help: {error}")),
@@ -89,17 +103,65 @@ fn run_loop(
     }
 }
 
-fn select_action() -> Result<Option<MenuAction>, String> {
-    let selection = Select::with_theme(&SimpleTheme)
-        .with_prompt("Select an action (arrow keys + Enter; Esc/q cancels)")
-        .items(&MENU_ITEMS)
-        .default(0)
-        .interact_on_opt(&Term::stdout());
-    let selection = match selection {
-        Ok(selection) => selection,
-        Err(error) => return selection_error(error),
+fn home(design: &Design, first: bool) -> String {
+    let mut header = String::new();
+    if first && design.width >= 59 && design.height >= 19 {
+        for line in LOGO {
+            header.push_str(&design.paint(Tone::Navigation, line));
+            header.push('\n');
+        }
+        header.push('\n');
+    }
+    let hint = match design.width {
+        0..=21 => "Up/Down Enter Esc/q",
+        22..=58 => "Arrows  Enter  Esc/q",
+        _ => "Arrows to move   Enter to select   Esc/q to exit",
     };
-    match selection {
+    header.push_str(&design.panel(concat!("HECATE v", env!("CARGO_PKG_VERSION")), hint));
+    header
+}
+
+impl Theme for Design {
+    fn format_select_prompt_item(
+        &self,
+        f: &mut dyn fmt::Write,
+        text: &str,
+        active: bool,
+    ) -> fmt::Result {
+        if active {
+            write!(f, "{}", self.paint(Tone::Navigation, &format!("> {text}")))
+        } else {
+            write!(f, "  {text}")
+        }
+    }
+}
+
+// A dumb terminal cannot erase and redraw rows. Echo just the new selection.
+fn plain_selection(term: &Term, items: &[String], mut index: usize) -> io::Result<Option<usize>> {
+    for item in items {
+        term.write_line(item)?;
+    }
+    loop {
+        term.write_line(&format!("> {}", items[index]))?;
+        match term.read_key()? {
+            Key::ArrowDown | Key::Tab | Key::Char('j') => index = (index + 1) % items.len(),
+            Key::ArrowUp | Key::BackTab | Key::Char('k') => {
+                index = (index + items.len() - 1) % items.len()
+            }
+            Key::Enter | Key::Char(' ') => return Ok(Some(index)),
+            Key::Escape | Key::Char('q') => return Ok(None),
+            _ => {}
+        }
+    }
+}
+
+fn select_action(first: bool) -> Result<Option<MenuAction>, String> {
+    let term = Term::stdout();
+    let design = Design::detect(&term);
+    let items = table(&MENU_ITEMS, design.width.saturating_sub(2));
+    term.write_line(&home(&design, first))
+        .map_err(|e| format!("Could not display menu: {e}"))?;
+    match select(&term, &design, &items, 0)? {
         Some(index) => action_for_selection(index)
             .map(Some)
             .ok_or_else(|| "Interactive menu returned an unknown selection".into()),
@@ -107,7 +169,56 @@ fn select_action() -> Result<Option<MenuAction>, String> {
     }
 }
 
-fn selection_error(error: dialoguer::Error) -> Result<Option<MenuAction>, String> {
+pub(crate) fn choose(
+    title: &str,
+    choices: &[&str],
+    current: usize,
+) -> Result<Option<usize>, String> {
+    let term = Term::stdout();
+    let design = Design::detect(&term);
+    let (panel, items) = choice_layout(&design, title, choices);
+    term.write_line(&panel)
+        .map_err(|e| format!("Could not display choices: {e}"))?;
+    select(&term, &design, &items, current)
+}
+
+fn choice_layout(design: &Design, title: &str, choices: &[&str]) -> (String, Vec<String>) {
+    let items = choices
+        .iter()
+        .map(|s| super::design::cell(s, design.width.saturating_sub(2)))
+        .collect();
+    let hint = if design.width < 35 {
+        "Enter  Esc/q back"
+    } else {
+        "Arrows  Enter  Esc/q back"
+    };
+    (design.panel(title, hint), items)
+}
+
+fn select(
+    term: &Term,
+    design: &Design,
+    items: &[String],
+    current: usize,
+) -> Result<Option<usize>, String> {
+    if current >= items.len() {
+        return Err("Menu selection is out of range".into());
+    }
+    let selection = if design.dumb || design.height < 3 {
+        plain_selection(term, items, current).map_err(dialoguer::Error::IO)
+    } else {
+        Select::with_theme(design)
+            .items(items)
+            .default(current)
+            .interact_on_opt(term)
+    };
+    match selection {
+        Ok(index) => Ok(index),
+        Err(error) => selection_error(error),
+    }
+}
+
+fn selection_error(error: dialoguer::Error) -> Result<Option<usize>, String> {
     match error {
         dialoguer::Error::IO(error)
             if matches!(
@@ -400,6 +511,73 @@ mod tests {
     use crate::cli::Command;
     use std::io::{self, BufRead, Cursor, Read};
     use std::path::PathBuf;
+
+    #[test]
+    fn home_fits_terminal_widths_and_preserves_every_action() {
+        use super::{Design, LOGO, MENU_ITEMS, Theme, home, table};
+        use dialoguer::console::{measure_text_width, strip_ansi_codes};
+
+        for columns in [20, 40, 59, 60, 80, 89, 90, 100, 119, 120, 160] {
+            for (color, unicode) in [(false, false), (true, false), (true, true)] {
+                let design = Design::new(Some((24, columns)), false, color, unicode);
+                let header = home(&design, true);
+                assert!(header.contains("HECATE v"));
+                assert!(header.contains("Esc/q"));
+                assert_eq!(header.contains(LOGO[0]), columns >= 60);
+                assert!(!home(&design, false).contains(LOGO[0]));
+                assert_eq!(header.contains('─'), unicode);
+                assert!(
+                    header
+                        .lines()
+                        .all(|s| measure_text_width(s) < usize::from(columns))
+                );
+                let rows = table(&MENU_ITEMS, design.width - 2);
+                assert_eq!(rows.len(), 7);
+                for (row, (label, detail)) in rows.iter().zip(MENU_ITEMS) {
+                    assert!(row.starts_with(label));
+                    assert_eq!(row.contains(detail), columns >= 59);
+                    for active in [false, true] {
+                        let mut line = String::new();
+                        design
+                            .format_select_prompt_item(&mut line, row, active)
+                            .unwrap();
+                        assert_eq!(strip_ansi_codes(&line).starts_with("> "), active);
+                        assert!(measure_text_width(&line) < usize::from(columns));
+                    }
+                }
+            }
+        }
+        for size in [None, Some((10, 120))] {
+            assert!(!home(&Design::new(size, false, false, false), true).contains(LOGO[0]));
+        }
+    }
+
+    #[test]
+    fn discover_choices_are_single_safe_rows_even_in_a_narrow_plain_console() {
+        use dialoguer::console::measure_text_width;
+        for columns in [20, 40, 60, 80, 120] {
+            let design = super::Design::new(Some((18, columns)), true, false, false);
+            let (panel, items) = super::choice_layout(
+                &design,
+                "Navigate",
+                &[
+                    "1. #7 a\n\x1b[2J\x1b]8;;url\x07",
+                    "2. #8 界界界界界界界",
+                    "Coverage",
+                    "Home",
+                ],
+            );
+            assert!(panel.is_ascii() && !panel.contains('\x1b') && panel.contains("Esc/q"));
+            assert!(panel.lines().all(|l| measure_text_width(l) <= design.width));
+            assert_eq!(items.len(), 4);
+            assert!(items[0].starts_with(r"1. #7 a\n"));
+            assert!(items[1].starts_with("2. #8 "));
+            for item in items {
+                assert!(!item.contains(char::is_control));
+                assert!(measure_text_width(&item) + 2 <= design.width);
+            }
+        }
+    }
 
     #[test]
     fn maps_every_menu_selection_including_help_and_exit() {

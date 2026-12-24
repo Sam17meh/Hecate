@@ -50,6 +50,15 @@ trait CommandExecutor {
 
 struct CliExecutor;
 
+pub(super) fn fetch_discovery(
+    repository: &str,
+) -> Result<crate::application::DiscoveryReport, String> {
+    crate::terminal::presentation::information(
+        "Fetching repository and open issues from GitHub, then analyzing local Rust source...",
+    );
+    crate::application::discover_github_contributions(repository)
+}
+
 impl CommandExecutor for CliExecutor {
     fn inspect(&mut self, repository: String) -> Result<(), String> {
         if Path::new(&repository).is_dir() {
@@ -62,11 +71,7 @@ impl CommandExecutor for CliExecutor {
     }
 
     fn discover(&mut self, repository: String) -> Result<(), String> {
-        crate::terminal::presentation::information(
-            "Fetching repository and open issues from GitHub, then analyzing local Rust source...",
-        );
-        crate::application::discover_github_contributions(&repository)
-            .map(|report| super::print_discovery(&report))
+        fetch_discovery(&repository).map(|report| super::print_discovery(&report))
     }
 
     fn plan(&mut self, repository: String, issue_number: u64) -> Result<(), String> {

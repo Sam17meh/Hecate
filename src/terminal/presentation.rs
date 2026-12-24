@@ -1,23 +1,60 @@
+use super::design::{Design, Tone};
 use super::escape::{multiline, single_line};
+use dialoguer::console::Term;
 
 pub(crate) fn section_title(title: &str) {
-    println!("\n{}", section_line(title));
+    heading(Tone::Navigation, title);
+}
+
+pub(crate) fn hypothesis_title(title: &str) {
+    heading(Tone::Hypothesis, title);
+}
+
+fn heading(tone: Tone, title: &str) {
+    let design = Design::detect(&Term::stdout());
+    println!("\n{}", design.paint(tone, &section_line(title)));
+}
+
+fn status(term: &Term, tone: Tone, line: String) -> String {
+    if !term.is_term() {
+        return line;
+    }
+    let Some((label, text)) = line.split_once(':') else {
+        return line;
+    };
+    let label = match tone {
+        Tone::Error => "HECATE error",
+        _ => label,
+    };
+    format!("{}:{text}", Design::detect(term).paint(tone, label))
 }
 
 pub(crate) fn information(message: &str) {
-    println!("{}", information_line(message));
+    println!(
+        "{}",
+        status(&Term::stdout(), Tone::Navigation, information_line(message))
+    );
 }
 
 pub(crate) fn success(message: &str) {
-    println!("{}", success_line(message));
+    println!(
+        "{}",
+        status(&Term::stdout(), Tone::Success, success_line(message))
+    );
 }
 
 pub(crate) fn warning(message: &str) {
-    println!("{}", warning_line(message));
+    println!(
+        "{}",
+        status(&Term::stdout(), Tone::Warning, warning_line(message))
+    );
 }
 
 pub(crate) fn error(message: &str) {
-    eprintln!("{}", error_line(message));
+    eprintln!(
+        "{}",
+        status(&Term::stderr(), Tone::Error, error_line(message))
+    );
 }
 
 pub(crate) fn multiline_block(indent: &str, text: &str) {

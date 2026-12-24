@@ -107,7 +107,11 @@ fn startup_mode(
 }
 
 pub(crate) fn dispatch_command(command: Command) -> Result<(), String> {
-    dispatch::dispatch(command)
+    // Only the interactive home menu enters a browsing session.
+    match command {
+        Command::Discover { repository } => discover::run(&dispatch::fetch_discovery(&repository)?),
+        other => dispatch::dispatch(other),
+    }
 }
 
 pub(crate) fn help_text() -> String {
@@ -115,6 +119,7 @@ pub(crate) fn help_text() -> String {
 }
 
 pub(crate) mod advisory;
+mod discover;
 mod dispatch;
 
 #[cfg(test)]
@@ -1299,7 +1304,7 @@ fn print_plan(
     );
     terminal::presentation::section_title("Expected outcome");
     safe_line!("  {}", plan.expected_outcome);
-    terminal::presentation::section_title("Problem interpretation (hypothesis)");
+    terminal::presentation::hypothesis_title("Problem interpretation (hypothesis)");
     safe_line!("  {}", plan.interpretation);
     terminal::presentation::section_title("Relevant code evidence");
     if plan.locations.is_empty() {
@@ -2916,6 +2921,13 @@ fn opportunity_action(action: crate::intelligence::ReviewAction) -> Option<&'sta
 }
 
 fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceReport) -> String {
+    render_opportunity_intelligence(report, false)
+}
+
+fn render_opportunity_intelligence(
+    report: &crate::intelligence::IntelligenceReport,
+    show_citations: bool,
+) -> String {
     use crate::analysis::evidence_reporting::{EvidenceUncertainty, evidence_uncertainty_label};
     use crate::intelligence::{Claim, ClaimSupport, Uncertainty};
 
@@ -2927,10 +2939,11 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
             "     No additional findings from retained evidence; missing evidence is neutral.\n",
         );
     }
-    for finding in report
+    for (index, finding) in report
         .findings()
         .iter()
         .take(OPPORTUNITY_FINDING_DISPLAY_LIMIT)
+        .enumerate()
     {
         let kind = match finding.support {
             ClaimSupport::DirectObservation => "Observed",
@@ -2957,7 +2970,13 @@ fn opportunity_intelligence_lines(report: &crate::intelligence::IntelligenceRepo
             Claim::PlanCandidateRecorded => "candidate recorded in plan".to_owned(),
             Claim::PlanPathReferenceRecorded => "path reference recorded in plan".to_owned(),
         };
-        let _ = writeln!(output, "     {kind}: {}", detail_field(&claim));
+        if show_citations {
+            // Use the same original report position as advisory::cited_check.
+            let _ = write!(output, "     Opportunity/F{}  ", index + 1);
+        } else {
+            output.push_str("     ");
+        }
+        let _ = writeln!(output, "{kind}: {}", detail_field(&claim));
         if finding.impact == crate::intelligence::Impact::Unassessed {
             output.push_str("       Impact: unassessed.\n");
         }
