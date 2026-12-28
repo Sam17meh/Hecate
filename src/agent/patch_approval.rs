@@ -110,6 +110,7 @@ impl ApprovedPatch {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ApprovalError {
+    Precondition(String),
     NonInteractive,
     InvalidSessionId,
     Input(String),
@@ -128,6 +129,7 @@ impl std::fmt::Display for ApprovalError {
             ),
             Self::InvalidSessionId => write!(formatter, "Approval session id is invalid"),
             Self::Input(message) => write!(formatter, "Could not read patch approval: {message}"),
+            Self::Precondition(message) => write!(formatter, "{message}"),
             Self::Rejected => write!(formatter, "Patch approval was rejected"),
             Self::BindingMismatch => write!(
                 formatter,

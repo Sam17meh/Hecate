@@ -16,6 +16,7 @@ use crate::github::{GitHubClient, GitHubIssue, GitHubRepository};
 use crate::inspection::{RepositoryInfo, inspect_local};
 use crate::planning::{ContributionPlan, plan_discovered_issue};
 use std::path::Path;
+use std::sync::Arc;
 
 pub(crate) mod patch_review;
 #[allow(dead_code)] // No automatic dependency checks.
@@ -64,6 +65,7 @@ impl RepositoryAnalysis {
 pub struct DiscoveryReport {
     pub github_repository: GitHubRepository,
     pub analysis: RepositoryAnalysis,
+    pub coverage: Arc<EvidenceCoverageSummary>,
     pub issues: Vec<GitHubIssue>,
     pub opportunities: Vec<ContributionOpportunity>,
 }
@@ -180,6 +182,7 @@ pub fn discover_github_contributions(input: &str) -> Result<DiscoveryReport, Str
     );
     Ok(DiscoveryReport {
         github_repository,
+        coverage: Arc::new(build_evidence_coverage(&structural_index)),
         analysis,
         issues,
         opportunities,
@@ -209,8 +212,7 @@ pub fn investigate_github_issue_with_coverage(
 ) -> Result<(GitHubRepository, ContributionPlan, EvidenceCoverageSummary), String> {
     let report = discover_github_contributions(input)?;
     let plan = plan_discovered_issue(&report, issue_number)?;
-    let structural_index = report.analysis.structural_index();
-    let coverage = build_evidence_coverage(&structural_index);
+    let coverage = Arc::unwrap_or_clone(report.coverage);
     Ok((report.github_repository, plan, coverage))
 }
 

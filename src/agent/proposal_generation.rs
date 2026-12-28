@@ -25,6 +25,8 @@ task. Propose a focused implementation only when repository evidence supports on
 that a heuristic is a confirmed defect. Do not request or imply approval, application, commands,
 tests, commits, pushes, or pull requests.
 
+Use only exact files in plan locations or change_justifications paths. These are leads, not
+permission to edit. Respect reporter constraints. If no recorded path fits, abstain.
 When you have a concrete proposal, your final assistant response MUST be exactly one JSON object
 matching PatchProposal schema version 1, with no Markdown fences or surrounding prose:
 {"schema_version":1,"files":[{"path":"relative/path.rs","operation":{"operation":"replace","expected_original_sha256":"64 lowercase hex digits","edits":[{"old_text":"exact existing text","new_text":"replacement text"}]}}]}
@@ -425,6 +427,31 @@ mod tests {
             name: "list_files".into(),
             arguments: json!({"limit":10}),
         }])
+    }
+
+    #[test]
+    fn resumed_generation_reads_the_pinned_checkout_without_applying() {
+        let f = Fixture::new();
+        let (ws, plan) =
+            WorkspaceResult::resume(&f.prepared.path, &f.prepared.receipt().unwrap()).unwrap();
+        assert_eq!(plan, f.plan);
+        let generated = generate_patch_proposal(
+            MockProvider::from_responses([read_call(), ModelResponse::text(replace_proposal())]),
+            &ws,
+            &f.context,
+            &plan,
+            "resumed-generation",
+            ExecutionLimits::default(),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        assert_eq!(generated.summary.tool_calls, 1);
+        let validator = PatchValidator::new(&ws, &f.context).unwrap();
+        assert!(validator.validate(&generated.proposal).is_ok());
+        assert_eq!(
+            validator.inspect_source("src/lib.rs").unwrap(),
+            "pub fn before() {}\n"
+        );
     }
 
     #[test]

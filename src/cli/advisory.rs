@@ -13,6 +13,24 @@ use std::fmt::Write;
 const MAX_DISCOVER: usize = 900;
 
 pub(super) fn discover(source: Result<&IntelligenceReport, &str>) -> String {
+    discover_advisory(source).text
+}
+
+pub(super) struct DiscoverAdvisory {
+    pub text: String,
+    pub status: &'static str,
+    // Index in the same immutable report that supplied the decision.
+    pub selected: Option<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SELECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn discover_advisory(source: Result<&IntelligenceReport, &str>) -> DiscoverAdvisory {
+    #[cfg(test)]
+    SELECTIONS.set(SELECTIONS.get() + 1);
     use DiscoverOutcome::*;
     let (status, check) = match intelligence::discover(source) {
         Ok(PrioritizedNextAction(_, check)) => ("Review this first", Some(check)),
@@ -21,16 +39,27 @@ pub(super) fn discover(source: Result<&IntelligenceReport, &str>) -> String {
         Ok(RequiredAssessmentUnavailable(_)) => ("Required assessment unavailable", None),
         Err(_) => ("Decision unavailable for this report", None),
     };
-    let header = format!("   Review advisory — {status}.");
-    let (Some(check), Ok(report)) = (check, source) else {
-        return header;
+    let mut result = DiscoverAdvisory {
+        text: format!("   Review advisory — {status}."),
+        status,
+        selected: None,
     };
+    let (Some(check), Ok(report)) = (check, source) else {
+        return result;
+    };
+    result.selected = report
+        .recommendations()
+        .iter()
+        .position(|r| std::ptr::eq(r, check));
     // A selected finding may be outside the detailed section's display window.
     // Cite the original member here, or omit the entire check without reranking.
-    match cited_check(report, check, MAX_DISCOVER - header.chars().count()) {
-        Some(block) => header + &block,
-        None => header + " Selected check and citations omitted from display.",
+    match cited_check(report, check, MAX_DISCOVER - result.text.chars().count()) {
+        Some(block) => result.text.push_str(&block),
+        None => result
+            .text
+            .push_str(" Selected check and citations omitted from display."),
     }
+    result
 }
 
 fn field(value: &str) -> String {
@@ -78,7 +107,7 @@ fn cited_check(
     Some(block)
 }
 
-fn support(value: ClaimSupport) -> &'static str {
+pub(super) fn support(value: ClaimSupport) -> &'static str {
     match value {
         ClaimSupport::DirectObservation => "observed",
         ClaimSupport::Inferred => "inferred lead",

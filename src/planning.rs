@@ -8,7 +8,6 @@ use crate::discovery::{
     ContributionOpportunity, StructuralEvidence, StructuralEvidenceAssessment,
     StructuralEvidenceBasisKind,
 };
-use crate::github::GitHubIssue;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1047,30 +1046,41 @@ pub(crate) fn plan_with_opportunity(
     report: &DiscoveryReport,
     issue_number: u64,
 ) -> Result<(ContributionPlan, &ContributionOpportunity), String> {
-    let opportunity = report
+    let index = opportunity_index(report, issue_number)?;
+    Ok(plan_for_member(report, index))
+}
+
+pub(crate) fn opportunity_index(
+    report: &DiscoveryReport,
+    issue_number: u64,
+) -> Result<usize, String> {
+    report
         .opportunities
         .iter()
-        .find(|candidate| candidate.issue.number == issue_number)
+        .position(|candidate| candidate.issue.number == issue_number)
         .ok_or_else(|| {
             format!(
                 "Issue #{issue_number} was not found among this repository's open issue candidates"
             )
-        })?;
-    let plan = build_plan(
-        &opportunity.issue,
-        opportunity,
-        &report.analysis,
-        &report.github_repository.url,
-    );
-    Ok((plan, opportunity))
+        })
 }
 
-fn build_plan(
-    issue: &GitHubIssue,
-    opportunity: &ContributionOpportunity,
-    analysis: &RepositoryAnalysis,
-    repository_url: &str,
-) -> ContributionPlan {
+pub(crate) fn plan_for_member(
+    report: &DiscoveryReport,
+    index: usize,
+) -> (ContributionPlan, &ContributionOpportunity) {
+    let opportunity = &report.opportunities[index];
+    (build_plan(report, opportunity), opportunity)
+}
+
+/// Uses retained analysis. Planning also reads local documents and checks manifests.
+// Fresh plans lead with actions, followed by candidate notes in map order.
+pub(crate) const PLAN_ACTION_COUNT: usize = 3;
+
+fn build_plan(report: &DiscoveryReport, opportunity: &ContributionOpportunity) -> ContributionPlan {
+    let issue = &opportunity.issue;
+    let analysis = &report.analysis;
+    let repository_url = &report.github_repository.url;
     let locations: Vec<_> = opportunity
         .matches
         .iter()
@@ -1100,44 +1110,30 @@ fn build_plan(
         .collect();
 
     let documents = relevant_documents(&analysis.repository.root, &issue.title, &issue.body);
-    let expected_outcome = if issue.body.trim().is_empty() {
-        format!(
-            "Address the request stated in issue title: {}. The issue has no body, so expected behavior is underspecified.",
-            issue.title
-        )
+    // Check the original text so a truncation marker cannot count as reporter content.
+    let title_only = issue.body.chars().all(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || crate::terminal::escape::is_bidi_or_invisible_control(c)
+    });
+    let (body, limited) = if title_only {
+        (String::new(), false)
     } else {
-        format!(
-            "Address the request described by issue #{} ({}); confirm concrete acceptance criteria with the issue discussion or maintainers.",
-            issue.number, issue.title
-        )
+        bounded_text_with_flag(&issue.body, 700)
     };
-    let interpretation = if issue.body.trim().is_empty() {
-        "The title is the only problem statement available. No root cause or specific behavior can be inferred reliably.".to_string()
+    let expected_outcome = if title_only {
+        "Only the issue title is available. Confirm the intended behavior and constraints before editing."
+    } else if limited {
+        "Only a description excerpt is shown. Review the full issue for additional requirements or constraints before editing."
     } else {
-        let body = compact_text(&issue.body, 700);
-        format!(
-            "The issue reports: {body} This is a reporter description; the repository analysis has not reproduced or verified it."
-        )
+        "A description is available. Verify the intended behavior and constraints before editing."
+    }.to_owned();
+    let interpretation = if title_only {
+        "Check the reporter's title against observed behavior before inferring a cause.".to_owned()
+    } else {
+        format!("Reporter description (unverified): {body}")
     };
 
-    let mut steps = vec![
-        "Review the full issue and discussion; agree on observable behavior and acceptance criteria before editing.".to_string(),
-    ];
-    if locations.is_empty() {
-        steps.push("Trace the reported behavior manually from repository entry points; discovery did not identify a likely source location.".to_string());
-    } else {
-        steps.push(format!("Inspect the {} candidate file(s) and any listed symbol/import relationships; verify each heuristic match against surrounding code.", locations.len()));
-    }
-    if !documents.is_empty() {
-        steps.push("Check the relevant repository documentation for project conventions and intended behavior.".to_string());
-    }
-    steps.push("Make the smallest change that satisfies the agreed behavior, following nearby project patterns.".to_string());
-    steps.push("Add or update focused regression tests, then review the diff and report any remaining uncertainty.".to_string());
-
-    let mut test_recommendations: Vec<String> = locations
-        .iter()
-        .flat_map(|location| location.test_gaps.iter().cloned())
-        .collect();
     let relevant_test_files: Vec<_> = analysis
         .repository
         .source_files
@@ -1153,62 +1149,75 @@ fn build_plan(
     let (change_justifications, truncation_reasons) =
         build_change_justifications(opportunity, analysis, &relevant_test_files);
     let change_justifications_truncated = !truncation_reasons.is_empty();
-    if relevant_test_files.is_empty() {
-        if locations.is_empty() {
-            test_recommendations.push("After locating the behavior, add a focused regression test at the project's established test layer; no code location is currently mapped.".to_string());
-        } else {
-            test_recommendations.push(format!("Add a focused regression test for the reported behavior near the existing tests for {}. Test-gap analysis only detects some direct Rust test calls and is not proof of missing coverage.", locations[0].file));
-        }
-    } else {
-        test_recommendations.push(format!("Review existing related test file(s): {}. Extend them with a regression case for the reported behavior.", relevant_test_files.join(", ")));
+    let (scope, scope_question) = investigation_scope(&change_justifications);
+    let mut confirm = "Check the full issue for instructions and constraints. Agree on a concrete example and acceptance criteria before editing.".to_owned();
+    if !documents.is_empty() {
+        confirm.push_str(" Check the repository's contribution guidelines.");
     }
-    if !analysis.test_gaps.diagnostics.is_empty() {
-        test_recommendations.push("Review test-analysis diagnostics before relying on any test-gap signals; parsing or file-read failures may hide coverage.".to_string());
-    }
-    test_recommendations.dedup();
+    let actions: [String; PLAN_ACTION_COUNT] = [
+        confirm,
+        scope,
+        "If a change is justified, make the smallest change for the verified behavior. Widen scope only when necessary.".into(),
+    ];
+    let mut steps = Vec::from(actions);
+    append_candidate_steps(&mut steps, &change_justifications);
+
+    let mut test_recommendations =
+        validation_guidance(report, &change_justifications, title_only, limited);
 
     let mut risks_and_assumptions = vec![
-        "Issue-to-code matches, test-gap signals, and this plan are heuristic; none establish a confirmed defect.".to_string(),
-        "Assume the issue remains in scope and is not already resolved; check its latest status and discussion before work.".to_string(),
+        "Verify the latest issue status, discussion, assignment and existing work before contributing.".to_string(),
     ];
-    if locations.is_empty() {
-        risks_and_assumptions.push(
-            "No source files or symbols were matched; code-level scope and effort remain unknown."
-                .to_string(),
-        );
+    if change_justifications
+        .iter()
+        .any(|row| row.support == CandidateSupport::Heuristic)
+    {
+        risks_and_assumptions.push("A heuristic match can point to unrelated code.".into());
     }
-    if documents.is_empty() {
-        risks_and_assumptions.push("No relevant documentation excerpt was found among the supported README/CONTRIBUTING/docs locations.".to_string());
+    if let Some(note) = repository_coverage_note(&report.coverage) {
+        let check = if !report.coverage.inventory_available {
+            "Locate the project's test suites manually before assessing coverage."
+        } else if report.coverage.inventory_truncated || report.coverage.traversal_warning_count > 0
+        {
+            "Check for additional test directories beyond the retained inventory."
+        } else {
+            "Check the project's test layout for cases the analyzers may miss."
+        };
+        test_recommendations.push(check.into());
+        risks_and_assumptions.push(note);
+    }
+    let validation_commands = validation_commands(analysis, &mut test_recommendations);
+    if change_justifications_truncated {
+        risks_and_assumptions.push("Collection limits were reached. Additional candidates or evidence may have been omitted.".into());
+    }
+    if locations.is_empty() && !change_justifications.is_empty() {
+        risks_and_assumptions.push(
+            "No legacy location matched the issue. The other candidates remain unverified.".into(),
+        );
+    } else if locations.is_empty() {
+        risks_and_assumptions
+            .push("No candidates were retained. Relevant code may still exist.".to_string());
     }
     if !issue.labels.is_empty() {
-        risks_and_assumptions.push(format!(
-            "Issue labels are repository metadata, not verified severity or effort: {}.",
-            issue.labels.join(", ")
-        ));
+        risks_and_assumptions.push("Labels alone cannot verify status, severity or effort.".into());
     }
 
-    let mut unresolved_questions = Vec::new();
-    if issue.body.trim().is_empty() {
-        unresolved_questions.push(
-            "What exact behavior and acceptance criteria does the reporter or maintainer expect?"
-                .to_string(),
-        );
-    } else if !issue.body.to_lowercase().contains("expected")
-        && !issue.body.to_lowercase().contains("acceptance")
-    {
-        unresolved_questions
-            .push("What observable result would confirm this issue is fixed?".to_string());
+    let mut unresolved_questions = vec![
+        if title_only {
+            "Does the title capture the intended observable result and any constraints?"
+        } else {
+            "What observable result would meet the request, and what exceptions, if any, apply?"
+        }
+        .to_owned(),
+    ];
+    if limited {
+        unresolved_questions.push("Does the omitted text add requirements or exclusions?".into());
     }
-    if locations.is_empty() {
-        unresolved_questions.push(
-            "Which user-visible path or subsystem reproduces the reported behavior?".to_string(),
-        );
+    if let Some(question) = scope_question {
+        unresolved_questions.push(question.into());
     }
     if issue.comments > 0 {
-        unresolved_questions.push(format!(
-            "Do later comments on {} refine or supersede the original request?",
-            issue.url
-        ));
+        unresolved_questions.push("Do the issue comments clarify or change the request?".into());
     }
 
     ContributionPlan {
@@ -1226,7 +1235,7 @@ fn build_plan(
         documents,
         steps,
         test_recommendations,
-        validation_commands: validation_commands(analysis),
+        validation_commands,
         risks_and_assumptions,
         unresolved_questions,
         change_justifications,
@@ -1234,6 +1243,396 @@ fn build_plan(
         change_justifications_truncation_reasons: Some(truncation_reasons),
         change_justification_format: Some(PlanChangeJustificationFormat::TruncationReasonsV1),
     }
+}
+
+// A reference can also appear in an instruction to leave a file alone.
+fn investigation_scope(rows: &[ChangeJustification]) -> (String, Option<&'static str>) {
+    let references = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.support == CandidateSupport::DirectIssueReference);
+    let referenced = references.clone().count();
+    let competing = has_competing_candidates(rows);
+    let mut scope = String::new();
+    if referenced > 0 {
+        scope.push_str("Start with the paths or identifiers named in the issue");
+        let ambiguous = |row: &ChangeJustification| {
+            row.uncertainties
+                .contains(&PlanUncertainty::AmbiguousCandidates)
+        };
+        let show_alternatives = references.clone().any(|(_, row)| ambiguous(row));
+        let examples = references.filter(|(_, row)| !show_alternatives || ambiguous(row));
+        append_scope_examples(&mut scope, examples, referenced);
+        scope.push_str(". References establish neither cause nor permission to edit.");
+    }
+    if referenced == 0 || competing {
+        if !scope.is_empty() {
+            scope.push(' ');
+        }
+        scope.push_str("The evidence cannot yet establish an implementation boundary. Try to reproduce the behavior and trace it manually.");
+    } else {
+        scope.push_str(" Verify how each relates to the behavior.");
+    }
+    if referenced < rows.len() {
+        if referenced > 0 {
+            scope.push_str(" Other leads provide supporting context only.");
+        } else {
+            scope.push_str(" Use leads only as supporting context");
+            let examples = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.support != CandidateSupport::Insufficient);
+            append_scope_examples(&mut scope, examples, rows.len());
+            scope.push('.');
+        }
+    }
+    let question = if competing {
+        scope.push_str(" Compare responsibilities and uses.");
+        Some("Which competing declarations or targets, if any, are involved?")
+    } else if rows.is_empty() {
+        Some("Which user-visible path or subsystem reproduces the reported behavior?")
+    } else if referenced != 1 {
+        Some("Which leads can be linked to the reported behavior?")
+    } else {
+        None
+    };
+    (scope, question)
+}
+
+fn append_scope_examples<'a>(
+    scope: &mut String,
+    examples: impl Iterator<Item = (usize, &'a ChangeJustification)>,
+    total: usize,
+) {
+    let mut shown = 0;
+    for (index, row) in examples.take(2) {
+        scope.push_str(if shown == 0 { " (" } else { ", " });
+        scope.push_str(&format!("index {index} — {}", candidate_label(row)));
+        shown += 1;
+    }
+    if shown > 0 {
+        if total > shown {
+            scope.push_str(&format!(", plus {} more in the map", total - shown));
+        }
+        scope.push(')');
+    }
+}
+
+fn has_competing_candidates(rows: &[ChangeJustification]) -> bool {
+    // Discovery flags ambiguity per language. Across languages require the same reference.
+    rows.iter().enumerate().any(|(index, row)| {
+        row.uncertainties
+            .contains(&PlanUncertainty::AmbiguousCandidates)
+            || (row.declaration_id.is_some()
+                && row.evidence.iter().any(|item| {
+                    matches!(
+                        item,
+                        ChangeEvidence::IssueReference {
+                            reference: IssueReferenceKind::ExactIdentifier,
+                            ..
+                        }
+                    ) && rows[index + 1..].iter().any(|other| {
+                        other.declaration_id.is_some()
+                            && (other.language != row.language
+                                || other.path != row.path
+                                || other.declaration_id != row.declaration_id)
+                            && other.evidence.contains(item)
+                    })
+                }))
+    })
+}
+
+fn repository_coverage_note(
+    coverage: &crate::analysis::evidence_reporting::EvidenceCoverageSummary,
+) -> Option<String> {
+    let mut limits = Vec::new();
+    if !coverage.inventory_available {
+        limits.push("inventory unavailable");
+    } else if coverage.inventory_truncated || coverage.traversal_warning_count > 0 {
+        limits.push("incomplete inventory");
+    }
+    let languages = &coverage.languages;
+    // The registry includes languages absent from the repository.
+    let has_capability = |status| {
+        languages.iter().any(|l| {
+            l.capabilities.structural == status
+                && (l.complete_parse_files > 0
+                    || l.partial_parse_files > 0
+                    || l.failed_parse_files > 0
+                    || l.not_parsed_files > 0
+                    || l.inventory_only_candidates > 0)
+        })
+    };
+    if has_capability(CapabilityStatus::Partial) {
+        limits.push("limited structural analysis for some languages");
+    }
+    if has_capability(CapabilityStatus::Unsupported) {
+        limits.push("languages without structural support");
+    }
+    if languages.iter().any(|l| l.partial_parse_files > 0) {
+        limits.push("partial parses");
+    }
+    if languages.iter().any(|l| l.failed_parse_files > 0) {
+        limits.push("parse failures");
+    }
+    if languages.iter().any(|l| l.not_parsed_files > 0) {
+        limits.push("files without parsing");
+    }
+    if languages.iter().any(|l| l.inventory_only_candidates > 0) {
+        limits.push("inventory-only files");
+    }
+    if coverage.details_truncated {
+        limits.push("some warning or exclusion examples omitted");
+    }
+    (!limits.is_empty())
+        .then(|| format!("Repository coverage limits include {}.", limits.join(", ")))
+}
+
+// Use the same zero-based indices as the digest-bound plan citations.
+const MAX_CANDIDATE_STEPS: usize = 8;
+
+fn append_candidate_steps(steps: &mut Vec<String>, rows: &[ChangeJustification]) {
+    for (index, row) in rows.iter().take(MAX_CANDIDATE_STEPS).enumerate() {
+        steps.push(format!("Candidate index {index} — {}", candidate_step(row)));
+    }
+    if rows.len() > MAX_CANDIDATE_STEPS {
+        let remaining = &rows[MAX_CANDIDATE_STEPS..];
+        let references = if remaining
+            .iter()
+            .any(|row| row.support == CandidateSupport::DirectIssueReference)
+        {
+            " The omitted rows include issue references."
+        } else {
+            ""
+        };
+        let alternatives = if remaining.iter().any(|row| {
+            row.uncertainties
+                .contains(&PlanUncertainty::AmbiguousCandidates)
+        }) {
+            " Compare the omitted ambiguous candidates before choosing where to edit."
+        } else {
+            ""
+        };
+        steps.push(format!(
+            "This summary omits {} of {} candidates. Map order does not indicate priority.{references}{alternatives}",
+            remaining.len(), rows.len()
+        ));
+    }
+}
+
+fn candidate_field(value: &str) -> String {
+    truncate_value(&crate::terminal::escape::single_line(value), 72).0
+}
+
+// PartialParse can also come from a complete parse with partial analyzer capability.
+// A source row's imported target is not evidence about the source parser.
+fn partial_analysis_note(row: &ChangeJustification) -> &'static str {
+    for item in &row.evidence {
+        match item {
+            ChangeEvidence::Structural {
+                parse_status: Some(PlanParseStatus::Partial),
+                ..
+            } => return "partial parse",
+            ChangeEvidence::ExplicitImport {
+                target_analysis,
+                target_path,
+                ..
+            }
+            | ChangeEvidence::ExplicitRelationship {
+                target_analysis,
+                target_path,
+                ..
+            } if row
+                .roles
+                .contains(&ChangeCandidateRole::ExplicitRelationshipCandidate)
+                && (row.roles.len() == 1
+                    || (target_path.is_some() && target_path == &row.path))
+                && matches!(
+                    target_analysis,
+                    PlanTargetAnalysis::Known {
+                        parse_status: PlanParseStatus::Partial,
+                        ..
+                    }
+                ) =>
+            {
+                return "partial parse";
+            }
+            _ => {}
+        }
+    }
+    if row
+        .uncertainties
+        .contains(&PlanUncertainty::StructuralCapabilityPartial)
+    {
+        "limited structural analysis"
+    } else {
+        "analysis limitation, precise cause unavailable"
+    }
+}
+
+fn candidate_label(row: &ChangeJustification) -> String {
+    let mut label = row
+        .path
+        .as_deref()
+        .map(candidate_field)
+        .unwrap_or_else(|| "path unknown".into());
+    let line = row
+        .line
+        .or_else(|| row.source_range.as_ref().map(|r| r.start_line));
+    if let Some(line) = line {
+        label.push_str(&format!(":{line}"));
+    }
+    let identifier = row.evidence.iter().find_map(|item| match item {
+        ChangeEvidence::IssueReference {
+            reference: IssueReferenceKind::ExactIdentifier,
+            detail,
+        } => Some(detail),
+        _ => None,
+    });
+    let fallback_id = if row.path.is_none() {
+        row.relationship_target_id
+            .as_ref()
+            .or(row.declaration_id.as_ref())
+            .or(row.symbol_id.as_ref())
+    } else if line.is_none() {
+        row.declaration_id.as_ref()
+    } else {
+        None
+    };
+    if let Some(name) = identifier.or(row.symbol_name.as_ref()).or(fallback_id) {
+        label.push_str(&format!(" ({})", candidate_field(name)));
+    }
+
+    label
+}
+
+fn candidate_step(row: &ChangeJustification) -> String {
+    let mut label = candidate_label(row);
+    // A merged file row can contain imports with different resolutions.
+    let mut imports = row.evidence.iter().filter_map(|item| match item {
+        ChangeEvidence::ExplicitImport {
+            spelling,
+            resolution,
+            ..
+        } => Some((spelling, resolution)),
+        _ => None,
+    });
+    for (spelling, resolution) in imports.by_ref().take(2) {
+        let status = match resolution {
+            PlanImportResolution::Resolved => "resolved import",
+            PlanImportResolution::Unresolved => "unresolved import",
+            PlanImportResolution::Ambiguous => "ambiguous import",
+            PlanImportResolution::StandardLibrary => "standard library import",
+            PlanImportResolution::DeclaredDependency => "declared dependency import",
+            PlanImportResolution::ExternalCandidate => "possible external import",
+        };
+        label.push_str(&format!(" ({} — {status})", candidate_field(spelling)));
+    }
+    let mut omitted = 0;
+    let mut unresolved = 0;
+    for (_, resolution) in imports {
+        omitted += 1;
+        if *resolution == PlanImportResolution::Unresolved {
+            unresolved += 1;
+        }
+    }
+    if omitted > 0 {
+        label.push_str(&format!(" (additional import records in map: {omitted}"));
+        if unresolved > 0 {
+            label.push_str(&format!(", unresolved: {unresolved}"));
+        }
+        label.push(')');
+    }
+
+    // Distinct, fixed phrases keep repeated observations bounded without copying evidence.
+    let mut facts = Vec::new();
+    let mut note = |fact| {
+        if !facts.contains(&fact) {
+            facts.push(fact);
+        }
+    };
+    for item in &row.evidence {
+        match item {
+            ChangeEvidence::IssueReference { reference, .. } => note(match reference {
+                IssueReferenceKind::ExactPath => "issue names this path",
+                IssueReferenceKind::ExactIdentifier => "issue names this identifier",
+            }),
+            ChangeEvidence::DiscoveryMatch { .. } => note("heuristic discovery match"),
+            ChangeEvidence::FilenameHeuristic { .. } => note("filename overlap"),
+            ChangeEvidence::Structural { declaration_id, .. } => {
+                if declaration_id.is_some() {
+                    note("declaration recorded");
+                } else if row.support == CandidateSupport::Insufficient {
+                    note("structural record without an issue link");
+                }
+            }
+            ChangeEvidence::ExplicitImport { .. } => {}
+            ChangeEvidence::ExplicitRelationship {
+                kind, resolution, ..
+            } => {
+                note(match kind {
+                    PlanRelationshipKind::Contains => "containment record",
+                    PlanRelationshipKind::ModuleDependency => "module dependency record",
+                    PlanRelationshipKind::ImportTarget => "import relationship",
+                });
+                note(match resolution {
+                    PlanRelationshipResolution::RecordedTarget => "target recorded",
+                    PlanRelationshipResolution::AmbiguousCandidates => "multiple possible targets",
+                    PlanRelationshipResolution::Unresolved => "target unresolved",
+                });
+            }
+            ChangeEvidence::RustTestGapSignal { .. } => {
+                note("possible direct-call test gap, indirect coverage may exist")
+            }
+            ChangeEvidence::TestPathHeuristic { .. } => {
+                note("test filename match, coverage unverified")
+            }
+        }
+    }
+    for uncertainty in &row.uncertainties {
+        match uncertainty {
+            PlanUncertainty::InventoryOnly => note("inventory only"),
+            PlanUncertainty::PartialParse => note(partial_analysis_note(row)),
+            PlanUncertainty::ParseFailed => note("parse failed"),
+            PlanUncertainty::NotParsed => note("not parsed"),
+            PlanUncertainty::UnsupportedLanguage => note("unsupported language"),
+            PlanUncertainty::StructuralCapabilityPartial => note("limited structural analysis"),
+            PlanUncertainty::TargetAnalysisUnavailable => note("target analysis unavailable"),
+            PlanUncertainty::NoSupportingEvidence => note("no supporting evidence retained"),
+            PlanUncertainty::EvidenceTruncated => note("evidence may be incomplete"),
+            _ => {}
+        }
+    }
+    let inspect = if row
+        .uncertainties
+        .contains(&PlanUncertainty::AmbiguousCandidates)
+    {
+        "Ambiguous match. Compare declarations or targets before editing."
+    } else if row.uncertainties.contains(&PlanUncertainty::InventoryOnly) {
+        "Inspect the file to see whether it relates to the reported behavior."
+    } else if row.roles.contains(&ChangeCandidateRole::TestPathCandidate) {
+        "Check whether this file contains tests for the reported case."
+    } else if row.evidence.iter().any(|item| {
+        matches!(
+            item,
+            ChangeEvidence::ExplicitImport { .. } | ChangeEvidence::ExplicitRelationship { .. }
+        )
+    }) {
+        "Check whether the reported behavior involves this connection."
+    } else if row.support == CandidateSupport::Insufficient {
+        "Establish a link to the issue before considering an edit."
+    } else if row
+        .roles
+        .contains(&ChangeCandidateRole::StructuralDeclaration)
+    {
+        "Check the declaration and its uses against the reported behavior."
+    } else {
+        "Check whether this code handles the reported behavior."
+    };
+    if !facts.is_empty() {
+        label.push_str(&format!(" — {}.", facts.join(", ")));
+    }
+    format!("{label} {inspect}")
 }
 
 type ChangeCandidateKey = (
@@ -2297,19 +2696,148 @@ fn relationships_for(file: &str, analysis: &RepositoryAnalysis) -> Vec<String> {
     relationships.into_iter().collect()
 }
 
-fn validation_commands(analysis: &RepositoryAnalysis) -> Vec<String> {
-    let root = &analysis.repository.root;
-    if root.join("Cargo.toml").is_file() {
-        vec![
-            "cargo fmt --check".into(),
-            "cargo check".into(),
-            "cargo test".into(),
-        ]
-    } else if root.join("package.json").is_file() {
-        vec!["Use the repository's documented lint, type-check, and test commands; package scripts were not executed during planning.".into()]
+fn validation_guidance(
+    report: &DiscoveryReport,
+    rows: &[ChangeJustification],
+    title_only: bool,
+    limited: bool,
+) -> Vec<String> {
+    let analysis = &report.analysis;
+    let mut checks = vec![if title_only {
+        "Confirm the scenario and observable result behind the title before choosing assertions."
+    } else if limited {
+        "Read the full issue before choosing assertions. Check for constraints outside the excerpt."
     } else {
-        vec!["Use the repository's documented build and test commands; no supported manifest identified a standard command.".into()]
+        "Use the same inputs before and after any change. Compare both outcomes with the agreed result."
+    }.into()];
+
+    // Only candidate order determines the summary. Inventory records can be permuted.
+    let files = &analysis.repository.inventory.files;
+    let rust_files = &analysis.architecture.files;
+    const MAX_TEST_LEADS: usize = 3;
+    let mut paths = BTreeSet::new();
+    let mut test_context = None;
+    let mut gap = None;
+    for (index, row) in rows.iter().enumerate() {
+        let Some(path) = row.path.as_deref() else {
+            continue;
+        };
+        let mut overlap = None;
+        for evidence in &row.evidence {
+            match evidence {
+                ChangeEvidence::TestPathHeuristic {
+                    related_source_path,
+                    ..
+                } => {
+                    overlap.get_or_insert(related_source_path);
+                }
+                ChangeEvidence::RustTestGapSignal { symbol, line, .. } => {
+                    gap.get_or_insert((index, symbol, line));
+                }
+                _ => {}
+            }
+        }
+        if test_context.is_none() && path.ends_with(".rs") {
+            test_context = rust_files
+                .iter()
+                .filter(|f| f.path == path)
+                .flat_map(|f| &f.symbols)
+                .filter(|s| s.is_test && s.kind == "function")
+                .min_by_key(|s| (s.start_line, &s.name))
+                .map(|s| (index, path, s));
+        }
+        let test_role = report.coverage.inventory_available
+            && files
+                .iter()
+                .any(|f| f.path == path && f.has_relative_test_hint());
+        if overlap.is_none() && !test_role && !is_test_path(path) {
+            continue;
+        }
+        if paths.insert(path) && paths.len() <= MAX_TEST_LEADS {
+            let reason = if row.support == CandidateSupport::DirectIssueReference {
+                "issue reference, test-like path".to_owned()
+            } else if let Some(source) = overlap.filter(|source| source.as_str() != path) {
+                format!("filename overlap with {}", candidate_field(source))
+            } else {
+                "test-like path".to_owned()
+            };
+            checks.push(format!(
+                "Candidate index {index} — inspect {} ({reason}).",
+                candidate_field(path)
+            ));
+        }
     }
+    if paths.len() > MAX_TEST_LEADS {
+        checks.push(format!(
+            "{} additional test-path candidates in the justification map (distinct paths).",
+            paths.len() - MAX_TEST_LEADS
+        ));
+    }
+    if !paths.is_empty() {
+        checks.push("Treat path matches as coverage only if you find assertions that exercise the reported case.".into());
+    }
+    if let Some((index, path, symbol)) = test_context {
+        checks.push(format!("Same file as candidate index {index} — Rust test context in {}:{} includes {}. Check for assertions or a helper role before relying on it.", candidate_field(path), symbol.start_line, candidate_field(&symbol.name)));
+    } else if paths.is_empty() {
+        checks.push("No specific test identified from the retained leads. Look for existing cases at the behavior's entry point and in integration suites.".into());
+    }
+    if let Some((index, symbol, line)) = gap {
+        checks.push(format!("Candidate index {index} — possible Rust direct-call gap for {} at line {line}. Check relevance and indirect or integration coverage first.", candidate_field(symbol)));
+    }
+    if !analysis.test_gaps.diagnostics.is_empty() {
+        checks.push(
+            "Review Rust test-analysis diagnostics. Read or parse failures can hide calls.".into(),
+        );
+    }
+    if let Some(index) = rows.iter().position(|row| {
+        row.evidence.iter().any(|e| {
+            matches!(
+                e,
+                ChangeEvidence::ExplicitRelationship {
+                    resolution: PlanRelationshipResolution::Unresolved,
+                    ..
+                } | ChangeEvidence::ExplicitImport {
+                    resolution: PlanImportResolution::Unresolved,
+                    ..
+                }
+            )
+        })
+    }) {
+        checks.push(format!("Trace unresolved relationships (see candidate index {index}) before relying on coverage across that connection."));
+    }
+    checks.push("If coverage is missing and the issue permits it, consider a focused regression case. Check any diff for unrelated changes.".into());
+    checks
+}
+
+fn validation_commands(analysis: &RepositoryAnalysis, checks: &mut Vec<String>) -> Vec<String> {
+    let root_has = |name| {
+        analysis
+            .repository
+            .project_markers
+            .iter()
+            .any(|m| m == name)
+    };
+    let mut commands = Vec::new();
+    if root_has("Cargo.toml") {
+        checks.push("Root Cargo.toml suggests formatting, compilation and test checks for the Rust project.".into());
+        commands.extend(["cargo fmt --check", "cargo check", "cargo test"].map(String::from));
+    }
+    if root_has("go.mod") {
+        checks.push("Root go.mod suggests checking the Go module's packages.".into());
+        commands.push("go test ./...".into());
+    }
+    if root_has("package.json") {
+        checks.push("Inspect root package.json scripts and the documented package manager before choosing JavaScript checks.".into());
+    }
+    if root_has("pyproject.toml") || root_has("requirements.txt") {
+        checks.push("Python project files detected. Check the documented environment and test runner before choosing Python checks.".into());
+    }
+    if commands.is_empty() {
+        checks.push("No standard command suggested. Check contributor documentation and CI for project-specific checks.".into());
+    } else {
+        checks.push("Suggested commands were not run. Review project instructions and code safety before running them.".into());
+    }
+    commands
 }
 
 fn relevant_documents(root: &Path, title: &str, body: &str) -> Vec<PlannedDocument> {
@@ -2596,6 +3124,10 @@ mod tests {
         };
         let report = DiscoveryReport {
             github_repository: repository,
+            coverage: crate::analysis::evidence_reporting::build_evidence_coverage(
+                &analysis.structural_index(),
+            )
+            .into(),
             analysis,
             issues: vec![issue],
             opportunities: vec![opportunity],
@@ -2637,9 +3169,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn plans_selected_issue_with_documentation_tests_and_uncertainty() {
-        let (root, mut report) = fixture(
+    fn cache_match_fixture() -> (PathBuf, DiscoveryReport) {
+        fixture(
             false,
             vec![CodeMatch {
                 file: "src/cache.rs".into(),
@@ -2648,7 +3179,143 @@ mod tests {
                 relevance: 90,
                 evidence: vec!["Issue title names the symbol.".into()],
             }],
+        )
+    }
+
+    #[test]
+    fn validation_commands_follow_retained_root_markers_without_copying_scripts() {
+        let (root, _) = fixture(true, vec![]);
+        let generate = || crate::intelligence::plan::tests::discovery_at(&root, "production");
+        let empty = generate();
+        fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"test":"untrusted-script"}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("pyproject.toml"), "[project]\n").unwrap();
+        let scripts = generate();
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(root.join("go.mod"), "module example.org/check\n").unwrap();
+        let mixed = generate();
+        // Planning the earlier snapshots must not pick up later manifests.
+        for (report, has_scripts) in [(&empty, false), (&scripts, true)] {
+            let plan = plan_discovered_issue(report, 1).unwrap();
+            assert!(plan.validation_commands.is_empty());
+            let checks = plan.test_recommendations.join(" ");
+            assert!(checks.contains("No standard command suggested"));
+            assert_eq!(checks.contains("package.json"), has_scripts);
+            assert_eq!(checks.contains("Python project"), has_scripts);
+            assert!(!checks.contains("untrusted-script"));
+        }
+        let review = crate::intelligence::plan::PlanReview::generate(&mixed, 1).unwrap();
+        assert!(review.base().is_some());
+        let plan = review.plan();
+        assert_eq!(
+            plan.validation_commands,
+            [
+                "cargo fmt --check",
+                "cargo check",
+                "cargo test",
+                "go test ./..."
+            ]
         );
+        let checks = plan.test_recommendations.join(" ");
+        assert!(checks.contains("Cargo.toml") && checks.contains("go.mod"));
+        assert!(checks.contains("were not run") && !checks.contains("untrusted-script"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rust_test_context_is_a_lead_even_when_the_function_is_a_helper() {
+        let (root, _) = fixture(true, vec![]);
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn refresh_cache() {}\n#[cfg(test)] mod tests {\nfn prepare_cache() {}\n}\n",
+        )
+        .unwrap();
+        let d = crate::intelligence::plan::tests::discovery_at(&root, "src/lib.rs");
+        let review = crate::intelligence::plan::PlanReview::generate(&d, 1).unwrap();
+        let plan = review.plan();
+        assert!(
+            d.analysis
+                .symbols
+                .symbols
+                .iter()
+                .any(|s| s.is_test && s.name == "prepare_cache")
+        );
+        let checks = plan.test_recommendations.join(" ");
+        assert!(
+            checks.contains("Rust test context in src/lib.rs:3")
+                && checks.contains("prepare_cache")
+        );
+        assert!(checks.contains("helper role") && !checks.contains("No specific test"));
+        assert!(checks.contains("possible Rust direct-call gap") && checks.contains("indirect"));
+        assert!(checks.contains("cases the analyzers may miss"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn structural_test_path_uses_inventory_without_claiming_coverage() {
+        let (root, _) = fixture(true, vec![]);
+        fs::write(root.join("test_settings.py"), "def refresh_cache(): pass\n").unwrap();
+        let mut d = crate::intelligence::plan::tests::discovery_at(&root, "production");
+        let plan = plan_discovered_issue(&d, 1).unwrap();
+        assert!(plan.locations.is_empty());
+        d.analysis.repository.inventory.files.reverse();
+        assert_eq!(plan, plan_discovered_issue(&d, 1).unwrap());
+        let index = plan
+            .change_justifications
+            .iter()
+            .position(|row| {
+                row.path.as_deref() == Some("test_settings.py")
+                    && row.support == CandidateSupport::DirectIssueReference
+            })
+            .unwrap();
+        let checks = plan.test_recommendations.join(" ");
+        assert!(checks.contains(&format!(
+            "Candidate index {index} — inspect test_settings.py (issue reference, test-like path)"
+        )));
+        assert!(checks.contains("only if you find assertions"));
+        assert!(!checks.contains("Rust test context"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn validation_limits_escaped_paths_without_changing_candidate_indices() {
+        let (root, mut report) = cache_match_fixture();
+        report.analysis.repository.source_files = (0..5)
+            .map(|i| format!("tests/cache_\u{202e}{}_{i}.rs", "x".repeat(100)))
+            .collect();
+        let plan = plan_discovered_issue(&report, 42).unwrap();
+        assert_eq!(plan, plan_discovered_issue(&report, 42).unwrap());
+        let checks = plan.test_recommendations.join(" ");
+        assert!(!checks.contains('\u{202e}') && checks.contains(r"\u{202e}"));
+        assert!(!checks.contains(&"x".repeat(73)));
+        assert!(checks.contains("2 additional test-path candidates"));
+        let mut seen = 0;
+        for (index, row) in plan.change_justifications.iter().enumerate() {
+            if row.roles.contains(&ChangeCandidateRole::TestPathCandidate) {
+                let path = row.path.as_deref().unwrap();
+                assert!(path.contains('\u{202e}'));
+                assert_eq!(
+                    checks.contains(&format!(
+                        "Candidate index {index} — inspect {}",
+                        candidate_field(path)
+                    )),
+                    seen < 3
+                );
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 5);
+        assert!(!plan.change_justifications_truncated);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plans_selected_issue_with_documentation_tests_and_uncertainty() {
+        let (root, mut report) = cache_match_fixture();
         report
             .analysis
             .module_index
@@ -2679,11 +3346,13 @@ mod tests {
                 .iter()
                 .any(|document| document.path == "docs/cache.md")
         );
+        let checks = plan.test_recommendations.join(" ");
         assert!(
-            plan.test_recommendations
-                .iter()
-                .any(|test| test.contains("tests/cache_test.rs"))
+            checks.contains("tests/cache_test.rs (filename overlap with src/cache.rs)")
+                && checks.contains("only if")
         );
+        assert!(checks.contains("possible Rust direct-call gap for refresh_cache at line 12"));
+        assert!(checks.contains("indirect or integration coverage"));
         assert!(
             plan.locations[0]
                 .relationships
@@ -2710,16 +3379,908 @@ mod tests {
             candidate
                 .evidence
                 .iter()
-                .any(|evidence| matches!(evidence, ChangeEvidence::RustTestGapSignal { .. }))
+                .any(|evidence| matches!(evidence,
+                    ChangeEvidence::RustTestGapSignal { symbol, line: 12, .. }
+                    if symbol == "refresh_cache" && candidate.path.as_deref() == Some("src/cache.rs")
+                ))
         }));
         assert!(plan.change_justifications.iter().any(|candidate| {
             candidate
                 .roles
                 .contains(&ChangeCandidateRole::TestPathCandidate)
+                && candidate.support == CandidateSupport::Heuristic
+                && matches!(candidate.evidence.as_slice(),
+                    [ChangeEvidence::TestPathHeuristic { test_path, related_source_path }]
+                    if test_path == "tests/cache_test.rs" && related_source_path == "src/cache.rs"
+                )
                 && candidate
                     .uncertainties
                     .contains(&PlanUncertainty::TestRelevanceUnverified)
         }));
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.contains("refresh_cache") && s.contains("indirect coverage"))
+        );
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.contains("tests/cache_test.rs") && s.contains("coverage unverified"))
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn strong_legacy_match_with_incomplete_test_analysis_stays_heuristic() {
+        let (root, mut report) = cache_match_fixture();
+        report.analysis.repository.source_files[1] = "tests/unrelated.rs".into();
+        report
+            .analysis
+            .test_gaps
+            .diagnostics
+            .push(crate::analysis::test_gaps::TestGapDiagnostic {
+                file: "tests/unrelated.rs".into(),
+                message: "Test calls skipped after parse failure.".into(),
+            });
+        let plan = plan_discovered_issue(&report, 42).unwrap();
+        let [row] = plan.change_justifications.as_slice() else {
+            panic!("expected only the legacy candidate");
+        };
+        assert_eq!(plan.locations.len(), 1);
+        assert_eq!(row.path.as_ref(), Some(&plan.locations[0].file));
+        assert_eq!(row.roles, [ChangeCandidateRole::DiscoveryMatch]);
+        assert_eq!(row.support, CandidateSupport::Heuristic);
+        assert!(
+            row.uncertainties
+                .contains(&PlanUncertainty::CausalityUnverified)
+        );
+        assert!(matches!(
+            row.evidence.as_slice(),
+            [ChangeEvidence::DiscoveryMatch {
+                legacy_relevance: 90,
+                ..
+            }]
+        ));
+        assert!(plan.locations[0].test_gaps.is_empty());
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.contains("src/cache.rs") && s.contains("heuristic discovery match"))
+        );
+        assert!(!plan.steps.iter().any(|s| s.contains("issue names")));
+        // The diagnostic is currently exposed only in the validation narrative.
+        assert!(
+            plan.test_recommendations
+                .iter()
+                .any(|s| s.contains("diagnostics"))
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn candidate_steps_preserve_map_order_and_legacy_locations_with_inventory_only_evidence() {
+        let (root, mut report) = cache_match_fixture();
+        let legacy = plan_discovered_issue(&report, 42).unwrap();
+        report.opportunities[0]
+            .structural_evidence
+            .push(structural_evidence(
+                LanguageId::Python,
+                "pkg/cache.py",
+                None,
+                StructuralEvidenceAssessment::InventoryOnly,
+                None,
+                StructuralEvidenceBasisKind::FileNameTokenOverlap,
+            ));
+        let (expected, _) = build_change_justifications(
+            &report.opportunities[0],
+            &report.analysis,
+            &["tests/cache_test.rs".into()],
+        );
+        let plan = plan_discovered_issue(&report, 42).unwrap();
+        assert_eq!(plan.locations, legacy.locations);
+        assert_eq!(plan.change_justifications, expected);
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.contains("cannot yet establish") && s.contains("supporting context"))
+        );
+        let steps: Vec<_> = plan
+            .steps
+            .iter()
+            .filter(|s| s.starts_with("Candidate "))
+            .collect();
+        assert_eq!(steps.len(), expected.len());
+        for (row, step) in expected.iter().zip(steps) {
+            assert!(step.contains(row.path.as_ref().unwrap()));
+            assert_eq!(row.support, CandidateSupport::Heuristic);
+            assert!(!step.contains("issue names"));
+            if row.uncertainties.contains(&PlanUncertainty::InventoryOnly) {
+                assert!(step.contains("inventory only") && step.contains("filename overlap"));
+            }
+        }
+        assert!(
+            expected
+                .iter()
+                .any(|row| row.uncertainties.contains(&PlanUncertainty::InventoryOnly))
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn candidate_fields_bound_escaped_unicode_before_display() {
+        let exact = "界".repeat(72);
+        assert_eq!(candidate_field(&exact), exact);
+        assert_eq!(
+            candidate_field(&format!("{exact}x")),
+            format!("{}…", "界".repeat(71))
+        );
+        let escapes = "\x1b".repeat(18);
+        assert_eq!(candidate_field(&escapes), "\\x1b".repeat(18));
+        let hostile = format!("{escapes}\n\u{202e}");
+        let shown = candidate_field(&hostile);
+        assert_eq!(shown.chars().count(), 72);
+        assert_eq!(shown, candidate_field(&hostile));
+        assert!(shown.ends_with('…'));
+        assert!(!shown.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn matching_abbreviated_paths_keep_their_original_indices() {
+        let (root, mut report) = fixture(false, vec![]);
+        let prefix = format!("src/{}", "x".repeat(80));
+        for suffix in ["b.py", "a.py"] {
+            report.opportunities[0]
+                .structural_evidence
+                .push(structural_evidence(
+                    LanguageId::Python,
+                    &format!("{prefix}{suffix}"),
+                    None,
+                    StructuralEvidenceAssessment::ExactReference,
+                    Some(ParseStatus::Complete),
+                    StructuralEvidenceBasisKind::ExactPathReference,
+                ));
+        }
+        let plan = plan_discovered_issue(&report, 42).unwrap();
+        let [a, b] = plan.change_justifications.as_slice() else {
+            panic!("expected two paths")
+        };
+        assert_ne!(a.path, b.path);
+        let display = candidate_field(a.path.as_ref().unwrap());
+        assert_eq!(display, candidate_field(b.path.as_ref().unwrap()));
+        assert_eq!(display.chars().count(), 72);
+        for (index, row) in plan.change_justifications.iter().enumerate() {
+            assert!(row.evidence.contains(&ChangeEvidence::IssueReference {
+                reference: IssueReferenceKind::ExactPath,
+                detail: row.path.clone().unwrap(),
+            }));
+            assert!(
+                plan.steps
+                    .iter()
+                    .any(|s| s.starts_with(&format!("Candidate index {index} — {display}")))
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ambiguous_steps_keep_distinct_positions_and_bound_hostile_fields() {
+        let (root, mut report) = fixture(false, vec![]);
+        let name = format!("refresh_cache\n\x1b[2J\u{202e}{}", "x".repeat(300));
+        let ids: Vec<_> = (0..=MAX_CANDIDATE_STEPS)
+            .map(|i| StructuralId(format!("decl:{i}")))
+            .collect();
+        for (i, id) in ids.iter().enumerate().rev() {
+            let mut entry = structural_evidence(
+                LanguageId::Rust,
+                "src/cache.rs",
+                Some(&id.0),
+                StructuralEvidenceAssessment::Ambiguous,
+                Some(ParseStatus::Complete),
+                StructuralEvidenceBasisKind::ExactIdentifierReference,
+            );
+            entry.basis[0].detail = name.clone();
+            entry.ambiguous_candidates = ids.clone();
+            entry.source_range = Some(SourceRange::from_lines(i + 1, i + 1).unwrap());
+            report.opportunities[0].structural_evidence.push(entry);
+        }
+        let (expected, reasons) =
+            build_change_justifications(&report.opportunities[0], &report.analysis, &[]);
+        let plan = plan_discovered_issue(&report, 42).unwrap();
+        assert_eq!(plan.change_justifications, expected);
+        assert!(reasons.is_empty());
+        assert_eq!(
+            plan.change_justifications_truncation_reasons.as_ref(),
+            Some(&reasons)
+        );
+        for (i, row) in plan.change_justifications.iter().enumerate() {
+            assert_eq!(row.declaration_id.as_ref(), Some(&ids[i].0));
+            assert_eq!(row.source_range.as_ref().unwrap().start_line, i + 1);
+            assert!(
+                row.uncertainties
+                    .contains(&PlanUncertainty::AmbiguousCandidates)
+            );
+            assert!(!row.evidence_truncated);
+            assert!(row.evidence.iter().any(|e| matches!(e,
+                ChangeEvidence::Structural { ambiguous_candidates, .. }
+                if ambiguous_candidates.contains(&ids[MAX_CANDIDATE_STEPS].0)
+            )));
+        }
+        assert!(plan.locations.is_empty());
+        assert!(!plan.change_justifications_truncated);
+        assert_eq!(plan.change_justifications.len(), ids.len());
+        let mut steps = Vec::new();
+        append_candidate_steps(&mut steps, &plan.change_justifications);
+        assert_eq!(steps.len(), MAX_CANDIDATE_STEPS + 1);
+        assert!(
+            plan.steps
+                .windows(steps.len())
+                .any(|window| window == steps)
+        );
+        for (index, step) in steps[..MAX_CANDIDATE_STEPS].iter().enumerate() {
+            let row = &plan.change_justifications[index];
+            assert_eq!(row.declaration_id.as_ref(), Some(&ids[index].0));
+            assert!(step.starts_with(&format!("Candidate index {index} — ")));
+            assert!(step.contains(&format!("src/cache.rs:{}", index + 1)));
+            assert!(step.contains("Ambiguous") && step.contains("Compare"));
+            assert!(step.contains("refresh_cache") && step.contains('…'));
+            assert!(!step.contains('\u{202e}') && !step.chars().any(char::is_control));
+            assert!(step.chars().count() < 350);
+        }
+        let notice = steps.last().unwrap();
+        assert!(
+            !plan
+                .steps
+                .iter()
+                .any(|s| s.starts_with("Candidate index 8 "))
+        );
+        assert_eq!(
+            plan.change_justifications[8].declaration_id.as_ref(),
+            Some(&ids[8].0)
+        );
+        assert!(
+            notice.contains("does not indicate priority") && notice.contains("omitted ambiguous")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scope_considers_references_and_ambiguity_only_visible_in_the_full_map() {
+        let (root, mut report) = fixture(false, vec![]);
+        let opportunity = &mut report.opportunities[0];
+        for index in 0..MAX_CANDIDATE_STEPS {
+            opportunity.structural_evidence.push(structural_evidence(
+                LanguageId::Python,
+                &format!("pkg/cache_{index}.py"),
+                None,
+                StructuralEvidenceAssessment::Heuristic,
+                Some(ParseStatus::Complete),
+                StructuralEvidenceBasisKind::FileNameTokenOverlap,
+            ));
+        }
+        let ids = [StructuralId("decl:a".into()), StructuralId("decl:b".into())];
+        for id in &ids {
+            let mut alternative = structural_evidence(
+                LanguageId::Python,
+                "pkg/worker.py",
+                Some(&id.0),
+                StructuralEvidenceAssessment::Ambiguous,
+                Some(ParseStatus::Complete),
+                StructuralEvidenceBasisKind::ExactIdentifierReference,
+            );
+            alternative.basis[0].detail = "refresh_cache".into();
+            alternative.ambiguous_candidates = ids.to_vec();
+            opportunity.structural_evidence.push(alternative);
+        }
+        let plan = plan_discovered_issue(&report, 42).unwrap();
+        let (visible, omitted) = plan.change_justifications.split_at(MAX_CANDIDATE_STEPS);
+        assert!(
+            visible
+                .iter()
+                .all(|row| row.support == CandidateSupport::Heuristic)
+        );
+        assert_eq!(omitted.len(), 2);
+        let actions = &plan.steps[..PLAN_ACTION_COUNT];
+        assert!(actions[1].contains("index 8 —") && actions[1].contains("index 9 —"));
+        assert!(!actions[1].contains("index 0 —"));
+        for (row, id) in omitted.iter().zip(ids) {
+            assert_eq!(row.declaration_id.as_ref(), Some(&id.0));
+            assert!(
+                row.uncertainties
+                    .contains(&PlanUncertainty::AmbiguousCandidates)
+            );
+        }
+        assert!(plan.steps.iter().any(|s| s.contains("Start with the paths")
+            && s.contains("Compare responsibilities and uses")));
+        assert!(
+            plan.steps.iter().any(|s| s.contains("omits 2 of 10")
+                && s.contains("omitted rows include issue references"))
+        );
+        assert!(!plan.change_justifications_truncated);
+        assert!(
+            !plan
+                .risks_and_assumptions
+                .iter()
+                .any(|s| s.contains("Collection limits"))
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn detailed_title_and_unusable_body_preserve_the_reporters_words() {
+        let (root, report) = fixture(true, vec![]);
+        let mut issue = report.issues.into_iter().next().unwrap();
+        issue.title = "Preserve the selected timezone when saving account settings".into();
+        for body in [
+            "",
+            " \n\t ",
+            "\x01\x07\x1b",
+            "\u{202e} \u{2066}",
+            &"\u{2066}".repeat(701),
+        ] {
+            issue.body = body.into();
+            let d = crate::intelligence::plan::tests::discover_issue(&root, issue.clone());
+            let plan = plan_discovered_issue(&d, 42).unwrap();
+            assert_eq!(plan.issue_title, issue.title);
+            assert!(plan.expected_outcome.contains("Only the issue title"));
+            assert!(
+                plan.expected_outcome
+                    .contains("Confirm the intended behavior and constraints")
+            );
+            assert!(!plan.expected_outcome.contains("underspecified"));
+            assert!(
+                !plan
+                    .unresolved_questions
+                    .iter()
+                    .any(|q| q.contains("omitted"))
+            );
+            assert!(
+                plan.unresolved_questions
+                    .iter()
+                    .any(|q| q.contains("observable result"))
+            );
+            assert!(
+                plan.steps
+                    .iter()
+                    .any(|s| s.contains("acceptance criteria before editing"))
+            );
+            assert!(!plan.interpretation.chars().any(char::is_control));
+            assert!(plan.interpretation.contains("title"));
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn negative_test_path_retains_both_the_reference_and_filename_heuristic() {
+        use crate::intelligence::plan::tests::{assert_no_direct_edit, discover_issue};
+
+        let (root, report) = fixture(true, vec![]);
+        fs::create_dir(root.join("src")).unwrap();
+        fs::create_dir(root.join("tests")).unwrap();
+        fs::write(root.join("src/lib.rs"), "mod cache;\n").unwrap();
+        fs::write(root.join("src/cache.rs"), "pub fn load_entry() {}\n").unwrap();
+        fs::write(root.join("tests/cache_test.rs"), "#[test] fn loads() {}\n").unwrap();
+        let mut issue = report.issues.into_iter().next().unwrap();
+        issue.title = "Investigate cache behavior".into();
+        let generate = |body: &str| {
+            let mut issue = issue.clone();
+            issue.body = body.into();
+            let d = discover_issue(&root, issue);
+            let review = crate::intelligence::plan::PlanReview::generate(&d, 42).unwrap();
+            assert!(review.base().is_some());
+            review.into_plan()
+        };
+        let negative = generate("Do not modify src/cache.rs. Do not modify tests/cache_test.rs.");
+        let neutral = generate("See src/cache.rs. See tests/cache_test.rs.");
+        assert_eq!(
+            negative.change_justifications,
+            neutral.change_justifications
+        );
+        assert_eq!(negative.locations, neutral.locations);
+        assert_eq!(negative.test_recommendations, neutral.test_recommendations);
+        assert_eq!(negative.steps, neutral.steps);
+        assert_eq!(negative.validation_commands, neutral.validation_commands);
+        assert!(negative.steps[2].contains("If a change is justified"));
+        assert!(
+            negative
+                .test_recommendations
+                .iter()
+                .any(|s| s.contains("coverage is missing and the issue permits it"))
+        );
+        assert_eq!(
+            negative.interpretation,
+            "Reporter description (unverified): Do not modify src/cache.rs. Do not modify tests/cache_test.rs."
+        );
+        for path in ["src/cache.rs", "tests/cache_test.rs"] {
+            let instruction = format!("Do not modify {path}.");
+            assert!(negative.interpretation.contains(&instruction));
+            assert!(!neutral.interpretation.contains(&instruction));
+            assert_no_direct_edit(&negative, path);
+            assert_no_direct_edit(&neutral, path);
+            assert!(
+                negative
+                    .change_justifications
+                    .iter()
+                    .any(|row| row.path.as_deref() == Some(path)
+                        && row.evidence.contains(&ChangeEvidence::IssueReference {
+                            reference: IssueReferenceKind::ExactPath,
+                            detail: path.into(),
+                        }))
+            );
+        }
+        assert!(negative.change_justifications.iter().any(|row| {
+            row.roles.contains(&ChangeCandidateRole::TestPathCandidate)
+                && row
+                    .uncertainties
+                    .contains(&PlanUncertainty::TestRelevanceUnverified)
+                && row.evidence.contains(&ChangeEvidence::TestPathHeuristic {
+                    test_path: "tests/cache_test.rs".into(),
+                    related_source_path: "src/cache.rs".into(),
+                })
+        }));
+        let checks = negative.test_recommendations.join(" ");
+        assert_eq!(checks.matches("inspect tests/cache_test.rs").count(), 1);
+        assert!(
+            checks.contains("tests/cache_test.rs (issue reference") && checks.contains("only if")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn independent_identifier_references_are_not_competing_declarations() {
+        let (root, report) = fixture(true, vec![]);
+        fs::write(root.join("reader.py"), "def load_settings(): pass\n").unwrap();
+        fs::write(root.join("writer.py"), "def save_settings(): pass\n").unwrap();
+        let mut issue = report.issues.into_iter().next().unwrap();
+        issue.title = "Inspect load_settings and save_settings".into();
+        let generate = |issue| {
+            let d = crate::intelligence::plan::tests::discover_issue(&root, issue);
+            let review = crate::intelligence::plan::PlanReview::generate(&d, 42).unwrap();
+            assert!(review.base().is_some());
+            review.into_plan()
+        };
+        let title_only = generate(issue.clone());
+        issue.body = "Something seems wrong.".into();
+        let vague = generate(issue);
+        assert!(title_only.locations.is_empty());
+        assert_eq!(title_only.locations, vague.locations);
+        assert_eq!(
+            title_only.change_justifications,
+            vague.change_justifications
+        );
+        let rows = &title_only.change_justifications;
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0].declaration_id, rows[1].declaration_id);
+        for (row, (path, name)) in rows.iter().zip([
+            ("reader.py", "load_settings"),
+            ("writer.py", "save_settings"),
+        ]) {
+            assert_eq!(row.path.as_deref(), Some(path));
+            assert!(row.declaration_id.is_some());
+            assert_eq!(row.support, CandidateSupport::DirectIssueReference);
+            assert!(row.evidence.contains(&ChangeEvidence::IssueReference {
+                reference: IssueReferenceKind::ExactIdentifier,
+                detail: name.into(),
+            }));
+            assert!(
+                !row.uncertainties
+                    .contains(&PlanUncertainty::AmbiguousCandidates)
+            );
+            assert!(row.evidence.iter().any(|e| matches!(e,
+                ChangeEvidence::Structural { ambiguous_candidates, .. } if ambiguous_candidates.is_empty())));
+        }
+        for plan in [&title_only, &vague] {
+            assert!(!plan.steps.iter().any(|s| s.contains("Compare")));
+            assert!(
+                !plan
+                    .unresolved_questions
+                    .iter()
+                    .any(|q| q.contains("competing") || q.contains("Which user-visible path"))
+            );
+            assert!(
+                plan.unresolved_questions
+                    .iter()
+                    .any(|q| q.contains("Which leads"))
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn same_reference_across_languages_still_requires_comparison() {
+        let (root, report) = fixture(true, vec![]);
+        fs::write(root.join("reader.py"), "def load_settings(): pass\n").unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn load_settings() {}\n").unwrap();
+        let mut issue = report.issues.into_iter().next().unwrap();
+        issue.title = "Trace load_settings".into();
+        let d = crate::intelligence::plan::tests::discover_issue(&root, issue);
+        let plan = plan_discovered_issue(&d, 42).unwrap();
+        let declarations: Vec<_> = plan
+            .change_justifications
+            .iter()
+            .filter(|row| {
+                row.declaration_id.is_some()
+                    && row.evidence.contains(&ChangeEvidence::IssueReference {
+                        reference: IssueReferenceKind::ExactIdentifier,
+                        detail: "load_settings".into(),
+                    })
+            })
+            .collect();
+        assert_eq!(declarations.len(), 2);
+        assert_ne!(declarations[0].language, declarations[1].language);
+        assert!(plan.change_justifications.iter().all(|row| {
+            !row.uncertainties
+                .contains(&PlanUncertainty::AmbiguousCandidates)
+        }));
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.contains("Compare responsibilities")
+                    && s.contains("cannot yet establish"))
+        );
+        assert!(
+            plan.unresolved_questions
+                .iter()
+                .any(|q| q.contains("competing"))
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn broad_issue_retains_disconnected_references_without_inventing_a_relationship() {
+        let (root, report) = fixture(false, vec![]);
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/billing.py"), "def invoice(): pass\n").unwrap();
+        fs::write(root.join("src/theme.py"), "def palette(): pass\n").unwrap();
+        let mut issue = report.issues.into_iter().next().unwrap();
+        issue.title = "Improve the user experience".into();
+        issue.body = "Review src/billing.py and src/theme.py throughout the project.".into();
+        let d = crate::intelligence::plan::tests::discover_issue(&root, issue);
+        let review = crate::intelligence::plan::PlanReview::generate(&d, 42).unwrap();
+        let plan = review.plan();
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.contains("Verify how each relates"))
+        );
+        assert!(
+            !plan
+                .steps
+                .iter()
+                .any(|s| s.contains("reported behavior involves this connection"))
+        );
+        let (expected, reasons) =
+            build_change_justifications(&d.opportunities[0], &d.analysis, &[]);
+        assert_eq!(plan.change_justifications, expected);
+        assert!(reasons.is_empty());
+        for path in ["src/billing.py", "src/theme.py"] {
+            assert!(expected.iter().any(|row| {
+                row.path.as_deref() == Some(path)
+                    && row.support == CandidateSupport::DirectIssueReference
+                    && row.evidence.contains(&ChangeEvidence::IssueReference {
+                        reference: IssueReferenceKind::ExactPath,
+                        detail: path.into(),
+                    })
+                    && row
+                        .uncertainties
+                        .contains(&PlanUncertainty::CausalityUnverified)
+            }));
+        }
+        assert!(
+            !expected
+                .iter()
+                .flat_map(|row| &row.evidence)
+                .any(|e| matches!(
+                    e,
+                    ChangeEvidence::ExplicitImport { .. }
+                        | ChangeEvidence::ExplicitRelationship { .. }
+                ))
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unsupported_repository_language_qualifies_coverage_only_when_present() {
+        let (root, _) = fixture(false, vec![]);
+        let plan = || {
+            let report = crate::intelligence::plan::tests::discovery_at(&root, "production");
+            plan_discovered_issue(&report, 1).unwrap()
+        };
+        let before = plan();
+        fs::write(root.join("unrelated.go"), "package unrelated\n").unwrap();
+        let after = plan();
+        assert!(
+            after
+                .test_recommendations
+                .join(" ")
+                .contains("cases the analyzers may miss")
+        );
+        assert_eq!(before.change_justifications, after.change_justifications);
+        assert_eq!(before.steps, after.steps);
+        assert!(
+            !before
+                .risks_and_assumptions
+                .iter()
+                .any(|s| s.contains("without structural support"))
+        );
+        assert!(
+            after
+                .risks_and_assumptions
+                .iter()
+                .any(|s| s.contains("Repository coverage")
+                    && s.contains("without structural support"))
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn python_identifier_binds_without_a_legacy_location() {
+        let (root, _) = fixture(false, vec![]);
+        fs::write(root.join("worker.py"), "def refresh_cache():\n    pass\n").unwrap();
+        let report = crate::intelligence::plan::tests::discovery_at(&root, "production");
+        let review = crate::intelligence::plan::PlanReview::generate(&report, 1).unwrap();
+        let plan = review.plan();
+        assert!(plan.locations.is_empty());
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.contains("identifiers named in the issue")
+                    && s.contains("neither cause nor permission to edit"))
+        );
+        assert!(review.base().unwrap().findings().is_empty());
+        let row = plan
+            .change_justifications
+            .iter()
+            .find(|row| {
+                row.roles
+                    .contains(&ChangeCandidateRole::StructuralDeclaration)
+            })
+            .unwrap();
+        assert_eq!(row.path.as_deref(), Some("worker.py"));
+        assert_eq!(row.language, Some(LanguageId::Python));
+        assert!(plan.steps.iter().any(|s| s.contains("worker.py")
+            && s.contains("refresh_cache")
+            && s.contains("issue names this identifier")
+            && s.contains("declaration recorded")));
+        assert!(!plan.steps.iter().any(|s| s.contains("did not identify")));
+        assert!(
+            !plan
+                .risks_and_assumptions
+                .iter()
+                .any(|s| s.contains("No source files"))
+        );
+        assert!(
+            !plan
+                .test_recommendations
+                .iter()
+                .any(|s| s.contains("no code location"))
+        );
+        assert_eq!(row.support, CandidateSupport::DirectIssueReference);
+        assert!(row.evidence.iter().any(|item| matches!(item,
+            ChangeEvidence::IssueReference { reference: IssueReferenceKind::ExactIdentifier, detail }
+                if detail == "refresh_cache"
+        )));
+        assert!(
+            row.uncertainties
+                .contains(&PlanUncertainty::CausalityUnverified)
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn merged_python_imports_keep_their_own_resolution() {
+        let (root, _) = fixture(false, vec![]);
+        fs::create_dir(root.join("pkg")).unwrap();
+        fs::write(
+            root.join("pkg/worker.py"),
+            "import os.path\nfrom .module import thing\n",
+        )
+        .unwrap();
+        let report = crate::intelligence::plan::tests::discovery_at(&root, "pkg/worker.py");
+        let plan = plan_discovered_issue(&report, 1).unwrap();
+        let (index, row) = plan
+            .change_justifications
+            .iter()
+            .enumerate()
+            .find(|(_, row)| {
+                row.path.as_deref() == Some("pkg/worker.py")
+                    && row
+                        .evidence
+                        .iter()
+                        .filter(|e| matches!(e, ChangeEvidence::ExplicitImport { .. }))
+                        .count()
+                        == 2
+            })
+            .unwrap();
+        let before = row.evidence.clone();
+        let step = candidate_step(row);
+        assert!(
+            plan.steps
+                .contains(&format!("Candidate index {index} — {step}"))
+        );
+        assert_eq!(step, candidate_step(row));
+        for (name, status, description) in [
+            (
+                "os.path",
+                PlanImportResolution::ExternalCandidate,
+                "possible external import",
+            ),
+            (
+                "thing",
+                PlanImportResolution::Unresolved,
+                "unresolved import",
+            ),
+        ] {
+            let spelling = row
+                .evidence
+                .iter()
+                .find_map(|e| match e {
+                    ChangeEvidence::ExplicitImport {
+                        spelling,
+                        resolution,
+                        target_path: None,
+                        ..
+                    } if *resolution == status && spelling.contains(name) => Some(spelling),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                step.contains(&format!("({spelling} — {description})")),
+                "{step}"
+            );
+        }
+        assert!(!step.contains("— resolved import"));
+        assert_eq!(row.evidence, before);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn merged_import_summary_bounds_pairs_and_keeps_target_analysis_separate() {
+        let (root, mut report) = fixture(false, vec![]);
+        for (name, resolution, target) in [
+            ("a", ImportResolution::Resolved, Some("src/a.rs")),
+            ("b", ImportResolution::Unresolved, None),
+            ("c", ImportResolution::ExternalCandidate, None),
+            ("d", ImportResolution::Unresolved, None),
+        ] {
+            let mut source = structural_evidence(
+                LanguageId::Rust,
+                "src/lib.rs",
+                None,
+                StructuralEvidenceAssessment::Partial,
+                Some(ParseStatus::Complete),
+                StructuralEvidenceBasisKind::ExplicitImport,
+            );
+            source.explicit_import = Some(StructuralImport {
+                id: StructuralId(format!("import:{name}")),
+                file: "src/lib.rs".into(),
+                language: LanguageId::Rust,
+                spelling: name.into(),
+                kind: ImportKind::Use,
+                range: SourceRange::from_lines(1, 1).unwrap(),
+                parent_scope: None,
+                resolution,
+                target_file: target.map(str::to_owned),
+                target_symbol: None,
+                details: LanguageImportDetails::Rust(
+                    crate::analysis::structural::RustImportDetails {
+                        crate_root: "src/lib.rs".into(),
+                        module_context: vec![],
+                        alias: None,
+                        is_glob: false,
+                        cargo_dependency: None,
+                    },
+                ),
+            });
+            report.opportunities[0].structural_evidence.push(source);
+        }
+        let plan = plan_discovered_issue(&report, 42).unwrap();
+        let row = plan
+            .change_justifications
+            .iter()
+            .find(|row| row.path.as_deref() == Some("src/lib.rs"))
+            .unwrap();
+        let step = candidate_step(row);
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.contains("supporting context") && s.contains("cannot yet establish"))
+        );
+        assert!(step.contains("Check whether the reported behavior involves this connection"));
+        assert!(step.contains("(a — resolved import)"));
+        assert!(step.contains("(b — unresolved import)"));
+        assert!(
+            !step.contains("(b — resolved import)") && !step.contains("(a — unresolved import)")
+        );
+        assert!(
+            step.contains("additional import records in map: 2, unresolved: 1")
+                && !step.contains("possible external import")
+        );
+        assert!(step.contains("limited structural analysis") && !step.contains("partial parse"));
+        assert_eq!(
+            row.evidence
+                .iter()
+                .filter(|e| matches!(e, ChangeEvidence::ExplicitImport { .. }))
+                .count(),
+            4
+        );
+        assert!(row.evidence.iter().any(|e| {
+            matches!(e, ChangeEvidence::ExplicitImport {
+                spelling, target_path: Some(path), ..
+            } if spelling == "a" && path == "src/a.rs")
+        }));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unresolved_relationship_keeps_only_its_source() {
+        let (root, mut report) = fixture(false, vec![]);
+        let mut source = structural_evidence(
+            LanguageId::Python,
+            "pkg/cache.py",
+            None,
+            StructuralEvidenceAssessment::Partial,
+            Some(ParseStatus::Partial),
+            StructuralEvidenceBasisKind::ExplicitRelationship,
+        );
+        source.explicit_relationship = Some(StructuralRelationship {
+            source: StructuralId("import:unknown".into()),
+            target: None,
+            target_candidates: vec![],
+            target_path: None,
+            kind: RelationshipKind::ImportTarget,
+            details: LanguageRelationshipDetails::PythonImport,
+        });
+        report.opportunities[0].structural_evidence.push(source);
+        let plan = plan_discovered_issue(&report, 42).unwrap();
+        let [row] = plan.change_justifications.as_slice() else {
+            panic!("unresolved import must retain only its source");
+        };
+        assert!(
+            plan.test_recommendations
+                .join(" ")
+                .contains("Trace unresolved relationships")
+        );
+        assert!(plan.locations.is_empty());
+        assert_eq!(row.path.as_deref(), Some("pkg/cache.py"));
+        assert_eq!(row.roles, [ChangeCandidateRole::StructuralFile]);
+        assert_eq!(row.support, CandidateSupport::ExplicitRelationshipContext);
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.contains("supporting context") && s.contains("cannot yet establish"))
+        );
+        assert!(row.uncertainties.contains(&PlanUncertainty::PartialParse));
+        assert!(row.relationship_target_id.is_none());
+        // Without a source parse witness, a partial target cannot explain the source limitation.
+        let mut incomplete = row.clone();
+        incomplete
+            .evidence
+            .retain(|e| !matches!(e, ChangeEvidence::Structural { .. }));
+        let [
+            ChangeEvidence::ExplicitRelationship {
+                target_analysis, ..
+            },
+        ] = incomplete.evidence.as_mut_slice()
+        else {
+            panic!("expected one relationship");
+        };
+        *target_analysis = PlanTargetAnalysis::Known {
+            parse_status: PlanParseStatus::Partial,
+            capability: PlanCapabilityStatus::Supported,
+        };
+        let step = candidate_step(&incomplete);
+        assert!(step.contains("precise cause unavailable") && !step.contains("partial parse"));
+        assert!(plan.steps.iter().any(|s| s.contains("pkg/cache.py")
+            && s.contains("target unresolved")
+            && s.contains("partial parse")));
+        assert!(row.evidence.iter().any(|item| matches!(item,
+            ChangeEvidence::ExplicitRelationship {
+                resolution: PlanRelationshipResolution::Unresolved,
+                target_id: None, target_path: None, target_declaration_id: None,
+                target_candidates, target_analysis: PlanTargetAnalysis::Unknown, ..
+            } if target_candidates.is_empty()
+        )));
         let _ = fs::remove_dir_all(root);
     }
 
@@ -2874,6 +4435,8 @@ mod tests {
             crate::analysis::analyzer::LanguageId::Python,
             "pkg/cache.py",
         );
+        let import_step = candidate_step(python_candidate);
+        assert!(import_step.contains("cache_module") && import_step.contains("unresolved import"));
         assert!(
             python_candidate
                 .uncertainties
@@ -2903,6 +4466,11 @@ mod tests {
                 .contains(&PlanUncertainty::StructuralCapabilityPartial)
         );
         let go_candidate = find(crate::analysis::analyzer::LanguageId::Go, "src/legacy.go");
+        assert!(candidate_step(go_candidate).contains("unsupported language"));
+        let failed = candidate_step(find(LanguageId::Python, "src/parse_failed.py"));
+        assert!(failed.contains("parse failed") && !failed.contains("partial parse"));
+        let skipped = candidate_step(find(LanguageId::JavaScript, "src/not_parsed.js"));
+        assert!(skipped.contains("not parsed") && !skipped.contains("parse failed"));
         assert_eq!(go_candidate.support, CandidateSupport::Insufficient);
         assert!(
             go_candidate
@@ -2977,6 +4545,18 @@ mod tests {
         }));
         assert!(plan.change_justifications.iter().any(|candidate| {
             candidate.path.as_deref() == Some("inventory/only.py")
+                && candidate.support == CandidateSupport::Heuristic
+                && candidate.declaration_id.is_none()
+                && candidate.evidence.iter().any(|item| {
+                    matches!(
+                        item,
+                        ChangeEvidence::Structural {
+                            assessment: PlanStructuralAssessment::InventoryOnly,
+                            parse_status: None,
+                            ..
+                        }
+                    )
+                })
                 && candidate
                     .uncertainties
                     .contains(&PlanUncertainty::InventoryOnly)
@@ -3063,6 +4643,14 @@ mod tests {
             .iter()
             .find(|candidate| candidate.path.as_deref() == Some(source_path))
             .unwrap();
+        assert!(plan.steps.iter().any(|s| s.contains(source_path)
+            && s.contains("issue names this path")
+            && s.contains("partial parse")
+            && s.contains("target recorded")));
+        assert!(plan.steps.iter().any(|s| s.contains(target_path)
+            && s.contains("import relationship")
+            && s.contains("parse failed")
+            && !s.contains("issue names")));
         assert!(
             source_candidate
                 .uncertainties
@@ -3076,6 +4664,15 @@ mod tests {
             })
             .unwrap();
         assert_eq!(target_candidate.path.as_deref(), Some(target_path));
+        assert_eq!(
+            target_candidate.support,
+            CandidateSupport::ExplicitRelationshipContext
+        );
+        assert!(
+            target_candidate
+                .roles
+                .contains(&ChangeCandidateRole::ExplicitRelationshipCandidate)
+        );
         assert_eq!(
             target_candidate.declaration_id.as_deref(),
             Some(declaration_id.0.as_str())
@@ -3097,6 +4694,7 @@ mod tests {
         assert!(target_candidate.evidence.iter().any(|evidence| matches!(
             evidence,
             ChangeEvidence::ExplicitRelationship {
+                resolution: PlanRelationshipResolution::RecordedTarget,
                 target_analysis: PlanTargetAnalysis::Known {
                     parse_status: PlanParseStatus::Failed,
                     ..
@@ -3204,6 +4802,15 @@ mod tests {
             })
             .unwrap();
         assert!(unknown_target.path.is_none());
+        let unknown_step = candidate_step(unknown_target);
+        assert!(unknown_step.contains("target analysis unavailable"));
+        assert!(!unknown_step.contains("partial parse"));
+        assert!(unknown_target.evidence.iter().any(|item| matches!(item,
+            ChangeEvidence::ExplicitRelationship {
+                resolution: PlanRelationshipResolution::RecordedTarget,
+                target_id: Some(id), target_path: None, ..
+            } if id == "external:unindexed"
+        )));
         assert_eq!(unknown_target.language, None);
         assert!(unknown_target.declaration_id.is_none());
         assert!(
@@ -3276,17 +4883,9 @@ mod tests {
     #[test]
     fn change_map_keeps_weak_candidates_and_justified_multifile_scope() {
         let (root, mut report) = fixture(false, vec![]);
-        for (language, path, token) in [
-            (
-                crate::analysis::analyzer::LanguageId::Python,
-                "src/cache.py",
-                "cache",
-            ),
-            (
-                crate::analysis::analyzer::LanguageId::JavaScript,
-                "web/cache.js",
-                "cache",
-            ),
+        for (language, path) in [
+            (LanguageId::Python, "src/cache.py"),
+            (LanguageId::JavaScript, "web/cache.js"),
         ] {
             report.opportunities[0]
                 .structural_evidence
@@ -3298,12 +4897,31 @@ mod tests {
                     Some(ParseStatus::Complete),
                     StructuralEvidenceBasisKind::FileNameTokenOverlap,
                 ));
-            assert_eq!(token, "cache");
         }
         let plan = plan_discovered_issue(&report, 42).unwrap();
         assert_eq!(plan.change_justifications.len(), 2);
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.contains("cannot yet establish") && s.contains("supporting context"))
+        );
+        for row in &plan.change_justifications {
+            assert!(
+                plan.steps
+                    .iter()
+                    .any(|s| s.contains(row.path.as_ref().unwrap())
+                        && s.contains("filename overlap")
+                        && !s.contains("issue names"))
+            );
+        }
         assert!(plan.change_justifications.iter().all(|candidate| {
             candidate.support == CandidateSupport::Heuristic
+                && candidate.roles == [ChangeCandidateRole::StructuralFile]
+                && candidate.evidence.iter().any(|item| {
+                    matches!(item,
+                        ChangeEvidence::FilenameHeuristic { detail } if detail == "cache"
+                    )
+                })
                 && candidate
                     .uncertainties
                     .contains(&PlanUncertainty::HeuristicEvidence)
@@ -3331,7 +4949,35 @@ mod tests {
         let first = plan_discovered_issue(&report, 42).unwrap();
         let second = plan_discovered_issue(&report, 42).unwrap();
         assert!(first.change_justifications_truncated);
+        assert!(
+            first
+                .risks_and_assumptions
+                .iter()
+                .any(|s| s.contains("Collection limits") && s.contains("may have been omitted"))
+        );
         assert_eq!(first.change_justifications.len(), MAX_CHANGE_JUSTIFICATIONS);
+        assert_eq!(first.steps, second.steps);
+        assert!(first.steps.iter().any(|s| s.contains(&format!(
+            "omits {} of {}",
+            MAX_CHANGE_JUSTIFICATIONS - MAX_CANDIDATE_STEPS,
+            MAX_CHANGE_JUSTIFICATIONS
+        )) && s.contains("does not indicate priority")));
+        assert_eq!(
+            first.change_justifications_truncation_reasons.as_deref(),
+            Some(
+                [
+                    PlanTruncationReason::UpstreamStructuralEvidence,
+                    PlanTruncationReason::CandidateLimit
+                ]
+                .as_slice()
+            )
+        );
+        assert!(
+            first
+                .change_justifications
+                .iter()
+                .all(|row| !row.evidence_truncated)
+        );
         assert_eq!(first.change_justifications, second.change_justifications);
         assert!(first.issue_title.len() > 0);
         assert!(report.opportunities[0].issue.body.is_empty());
@@ -3366,6 +5012,11 @@ mod tests {
         assert_eq!(candidate.evidence.len(), MAX_CHANGE_EVIDENCE_PER_CANDIDATE);
         assert!(candidate.evidence_truncated);
         assert!(!plan.change_justifications_truncated);
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.contains("evidence may be incomplete"))
+        );
         assert!(
             plan.change_justifications_truncation_reasons
                 .as_ref()
@@ -3427,7 +5078,9 @@ mod tests {
         let (root, report) = fixture(true, vec![]);
         let plan = plan_discovered_issue(&report, 42).unwrap();
         assert!(plan.locations.is_empty());
-        assert!(plan.expected_outcome.contains("underspecified"));
+        assert!(plan.expected_outcome.contains("Only the issue title"));
+        assert!(plan.change_justifications.is_empty());
+        assert!(!plan.change_justifications_truncated);
         assert!(
             plan.unresolved_questions
                 .iter()

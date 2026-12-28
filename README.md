@@ -130,6 +130,14 @@ Discovery retrieves the default-branch source archive and paginated open issues,
 
 For each of the top ten issues, `discover` shows a review advisory before the detailed evidence. The advisory highlights an existing check or explains why the available evidence is insufficient. It leaves the issue ranking unchanged.
 
+From the interactive home menu, choose **Discover**, open an issue and select **Explain**. The screen shows ranking factors, heuristic matches, the selected investigation and its original evidence. Ranking confidence reflects text matching. A matching declaration or import cannot establish the cause of a failure. Use **Code locations** for individual structural records and **Coverage** for repository-wide limits.
+
+Opening Explain reuses the current results. It needs no model, API key, additional GitHub request or repository scan. The initial Discover search still uses GitHub.
+
+In the same opportunity, choose **Review plan and prepare** to review the selected issue's plan and preview a new workspace at the analyzed commit. Check the destination, branch, scope and open questions. Press Enter to cancel and return to the issue, or type `yes` to authorize preparation. The guided path uses the default workspace root or `HECATE_WORKSPACE_DIR`. To choose a different root for one command, use `prepare --workspace-dir`.
+
+After approval, HECATE checks the clone's origin, branch, commit, Git status and stored metadata. A failed check stops preparation and leaves any reserved workspace for inspection. On success, open the reported checkout and review the suggested checks yourself. Preparing a workspace never authorizes a patch.
+
 Select an issue number from the discovery results to investigate it and generate a reviewable contribution plan:
 
 ```bash
@@ -147,6 +155,12 @@ After reviewing a plan, prepare an isolated local clone for that issue. HECATE r
 hecate prepare owner/repo 123
 hecate prepare owner/repo 123 --workspace-dir ./hecate-workspaces
 ```
+
+### Continue in a prepared workspace
+
+Save the preparation receipt separately from the workspace. While the checkout is still clean, run `hecate resume <issue-workspace>` or select **Contribute** and type `resume`. Choose the issue directory containing both `.hecate` and `repository`. Enter only the receipt you saved during preparation. If you lost it or prepared with an older version, prepare again under a different workspace root. Preserve existing work.
+
+Review the stored plan and inspect repository-relative source paths. Choose a regular schema-v1 proposal JSON file or explicitly request provider generation. Generation sends plan and tool context to your configured endpoint. A patch may target only paths recorded in the plan. Check reporter constraints and intent yourself. Reject by declining the full-hash prompt. After application, review the verified diff and Git status, then decide which validation to run. See [workspace trust limits](docs/SECURITY.md).
 
 To apply a patch proposal you prepared yourself, use `contribute`:
 

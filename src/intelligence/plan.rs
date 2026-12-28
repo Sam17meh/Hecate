@@ -1,7 +1,7 @@
 //! Read-only, file-level observations about one validated plan artifact.
 use super::*;
 mod assembly;
-pub(crate) use assembly::{PlanReview, advisory};
+pub(crate) use assembly::{GuidedOpportunity, PlanReview, advisory};
 pub(crate) mod cargo;
 pub(crate) mod consistency;
 pub(crate) mod intent;
@@ -88,7 +88,20 @@ impl PlanInput {
             .iter()
             .find(|o| o.issue.number == issue_number)
             .ok_or("original issue snapshot unavailable")?;
-        if plan.repository_url != report.github_repository.url
+        Self::bind_member(report, opportunity, plan)
+    }
+
+    fn bind_member(
+        report: &DiscoveryReport,
+        opportunity: &ContributionOpportunity,
+        plan: ContributionPlan,
+    ) -> Result<Self, String> {
+        if !report
+            .opportunities
+            .iter()
+            .any(|member| std::ptr::eq(member, opportunity))
+            || plan.issue_number != opportunity.issue.number
+            || plan.repository_url != report.github_repository.url
             || plan.issue_title != opportunity.issue.title
             || plan.updated_at != opportunity.issue.updated_at
             || plan.issue_url != opportunity.issue.url

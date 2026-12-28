@@ -45,6 +45,190 @@ pub struct WorkspaceResult {
 }
 
 impl WorkspaceResult {
+    /// The contributor keeps this commitment independently of mutable workspace files.
+    pub(crate) fn receipt(&self) -> Result<String, String> {
+        let git = open_prepared_directory(
+            &self.checkout_capability,
+            OsStr::new(".git"),
+            "Git directory",
+        )?;
+        for (dir, name) in [
+            (&git, "commondir"),
+            (&git, "config.worktree"),
+            (&self.metadata_capability, "global-config-disabled"),
+        ] {
+            if !matches!(dir.symlink_metadata(name), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err(
+                    "Unexpected Git configuration or hook path. Use a fresh preparation.".into(),
+                );
+            }
+        }
+        let hooks = open_prepared_directory(
+            &self.metadata_capability,
+            OsStr::new("hooks-disabled"),
+            "disabled hooks",
+        )?;
+        if hooks
+            .entries()
+            .map_err(|_| "Cannot verify disabled hooks")?
+            .next()
+            .is_some()
+        {
+            return Err("The disabled hooks directory must be empty.".into());
+        }
+        let config = read_child_file_nofollow(&git, OsStr::new("config"), 64 * 1024)?;
+        let bytes = serde_json::to_vec(&(
+            "hecate-preparation-v1",
+            directory_object_identity(&self.workspace_parent_capability)?,
+            &self.workspace_name,
+            directory_object_identity(&self.workspace_capability)?,
+            directory_object_identity(&self.metadata_capability)?,
+            directory_object_identity(&self.checkout_capability)?,
+            directory_object_identity(&git)?,
+            directory_object_identity(&hooks)?,
+            metadata_sha256(&config),
+            &self.manifest_sha256,
+            &self.plan_sha256,
+        ))
+        .map_err(|_| "Could not encode workspace identity")?;
+        Ok(metadata_sha256(&bytes))
+    }
+
+    pub(crate) fn resume(path: &Path, receipt: &str) -> Result<(Self, ContributionPlan), String> {
+        if receipt.len() != 64 || !receipt.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Use the full preparation receipt saved outside the workspace. If unavailable, prepare in a fresh directory.".into());
+        }
+        let path = std::path::absolute(path).map_err(|_| "Invalid workspace path")?;
+        let parent = path
+            .parent()
+            .ok_or("Select the issue workspace directory")?;
+        let name = path.file_name().ok_or("Missing workspace name")?.to_owned();
+        let root = Dir::open_ambient_dir(parent, ambient_authority())
+            .map_err(|_| "Cannot open workspace parent")?;
+        let workspace = open_prepared_directory(&root, &name, "issue workspace")?;
+        let metadata =
+            open_prepared_directory(&workspace, OsStr::new(".hecate"), "prepared metadata")?;
+        let checkout =
+            open_prepared_directory(&workspace, OsStr::new("repository"), "prepared checkout")?;
+        let manifest =
+            read_child_file_nofollow(&metadata, OsStr::new("workspace-v1.json"), 64 * 1024)?;
+        let bytes = read_child_file_nofollow(
+            &metadata,
+            OsStr::new("plan-v1.json"),
+            MAX_PLAN_METADATA_BYTES as usize,
+        )?;
+        let mut result = Self {
+            checkout_path: path.join("repository"),
+            plan_path: path.join(".hecate/plan-v1.json"),
+            path,
+            workspace_capability: workspace,
+            workspace_parent_capability: root,
+            workspace_name: name,
+            metadata_capability: metadata,
+            checkout_capability: checkout,
+            manifest_sha256: metadata_sha256(&manifest),
+            plan_sha256: metadata_sha256(&bytes),
+            patch_input: None,
+            branch: String::new(),
+            commit: String::new(),
+            git_status: String::new(),
+        };
+        if result.receipt()? != receipt {
+            return Err("Preparation receipt mismatch. Check the workspace path and original receipt. Do not trust replacement metadata.".into());
+        }
+        let plan = decode_plan(&bytes)?;
+        let verified = validate_prepared_workspace_capabilities(
+            &result.workspace_parent_capability,
+            &result.workspace_name,
+            &result.workspace_capability,
+            &result.metadata_capability,
+            &result.checkout_capability,
+            &result.manifest_sha256,
+            &result.plan_sha256,
+            &plan.repository_url,
+            plan.issue_number,
+            ".hecate/plan-v1.json",
+        )?;
+        result.branch = verified.branch;
+        result.commit = verified.checkout_commit;
+        result.check_clean(receipt)?;
+        result.git_status = format!("## {}", result.branch);
+        Ok((result, plan))
+    }
+
+    pub(crate) fn check_plan(&self, plan: &ContributionPlan) -> Result<(), String> {
+        if metadata_sha256(&encode_plan(plan)?) != self.plan_sha256 {
+            return Err("Plan differs from the reviewed workspace plan.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn changes(&self, receipt: &str) -> Result<Vec<String>, String> {
+        ensure_workspace_path_binding(
+            self.path.parent().ok_or("Missing parent")?,
+            &self.workspace_parent_capability,
+        )?;
+        ensure_directory_entry_identity(
+            &self.workspace_parent_capability,
+            &self.workspace_name,
+            &self.workspace_capability,
+            "workspace",
+        )?;
+        for (name, dir) in [
+            (".hecate", &self.metadata_capability),
+            ("repository", &self.checkout_capability),
+        ] {
+            ensure_directory_entry_identity(
+                &self.workspace_capability,
+                OsStr::new(name),
+                dir,
+                name,
+            )?;
+        }
+        if self.receipt()? != receipt {
+            return Err(
+                "Workspace or Git configuration changed. Stop and inspect it manually.".into(),
+            );
+        }
+        let preview = WorkspacePreview {
+            path: self.path.clone(),
+            checkout_path: self.checkout_path.clone(),
+            branch: self.branch.clone(),
+        };
+        if checkout_text(&preview, ["symbolic-ref", "HEAD"])?
+            != format!("refs/heads/{}", self.branch)
+            || checkout_text(&preview, ["rev-parse", "HEAD"])? != self.commit
+        {
+            return Err(
+                "Current branch or HEAD differs from preparation. Inspect the checkout manually."
+                    .into(),
+            );
+        }
+        let status = checkout_text(
+            &preview,
+            [
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--no-renames",
+                "--ignore-submodules=none",
+            ],
+        )?;
+        if status.contains('\u{fffd}') || status.len() > 64 * 1024 {
+            return Err("Git status too large or undecodable. Inspect changes manually.".into());
+        }
+        Ok(status.split_terminator('\0').map(str::to_owned).collect())
+    }
+
+    pub(crate) fn check_clean(&self, receipt: &str) -> Result<(), String> {
+        if !self.changes(receipt)?.is_empty() {
+            return Err("Git reports existing changes. Preserve your work and use a clean prepared checkout.".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn patch_input(&self) -> Option<&PlanInput> {
         self.patch_input.as_ref()
     }
@@ -135,15 +319,43 @@ pub fn preview_workspace(
         return Err("Issue number must be greater than zero".to_string());
     }
     let branch = format!("hecate/issue-{issue_number}");
-    let path = root
-        .join(workspace_component("owner", &repository.owner)?)
-        .join(workspace_component("repo", &repository.name)?)
-        .join(format!("issue-{issue_number}"));
-    if path.exists() {
-        return Err(format!(
-            "Workspace already exists at {}; it will not be overwritten",
-            path.display()
-        ));
+    if root.as_os_str().is_empty() || root.to_str().is_none() {
+        return Err("Workspace root must be a nonempty UTF-8 path".into());
+    }
+    let owner = root.join(workspace_component("owner", &repository.owner)?);
+    let parent = owner.join(workspace_component("repo", &repository.name)?);
+    for directory in [root, &owner, &parent] {
+        match fs::symlink_metadata(directory) {
+            Ok(metadata) if !metadata.is_dir() || is_reparse_file(&metadata) => {
+                return Err(format!(
+                    "Workspace parent must be a directory without a link or reparse point: {}",
+                    directory.display()
+                ));
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "Cannot inspect workspace parent {}: {e}",
+                    directory.display()
+                ));
+            }
+            _ => {}
+        }
+    }
+    let path = parent.join(format!("issue-{issue_number}"));
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "Cannot inspect workspace destination {}: {e}",
+                path.display()
+            ));
+        }
+        Ok(_) => {
+            return Err(format!(
+                "Workspace already exists at {}; it will not be overwritten",
+                path.display()
+            ));
+        }
     }
     Ok(WorkspacePreview {
         checkout_path: path.join("repository"),
@@ -379,7 +591,25 @@ fn create_workspace_from_source(
         Some(&checkout_capability),
         "before reading Git status",
     )?;
-    let commit = git_text(&preview.checkout_path, ["rev-parse", "HEAD"])?;
+    let origin = checkout_text(preview, ["config", "--local", "--get", "remote.origin.url"])?;
+    ensure_preparation_bindings(
+        parent_path,
+        &workspace_parent_capability,
+        &workspace_name,
+        &workspace_capability,
+        &metadata_capability,
+        Some(&checkout_capability),
+        "after reading Git origin",
+    )?;
+    if origin != source_url
+        && !(Path::new(source_url).is_absolute() && Path::new(&origin) == Path::new(source_url))
+    {
+        return Err(format!(
+            "Checkout origin differs from the selected source. Inspect {}",
+            preview.path.display()
+        ));
+    }
+    let commit = checkout_text(preview, ["rev-parse", "HEAD"])?;
     ensure_preparation_bindings(
         parent_path,
         &workspace_parent_capability,
@@ -396,7 +626,7 @@ fn create_workspace_from_source(
             preview.path.display()
         ));
     }
-    let branch = git_text(&preview.checkout_path, ["branch", "--show-current"])?;
+    let branch = checkout_text(preview, ["branch", "--show-current"])?;
     ensure_preparation_bindings(
         parent_path,
         &workspace_parent_capability,
@@ -406,7 +636,14 @@ fn create_workspace_from_source(
         Some(&checkout_capability),
         "after reading Git branch",
     )?;
-    let git_status = git_text(&preview.checkout_path, ["status", "--short", "--branch"])?;
+    if branch != preview.branch {
+        return Err(format!(
+            "Checkout is not on the previewed branch {}. Inspect {}",
+            preview.branch,
+            preview.path.display()
+        ));
+    }
+    let git_status = verify_clean_checkout(preview)?;
     ensure_preparation_bindings(
         parent_path,
         &workspace_parent_capability,
@@ -454,7 +691,7 @@ fn create_workspace_from_source(
     )
     .map_err(|error| {
         format!(
-            "Workspace is ready at {}, but its audit manifest could not be written: {error}",
+            "Workspace remains at {}, but its audit manifest could not be written: {error}",
             preview.path.display()
         )
     })?;
@@ -1354,6 +1591,61 @@ fn ensure_remote_branch_available(source_url: &str, branch: &str) -> Result<(), 
     Ok(())
 }
 
+fn checkout_text<const N: usize>(
+    preview: &WorkspacePreview,
+    args: [&str; N],
+) -> Result<String, String> {
+    let output = git_workspace_command(
+        Some(&preview.checkout_path),
+        &preview.path.join(".hecate"),
+        args,
+    )
+    .and_then(|output| ensure_success("verify checkout", output))
+    .map_err(|error| format!("{error}. Inspect {}", preview.path.display()))?;
+    if !output.stderr.is_empty() {
+        return Err(format!(
+            "Git reported a warning during checkout verification. Inspect {}",
+            preview.path.display()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_owned())
+}
+
+fn verify_clean_checkout(preview: &WorkspacePreview) -> Result<String, String> {
+    let status = checkout_text(
+        preview,
+        [
+            "status",
+            "--porcelain=v1",
+            "--branch",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    let expected = format!("## {}", preview.branch);
+    if status.lines().next() != Some(expected.as_str()) {
+        return Err(format!(
+            "Git status did not confirm the previewed branch. Inspect {}",
+            preview.checkout_path.display()
+        ));
+    }
+    if status != expected {
+        let changes = if status.lines().skip(1).any(|line| !line.starts_with("?? ")) {
+            "Git reported tracked changes. Review the diff before drawing conclusions about source edits."
+        } else {
+            "Git reported untracked files. Review them before continuing."
+        };
+        return Err(format!(
+            "Checkout is not clean. {changes} Preparation stopped. Inspect the retained checkout at {}",
+            preview.checkout_path.display()
+        ));
+    }
+    Ok(status)
+}
+
+#[cfg(test)]
 fn git_text<const N: usize>(directory: &Path, args: [&str; N]) -> Result<String, String> {
     let output = git_command(Some(directory), args)?;
     let output = ensure_success("read Git workspace state", output)?;
@@ -1388,12 +1680,21 @@ fn git_workspace_command<const N: usize>(
     command
         .arg("-c")
         .arg(format!("core.hooksPath={}", hooks_path.display()))
+        .args(["-c", "core.fsmonitor=false"])
         .args(args);
     if let Some(directory) = directory {
         command.current_dir(directory);
     }
     command
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env("GIT_CONFIG_COUNT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", isolated_global_config)
         .env("GIT_LFS_SKIP_SMUDGE", "1");
@@ -1618,6 +1919,114 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_explicit_consent_prepares_the_selected_guided_plan() {
+        let source = init_source_repository();
+        let root = test_root();
+        let mut d = crate::intelligence::plan::tests::discovery();
+        d.github_repository.commit = git_text(&source, ["rev-parse", "HEAD"]).unwrap();
+        let mut second = d.opportunities[0].clone();
+        second.matches.remove(0);
+        second.issue.labels = vec!["second".into()];
+        d.opportunities.push(second);
+        let mut selected = crate::intelligence::plan::GuidedOpportunity::displayed(&d, 2)
+            .nth(1)
+            .unwrap();
+        let plan = selected.review().plan();
+        assert_eq!(plan.labels, ["second"]);
+        let repo = &d.github_repository;
+        let preview = preview_workspace(repo, plan.issue_number, &root).unwrap();
+        let confirm = |mut response: &[u8]| {
+            crate::contribution_cli::confirm_and_create_workspace(
+                &mut response,
+                &mut Vec::new(),
+                || create_workspace_from_source(repo, plan, &preview, source.to_str().unwrap()),
+            )
+        };
+        for response in ["", "\n", "no\n", "yesterday\n", "1\n"] {
+            assert!(confirm(response.as_bytes()).unwrap().is_none());
+            assert!(!root.exists());
+        }
+        let workspace = confirm(b"yes\n").unwrap().unwrap();
+        assert_eq!(workspace.path, preview.path);
+        assert_eq!(workspace.checkout_path, preview.checkout_path);
+        assert_eq!(workspace.branch, preview.branch);
+        assert_eq!(workspace.commit, repo.commit);
+        assert_eq!(
+            fs::read(&workspace.plan_path).unwrap(),
+            encode_plan(plan).unwrap()
+        );
+        assert_eq!(load_plan(&workspace.plan_path).unwrap(), *plan);
+        assert!(preview_workspace(repo, plan.issue_number, &root).is_err());
+        assert!(git(&source, &["status", "--porcelain"]).stdout.is_empty());
+        drop(workspace);
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(source);
+    }
+
+    #[test]
+    fn verification_rejects_untracked_tracked_and_wrong_branch_states_without_cleanup() {
+        let source = init_source_repository();
+        let root = test_root();
+        let mut repo = repository();
+        repo.commit = git_text(&source, ["rev-parse", "HEAD"]).unwrap();
+        let preview = preview_workspace(&repo, 123, &root).unwrap();
+        let result =
+            create_workspace_from_source(&repo, &plan(), &preview, source.to_str().unwrap())
+                .unwrap();
+        assert_eq!(verify_clean_checkout(&preview).unwrap(), result.git_status);
+        let checkout = &result.checkout_path;
+        fs::write(checkout.join("extra"), "untracked").unwrap();
+        assert!(
+            verify_clean_checkout(&preview)
+                .unwrap_err()
+                .contains("untracked files")
+        );
+        fs::write(checkout.join("README.md"), "modified").unwrap();
+        assert!(
+            verify_clean_checkout(&preview)
+                .unwrap_err()
+                .contains("tracked changes")
+        );
+        assert!(git(checkout, &["switch", "main"]).status.success());
+        assert!(
+            verify_clean_checkout(&preview)
+                .unwrap_err()
+                .contains("previewed branch")
+        );
+        assert_eq!(
+            fs::read_to_string(checkout.join("README.md")).unwrap(),
+            "modified"
+        );
+        assert_eq!(
+            fs::read_to_string(checkout.join("extra")).unwrap(),
+            "untracked"
+        );
+        drop(result);
+        let _ = fs::remove_dir_all(source);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_analyzed_commit_never_falls_back_to_the_default_branch() {
+        let source = init_source_repository();
+        let root = test_root();
+        let repo = repository();
+        let preview = preview_workspace(&repo, 123, &root).unwrap();
+        let error =
+            create_workspace_from_source(&repo, &plan(), &preview, source.to_str().unwrap())
+                .unwrap_err();
+        assert!(
+            error.contains("create contribution branch")
+                && error.contains(&preview.path.display().to_string())
+        );
+        assert!(preview.checkout_path.is_dir());
+        assert!(!preview.path.join(".hecate/workspace-v1.json").exists());
+        assert!(preview_workspace(&repo, 123, &root).is_err());
+        let _ = fs::remove_dir_all(source);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn creates_isolated_checkout_branch_plan_and_audit_manifest() {
         let source = init_source_repository();
         let root = test_root();
@@ -1739,6 +2148,7 @@ pub(crate) mod tests {
         fs::create_dir(&target).unwrap();
         fs::rename(root.join("issue"), root.join("created-issue")).unwrap();
         symlink(&target, root.join("issue")).unwrap();
+        assert!(preview_workspace(&repository(), 123, &root.join("issue")).is_err());
 
         assert!(open_prepared_directory(&parent, OsStr::new("issue"), "workspace").is_err());
         assert!(
@@ -1874,6 +2284,7 @@ pub(crate) mod tests {
             "junction setup failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        assert!(preview_workspace(&repository(), 123, &root.join("issue")).is_err());
         assert!(open_prepared_directory(&parent, OsStr::new("issue"), "workspace").is_err());
         assert!(root.join("issue").exists());
         drop(parent);
@@ -1920,6 +2331,8 @@ pub(crate) mod tests {
     #[test]
     fn rejects_invalid_repository_information() {
         let root = test_root();
+        assert!(preview_workspace(&repository(), 123, Path::new("")).is_err());
+        assert!(preview_workspace(&repository(), 0, &root).is_err());
         let mut invalid = repository();
         invalid.owner = "../outside".into();
         assert!(preview_workspace(&invalid, 123, &root).is_err());

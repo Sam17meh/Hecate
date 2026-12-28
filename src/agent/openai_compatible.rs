@@ -37,6 +37,10 @@ pub struct OpenAiCompatibleConfig {
 }
 
 impl OpenAiCompatibleConfig {
+    pub(crate) fn endpoint_host(&self) -> &str {
+        self.base_url.host_str().unwrap_or("configured endpoint")
+    }
+
     pub fn new(
         api_key: impl Into<String>,
         base_url: &str,
@@ -1118,6 +1122,28 @@ mod tests {
 
     #[test]
     fn validates_configuration_and_requires_https_for_remote_hosts() {
+        let endpoint =
+            OpenAiCompatibleConfig::new(TEST_KEY, "https://provider.example/private/v1", "model")
+                .unwrap();
+        assert_eq!(endpoint.endpoint_host(), "provider.example");
+        for missing in 0..3 {
+            let mut values = [
+                Some(TEST_KEY.to_string()),
+                Some("https://provider.example".to_string()),
+                Some("model".to_string()),
+            ];
+            values[missing] = None;
+            let [key, url, model] = values;
+            let error = OpenAiCompatibleConfig::from_values(key, url, model)
+                .err()
+                .unwrap();
+            assert!(
+                error
+                    .message
+                    .contains(["HECATE_API_KEY", "HECATE_BASE_URL", "HECATE_MODEL"][missing])
+            );
+            assert!(!error.message.contains(TEST_KEY));
+        }
         assert_eq!(
             OpenAiCompatibleConfig::new("", "https://provider.example/v1", "model")
                 .err()

@@ -1,4 +1,5 @@
 use super::*;
+use crate::analysis::evidence_reporting::build_evidence_coverage;
 use crate::intelligence::plan::tests::discovery;
 use AssemblyError::*;
 use Role::*;
@@ -17,6 +18,173 @@ fn available(source: &Assessment) -> &IntelligenceReport {
         panic!("expected a producer report, got {source:?}");
     };
     report
+}
+
+#[test]
+fn guided_review_moves_only_the_selected_duplicate_and_keeps_its_citations() {
+    let mut d = discovery();
+    let mut second = d.opportunities[0].clone();
+    d.opportunities[0].issue.labels = vec!["duplicate".into()];
+    second.issue.labels = vec!["resolved".into()];
+    second.structural_evidence_truncated = true;
+    second.matches.remove(0);
+    d.opportunities.push(second);
+
+    let mut entries: Vec<_> = GuidedOpportunity::displayed(&d, 10).collect();
+    assert!(entries.iter().all(|e| e.review.is_none()));
+    let selected = &d.opportunities[1];
+    assert!(std::ptr::eq(entries[1].member(), selected));
+    let original = entries[1].assessment().unwrap();
+    let findings = original.findings().as_ptr();
+    let recommendations = original.recommendations().as_ptr();
+    let review = entries[1].review();
+    assert!(std::ptr::eq(review.coverage(), d.coverage.as_ref()));
+    assert_eq!(review.plan().labels, selected.issue.labels);
+    assert_eq!(review.plan().locations.len(), 1);
+    assert_eq!(review.plan().locations[0].file, selected.matches[0].file);
+    let input = review.input.as_ref().unwrap();
+    assert!(input.review.as_ref().unwrap().discovery_truncated);
+    assert!(
+        review
+            .base()
+            .unwrap()
+            .limitations()
+            .contains(&Uncertainty::DiscoveryEvidenceTruncated)
+    );
+    assert_eq!(
+        available(&pair(input).opportunity).findings().as_ptr(),
+        findings
+    );
+    review
+        .with_advisory(|view| {
+            let source = available(view.source(Opportunity));
+            assert_eq!(source.recommendations().as_ptr(), recommendations);
+            let (check, citations) = view.primary().unwrap();
+            assert_eq!(check.action, ReviewAction::VerifyReportedFix);
+            assert_eq!(citations.len(), 1);
+            let c = &citations[0];
+            assert_eq!(c.role, advisory::Source::Pair(Opportunity));
+            assert!(std::ptr::eq(c.finding, &source.findings()[c.ordinal - 1]));
+            assert_eq!(c.finding.id.subject, "resolved");
+        })
+        .unwrap();
+    assert!(entries[0].review.is_none());
+    assert_eq!(
+        entries[1].assessment().unwrap().findings().as_ptr(),
+        findings
+    );
+
+    let standalone = PlanReview::generate(&d, selected.issue.number).unwrap();
+    assert_eq!(standalone.plan().labels, d.opportunities[0].issue.labels);
+    assert_eq!(
+        standalone.plan(),
+        &plan_discovered_issue(&d, selected.issue.number).unwrap()
+    );
+}
+
+#[test]
+fn equal_issue_metadata_and_finding_ids_do_not_merge_guided_evidence() {
+    let mut d = discovery();
+    let mut other = d.opportunities[0].clone();
+    other
+        .structural_evidence
+        .retain(|e| e.file.as_deref() != Some("src/other.rs"));
+    d.opportunities.push(other);
+    let mut entries = GuidedOpportunity::displayed(&d, 2);
+    let mut first = entries.next().unwrap();
+    let mut second = entries.next().unwrap();
+    let a = first.review().input.as_ref().unwrap();
+    let b = second.review().input.as_ref().unwrap();
+    assert_eq!(a.binding.subject, b.binding.subject);
+    let candidate = |input: &PlanInput| {
+        available(&pair(input).opportunity)
+            .findings()
+            .iter()
+            .find(|f| f.id.claim == Claim::CandidateRelevance)
+            .unwrap()
+            .clone()
+    };
+    let (left, right) = (candidate(a), candidate(b));
+    assert_eq!(left.id, right.id);
+    assert_ne!(left.evidence, right.evidence);
+    assert_ne!(a.plan.change_justifications, b.plan.change_justifications);
+    // Both members have the same legacy matches. Only the first retained this declaration.
+    assert_eq!(a.plan.locations, b.plan.locations);
+    let mentions_other_declaration = |input: &PlanInput| {
+        input.plan.steps.iter().any(|step| {
+            step.contains("src/other.rs") && step.contains("issue names this identifier")
+        })
+    };
+    assert!(mentions_other_declaration(a));
+    assert!(!mentions_other_declaration(b));
+    let other_declaration = d.opportunities[0]
+        .structural_evidence
+        .iter()
+        .filter(|e| e.file.as_deref() == Some("src/other.rs"))
+        .find_map(|e| e.declaration_id.as_ref())
+        .unwrap();
+    let row = a
+        .plan
+        .change_justifications
+        .iter()
+        .find(|row| row.declaration_id.as_ref() == Some(&other_declaration.0))
+        .unwrap();
+    assert_eq!(row.path.as_deref(), Some("src/other.rs"));
+    assert!(row.evidence.contains(&ChangeEvidence::IssueReference {
+        reference: IssueReferenceKind::ExactIdentifier,
+        detail: "refresh_cache".into(),
+    }));
+    assert!(
+        !b.plan
+            .change_justifications
+            .iter()
+            .any(|other| other.declaration_id == row.declaration_id)
+    );
+    assert_eq!(
+        assemble([(Opportunity, a), (BasePlan, b)]),
+        Err(IncompatibleContributionContext)
+    );
+    let detached = d.opportunities[1].clone();
+    assert!(PlanInput::bind_member(&d, &detached, b.plan.clone()).is_err());
+}
+
+#[test]
+fn guided_unavailable_assessment_survives_binding_without_retry() {
+    let mut d = discovery();
+    let file = d
+        .analysis
+        .repository
+        .inventory
+        .files
+        .iter_mut()
+        .find(|f| f.path == "src/lib.rs")
+        .unwrap();
+    file.language = LanguageDetection::Ambiguous(vec![LanguageId::Rust; LanguageId::ALL.len() + 1]);
+    let before = opportunity::EVALUATIONS.get();
+    let mut entry = GuidedOpportunity::displayed(&d, 1).next().unwrap();
+    let reason = entry.assessment().unwrap_err();
+    let review = entry.review();
+    assert_eq!(
+        pair(review.input.as_ref().unwrap()).opportunity,
+        Assessment::Unavailable(reason)
+    );
+    assert!(review.base().is_some());
+    assert_eq!(entry.assessment(), Err(reason));
+    assert_eq!(opportunity::EVALUATIONS.get() - before, 1);
+}
+
+#[test]
+fn guided_binding_failure_retains_both_the_plan_and_discover_evidence() {
+    let mut d = discovery();
+    d.opportunities[0].issue.title.clear();
+    let mut entry = GuidedOpportunity::displayed(&d, 1).next().unwrap();
+    let original = entry.assessment().unwrap().findings().as_ptr();
+    let review = entry.review();
+    assert!(review.input.is_err());
+    assert!(review.with_advisory(|_| ()).is_none());
+    let plan = std::ptr::from_ref(review.plan());
+    assert!(std::ptr::eq(plan, entry.review().plan()));
+    assert_eq!(entry.assessment().unwrap().findings().as_ptr(), original);
 }
 
 #[test]

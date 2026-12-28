@@ -1289,7 +1289,7 @@ fn shorten(value: &str, max_chars: usize) -> String {
     value
 }
 
-fn redact_sensitive_text(value: &str) -> String {
+pub(crate) fn redact_sensitive_text(value: &str) -> String {
     let mut private_key = false;
     let mut sensitive_block_indent = None;
     let mut output = String::with_capacity(value.len());

@@ -204,6 +204,13 @@ impl PatchValidator {
         })
     }
 
+    pub(crate) fn inspect_source(&self, path: &str) -> Result<String, PatchValidationError> {
+        self.revalidate_workspace()?;
+        let (parent, leaf, display) = self.open_patch_parent(path)?;
+        let (text, _) = read_existing_text_with_identity(&parent, &leaf, &display)?;
+        Ok(text)
+    }
+
     pub(crate) fn open_patch_parent(
         &self,
         path: &str,

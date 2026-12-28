@@ -148,6 +148,18 @@ One [analysis pass](../src/intelligence/plan/assembly/chain/synthesis/bounds.rs)
 
 Pair coverage, omissions by relationship class and producer limitations are independent. An unexamined comparison that could change the selected answer requires abstention unless a selected conflict is already established. Retention pressure alone leaves the outcome unchanged. All original sources remain accessible. See [9C.3 synthesis](MILESTONE_9C.md#bounded-synthesis) for the exact rules. CLI presentation consumes this result without affecting authorization.
 
+### Guided Discover explanations
+
+[Guided Discover](../src/cli/discover.rs) keeps the first ten ranked opportunities paired with their own assessment results. The advisory formatter retains the status and the selected recommendation's index by identity in that immutable report. [Explain](../src/cli/discover/explanation.rs) borrows the same entry and renders selected findings first with their original one-based Opportunity/F numbers. These numbers are local to each report. Navigation performs no further evaluation, selection or acquisition.
+
+Ranking factors and legacy match reasons come from discovery. Structural context is supplemental. Observations, inferred leads, uncertainty and investigation advice come from the original assessment. Competing observations remain open. Discover performs no cross-stage contradiction analysis. Collection limits, missing evidence, assessment failure and display omissions have separate messages. The explicit command retains its existing output.
+
+### Guided planning continuity
+
+Discovery captures coverage from the same structural index used for matching. Each guided entry borrows the original discovery report and retains its member position, assessment and Discover decision. The internal [guided review](../src/intelligence/plan/assembly.rs) builds a plan only on first request. It uses the selected member even when issue numbers repeat. Standalone commands retain their first-match lookup.
+
+The [planner](../src/planning.rs) uses retained analysis and reads local documentation and checks manifests during generation. The review shares the original coverage snapshot. Successful binding moves the original opportunity assessment into the generated input alongside the new Base Plan assessment. If binding fails, the entry keeps the assessment for Explain and caches the ordinary plan. Repeated access reuses the review in either case. This internal transition adds no menu action.
+
 ### 9D — Advisory CLI integration
 
 The [advisory formatter](../src/cli/advisory.rs) presents one outcome and at most one primary check. Discover shares one Opportunity evaluation per displayed issue with the detailed renderer. Plan and Prepare borrow the original assessments through the [scoped adapter](../src/intelligence/plan/assembly/chain/synthesis/advisory.rs). Prepare releases those borrows before workspace confirmation.

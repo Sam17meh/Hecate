@@ -315,7 +315,26 @@ fn collect_command(
             }
         }
         MenuAction::Contribute => {
-            let repository = match required_value(input, output, "Public GitHub repository")? {
+            let repository = match required_value(
+                input,
+                output,
+                "Public GitHub repository or type resume for a prepared workspace",
+            )? {
+                PromptResult::Value(value) if value.eq_ignore_ascii_case("resume") => {
+                    return Ok(
+                        match required_value(
+                            input,
+                            output,
+                            "Issue workspace containing .hecate and repository",
+                        )? {
+                            PromptResult::Value(path) => CollectedCommand::Ready(Command::Resume {
+                                workspace: path.into(),
+                            }),
+                            PromptResult::Cancelled => CollectedCommand::Cancelled,
+                            PromptResult::EndOfInput => CollectedCommand::EndOfInput,
+                        },
+                    );
+                }
                 PromptResult::Value(value) => value,
                 PromptResult::Cancelled => return Ok(CollectedCommand::Cancelled),
                 PromptResult::EndOfInput => return Ok(CollectedCommand::EndOfInput),
@@ -331,7 +350,11 @@ fn collect_command(
                 PromptResult::EndOfInput => return Ok(CollectedCommand::EndOfInput),
             };
             let proposal = if source == ProposalSource::File {
-                let path = match required_value(input, output, "Proposal JSON file path")? {
+                let path = match required_value(
+                    input,
+                    output,
+                    "Proposal JSON file path (regular file, not a folder)",
+                )? {
                     PromptResult::Value(value) => value,
                     PromptResult::Cancelled => return Ok(CollectedCommand::Cancelled),
                     PromptResult::EndOfInput => return Ok(CollectedCommand::EndOfInput),
@@ -633,6 +656,13 @@ mod tests {
     #[test]
     fn collects_both_contribution_sources_and_keeps_optional_workspace_default() {
         let mut output = Vec::new();
+        let mut resume = Cursor::new(b"resume\nworkspaces/issue 7\n");
+        assert_eq!(
+            collect_command(MenuAction::Contribute, &mut resume, &mut output).unwrap(),
+            CollectedCommand::Ready(Command::Resume {
+                workspace: "workspaces/issue 7".into()
+            })
+        );
         let mut file_input = Cursor::new(b"owner/repo\n7\nf\nproposal.json\n\n".to_vec());
         assert_eq!(
             collect_command(MenuAction::Contribute, &mut file_input, &mut output).unwrap(),

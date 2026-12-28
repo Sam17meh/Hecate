@@ -9,7 +9,7 @@ use crate::application::patch_review::ValidatedReview;
 use crate::intelligence::plan::intent::BoundChangeIntent;
 use crate::terminal::escape::single_line;
 use crate::workspace::WorkspaceResult;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,19 +45,19 @@ where
     create().map(Some)
 }
 
-fn read_bounded_line(input: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded_line(input: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, String> {
     let mut response = Vec::new();
     loop {
         let available = input
             .fill_buf()
-            .map_err(|_| "Could not read workspace confirmation".to_string())?;
+            .map_err(|_| "Could not read terminal input".to_string())?;
         if available.is_empty() {
             return Ok(response);
         }
         let newline = available.iter().position(|byte| *byte == b'\n');
         let count = newline.map_or(available.len(), |index| index + 1);
         if response.len().saturating_add(count) > limit {
-            return Err("Workspace confirmation exceeded the input limit".into());
+            return Err("Terminal response exceeded the input limit".into());
         }
         response.extend_from_slice(&available[..count]);
         input.consume(count);
@@ -69,12 +69,21 @@ fn read_bounded_line(input: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, 
 
 pub(crate) fn load_proposal(path: &Path) -> Result<PatchProposal, String> {
     let path_metadata = fs::symlink_metadata(path)
-        .map_err(|_| "Could not inspect the patch proposal path".to_string())?;
+        .map_err(|_| "Could not inspect the patch proposal path. Check the JSON filename and read permissions.".to_string())?;
     if !path_metadata.is_file() {
-        return Err("Patch proposal input must be a regular, non-symlink file".into());
+        return Err("Select a regular, non-symlink proposal JSON file, not a release folder or workspace directory.".into());
     }
-    let mut file =
-        File::open(path).map_err(|_| "Could not open the patch proposal file".to_string())?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())
+        .map_err(|_| "Cannot open proposal directory")?;
+    let mut file = crate::workspace::open_file_child_nofollow(
+        &dir,
+        path.file_name().ok_or("Missing proposal filename")?,
+    )
+    .map_err(|_| "Cannot safely open proposal. Check permissions and avoid links.")?;
     let metadata = file
         .metadata()
         .map_err(|_| "Could not inspect the patch proposal file".to_string())?;
@@ -102,7 +111,7 @@ pub(crate) fn load_proposal(path: &Path) -> Result<PatchProposal, String> {
 
     let proposal: PatchProposal = serde_json::from_slice(&bytes).map_err(|error| {
         format!(
-            "Malformed patch proposal JSON at line {}, column {}",
+            "Malformed patch proposal JSON at line {}, column {}. Use schema v1 with replace or create operations.",
             error.line(),
             error.column()
         )
@@ -122,6 +131,114 @@ pub(crate) fn new_cli_session_id() -> Result<String, String> {
         .map_err(|_| "System clock is earlier than the Unix epoch".to_string())?
         .as_nanos();
     Ok(format!("cli-{}-{timestamp}", std::process::id()))
+}
+
+pub(crate) fn review_contribution(
+    workspace: &WorkspaceResult,
+    plan: &crate::planning::ContributionPlan,
+    context: &ContributionContext,
+    proposal: &PatchProposal,
+    session: &str,
+    receipt: &str,
+    approve: impl FnOnce(ValidatedPatch, &PatchValidator, &str) -> Result<ApprovedPatch, ApprovalError>,
+) -> Result<(), String> {
+    workspace.check_plan(plan)?;
+    let mut diff = String::new();
+    let report = validate_approve_apply(
+        workspace,
+        context,
+        proposal,
+        session,
+        None,
+        &mut std::io::stdout(),
+        |patch, validator, id| {
+            for change in patch.changes() {
+                let path = change.path();
+                if !plan.locations.iter().any(|l| l.file == path)
+                    && !plan
+                        .change_justifications
+                        .iter()
+                        .any(|c| c.path.as_deref() == Some(path))
+                {
+                    return Err(ApprovalError::Precondition(format!(
+                        "Outside the reviewed plan: {}. Restrict the proposal to recorded paths.",
+                        single_line(path)
+                    )));
+                }
+            }
+            println!(
+                "Paths validated inside this checkout and listed in the plan. Check intent and behavior yourself. File matches alone do not authorize edits. No tests ran."
+            );
+            workspace
+                .check_clean(receipt)
+                .map_err(ApprovalError::Precondition)?;
+            let approved = approve(patch, validator, id)?;
+            workspace
+                .check_clean(receipt)
+                .map_err(ApprovalError::Precondition)?;
+            Ok(approved)
+        },
+        |approved| {
+            diff = approved.patch().summary().preview.clone();
+            crate::agent::patch_application::apply_approved_patch(approved)
+        },
+    )?;
+    let changes = workspace.changes(receipt);
+    if let Ok(lines) = &changes {
+        println!("Git status (excluding ignored files):");
+        if lines.is_empty() {
+            println!("  Clean");
+        }
+        for line in lines.iter().take(40) {
+            println!("  {}", single_line(line));
+        }
+        if lines.len() > 40 {
+            println!("  {} more entries", lines.len() - 40);
+        }
+    } else {
+        println!("Git status verification incomplete. Inspect the checkout and branch manually.");
+    }
+    if report.status != ApplicationStatus::AppliedAndVerified {
+        return report_application(&report);
+    }
+    let validator=PatchValidator::new(workspace,context).map_err(|_|"Files were written but workspace identity could not be reverified. Inspect the checkout.")?;
+    for op in &report.operations {
+        use sha2::{Digest, Sha256};
+        let content = validator.inspect_source(&op.path).map_err(|_| {
+            format!(
+                "Cannot verify written file {}. Inspect it manually.",
+                single_line(&op.path)
+            )
+        })?;
+        if format!("{:x}", Sha256::digest(content.as_bytes())) != op.expected_sha256 {
+            return Err(format!(
+                "{} differs from the approved result. Inspect the workspace before continuing.",
+                single_line(&op.path)
+            ));
+        }
+    }
+    println!("Verified file diff against pre-application contents:\n{diff}");
+    let changes = changes
+        .map_err(|e| format!("Files were written. Workspace verification incomplete: {e}"))?;
+    if changes.len() != report.operations.len()
+        || !report.operations.iter().all(|op| {
+            let prefix = if op.original_sha256.is_some() {
+                " M "
+            } else {
+                "?? "
+            };
+            op.actual_sha256.as_ref() == Some(&op.expected_sha256)
+                && changes
+                    .iter()
+                    .any(|s| s.strip_prefix(prefix) == Some(&op.path))
+        })
+    {
+        print!("{}", render_application_report(&report)?);
+        return Err("Workspace check incomplete. Unexpected or missing Git changes after writing. Inspect all files before continuing.".into());
+    }
+    report_application(&report)?;
+    println!("No other changes reported by Git.");
+    Ok(())
 }
 
 /// Keep the order of trust transitions explicit and testable. The callbacks are narrow seams for
@@ -274,7 +391,7 @@ mod tests {
     use crate::workspace::{create_workspace_from_source_for_tests, preview_workspace_for_tests};
     use sha2::{Digest, Sha256};
     use std::cell::Cell;
-    use std::fs;
+    use std::fs::{self, File};
     use std::io::Cursor;
     use std::path::PathBuf;
     use std::process::Command;
@@ -336,7 +453,17 @@ mod tests {
                 comments: 0,
                 expected_outcome: "Updated behavior".into(),
                 interpretation: "A possible issue".into(),
-                locations: vec![],
+                locations: ["src/lib.rs", "src/new.rs"]
+                    .into_iter()
+                    .map(|file| crate::planning::PlannedLocation {
+                        file: file.into(),
+                        symbol: None,
+                        line: None,
+                        evidence: vec!["fixture".into()],
+                        relationships: vec![],
+                        test_gaps: vec![],
+                    })
+                    .collect(),
                 documents: vec![],
                 steps: vec!["Update behavior".into()],
                 test_recommendations: vec![],
@@ -409,6 +536,191 @@ mod tests {
 
     fn digest(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn resume_rejects_foreign_receipts_and_substituted_metadata_before_git() {
+        let fixture = Fixture::new();
+        let ws = &fixture.prepared;
+        let receipt = ws.receipt().unwrap();
+        assert!(WorkspaceResult::resume(&ws.path, &"0".repeat(64)).is_err());
+        assert!(WorkspaceResult::resume(&ws.checkout_path, &receipt).is_err());
+        for file in [
+            &ws.plan_path,
+            &ws.path.join(".hecate/workspace-v1.json"),
+            &ws.checkout_path.join(".git/config"),
+        ] {
+            let bytes = fs::read(file).unwrap();
+            let mut changed = bytes.clone();
+            changed.push(b' ');
+            fs::write(file, changed).unwrap();
+            assert!(
+                WorkspaceResult::resume(&ws.path, &receipt)
+                    .unwrap_err()
+                    .contains("mismatch")
+            );
+            fs::write(file, bytes).unwrap();
+        }
+        fs::write(ws.checkout_path.join("unrelated"), "keep").unwrap();
+        assert!(
+            WorkspaceResult::resume(&ws.path, &receipt)
+                .unwrap_err()
+                .contains("existing changes")
+        );
+    }
+
+    #[test]
+    fn resumed_file_proposal_uses_original_plan_and_verifies_result() {
+        let fixture = Fixture::new();
+        let receipt = fixture.prepared.receipt().unwrap();
+        let (ws, plan) = WorkspaceResult::resume(&fixture.prepared.path, &receipt).unwrap();
+        assert_eq!(
+            plan,
+            crate::workspace::load_plan(&fixture.prepared.plan_path).unwrap()
+        );
+        assert_eq!(ws.commit, fixture.prepared.commit);
+        assert_eq!(ws.branch, fixture.prepared.branch);
+        assert!(ws.patch_input().is_none());
+        let mut detached = plan.clone();
+        detached.issue_title.push_str(" other");
+        assert!(ws.check_plan(&detached).is_err());
+        let validator = PatchValidator::new(&ws, &fixture.context).unwrap();
+        assert_eq!(validator.inspect_source("src/lib.rs").unwrap(), "before\n");
+        for path in ["../src/lib.rs", ".git/config", ".env"] {
+            assert!(validator.inspect_source(path).is_err());
+        }
+        let file = fixture.root.join("proposal.json");
+        fs::write(&file, serde_json::to_vec(&fixture.proposal()).unwrap()).unwrap();
+        review_contribution(
+            &ws,
+            &plan,
+            &fixture.context,
+            &load_proposal(&file).unwrap(),
+            "resume-test",
+            &receipt,
+            |patch, validator, session| {
+                let hash = patch.patch_sha256().to_string();
+                let mut output = Vec::new();
+                let result = approve_with_io(
+                    patch,
+                    validator,
+                    session,
+                    true,
+                    true,
+                    Cursor::new(format!("approve {hash}\n")),
+                    &mut output,
+                );
+                let review = String::from_utf8(output).unwrap();
+                assert!(
+                    review.contains(&hash)
+                        && review.contains("+after")
+                        && review.contains("+new file")
+                );
+                result
+            },
+        )
+        .unwrap();
+        assert_eq!(validator.inspect_source("src/lib.rs").unwrap(), "after\n");
+        assert_eq!(ws.changes(&receipt).unwrap().len(), 2);
+        assert!(WorkspaceResult::resume(&ws.path, &receipt).is_err());
+    }
+
+    #[test]
+    fn resumed_review_refuses_extra_paths_rejection_and_change_during_confirmation() {
+        let f = Fixture::new();
+        let receipt = f.prepared.receipt().unwrap();
+        let (ws, plan) = WorkspaceResult::resume(&f.prepared.path, &receipt).unwrap();
+        let mut proposal = f.proposal();
+        proposal.files[1].path = "src/unrelated.rs".into();
+        assert!(
+            review_contribution(
+                &ws,
+                &plan,
+                &f.context,
+                &proposal,
+                "scope",
+                &receipt,
+                |_, _, _| panic!("approval reached")
+            )
+            .unwrap_err()
+            .contains("Outside the reviewed plan")
+        );
+        for answer in ["reject\n", "", "approve wrong\n", "valid"] {
+            let result = review_contribution(
+                &ws,
+                &plan,
+                &f.context,
+                &f.proposal(),
+                "resume-test",
+                &receipt,
+                |patch, validator, session| {
+                    let response = if answer == "valid" {
+                        format!("approve {}\n", patch.patch_sha256())
+                    } else {
+                        answer.into()
+                    };
+                    let approved = approve_with_io(
+                        patch,
+                        validator,
+                        session,
+                        true,
+                        true,
+                        Cursor::new(response),
+                        &mut Vec::new(),
+                    );
+                    if answer == "valid" {
+                        assert!(approved.is_ok());
+                        fs::write(ws.checkout_path.join("other"), "independent work").unwrap();
+                    }
+                    approved
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(
+                fs::read(ws.checkout_path.join("src/lib.rs")).unwrap(),
+                b"before\n"
+            );
+            assert!(!ws.checkout_path.join("src/new.rs").exists());
+        }
+    }
+
+    #[test]
+    fn resume_requires_original_branch_and_empty_disabled_hooks() {
+        let f = Fixture::new();
+        let ws = &f.prepared;
+        let receipt = ws.receipt().unwrap();
+        let status = Command::new("git")
+            .current_dir(&ws.checkout_path)
+            .args(["switch", "-c", "alternate"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(
+            WorkspaceResult::resume(&ws.path, &receipt)
+                .unwrap_err()
+                .contains("branch")
+        );
+        fs::write(ws.path.join(".hecate/hooks-disabled/test"), "unexpected").unwrap();
+        assert!(
+            WorkspaceResult::resume(&ws.path, &receipt)
+                .unwrap_err()
+                .contains("hooks")
+        );
+    }
+
+    #[test]
+    fn proposal_file_must_be_regular_and_unlinked() {
+        let fixture = Fixture::new();
+        assert!(load_proposal(&fixture.root).unwrap_err().contains("folder"));
+        assert!(load_proposal(&fixture.root.join("missing")).is_err());
+        let link = fixture.root.join("linked.json");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&fixture.prepared.plan_path, &link).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&fixture.prepared.plan_path, &link).is_err() {
+            return;
+        }
+        assert!(load_proposal(&link).unwrap_err().contains("non-symlink"));
     }
 
     #[test]

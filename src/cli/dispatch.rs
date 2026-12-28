@@ -7,6 +7,7 @@ pub(crate) fn dispatch(command: Command) -> Result<(), String> {
 
 fn dispatch_with(command: Command, executor: &mut impl CommandExecutor) -> Result<(), String> {
     match command {
+        Command::Resume { workspace } => executor.resume(workspace),
         Command::Inspect { repository } => executor.inspect(repository),
         Command::Discover { repository } => executor.discover(repository),
         Command::Plan {
@@ -29,6 +30,7 @@ fn dispatch_with(command: Command, executor: &mut impl CommandExecutor) -> Resul
 }
 
 trait CommandExecutor {
+    fn resume(&mut self, workspace: PathBuf) -> Result<(), String>;
     fn inspect(&mut self, repository: String) -> Result<(), String>;
     fn discover(&mut self, repository: String) -> Result<(), String>;
     fn plan(&mut self, repository: String, issue_number: u64) -> Result<(), String>;
@@ -60,6 +62,9 @@ pub(super) fn fetch_discovery(
 }
 
 impl CommandExecutor for CliExecutor {
+    fn resume(&mut self, workspace: PathBuf) -> Result<(), String> {
+        super::resume(&workspace).map_err(|error| crate::contribution_cli::safe_cli_error(&error))
+    }
     fn inspect(&mut self, repository: String) -> Result<(), String> {
         if Path::new(&repository).is_dir() {
             crate::application::analyze_local_repository(Path::new(&repository))
@@ -118,6 +123,7 @@ mod tests {
 
     #[derive(Debug, PartialEq)]
     enum Invocation {
+        Resume(PathBuf),
         Inspect(String),
         Discover(String),
         Plan(String, u64),
@@ -129,6 +135,10 @@ mod tests {
     struct RecordingExecutor(Vec<Invocation>);
 
     impl CommandExecutor for RecordingExecutor {
+        fn resume(&mut self, workspace: PathBuf) -> Result<(), String> {
+            self.0.push(Invocation::Resume(workspace));
+            Ok(())
+        }
         fn inspect(&mut self, repository: String) -> Result<(), String> {
             self.0.push(Invocation::Inspect(repository));
             Ok(())
@@ -180,6 +190,9 @@ mod tests {
         let workspace = PathBuf::from("workspace root");
         let proposal = PathBuf::from("proposal.json");
         let commands = [
+            Command::Resume {
+                workspace: workspace.clone(),
+            },
             Command::Inspect {
                 repository: "local repo".into(),
             },
@@ -218,6 +231,7 @@ mod tests {
         assert_eq!(
             executor.0,
             vec![
+                Invocation::Resume(workspace.clone()),
                 Invocation::Inspect("local repo".into()),
                 Invocation::Discover("owner/repo".into()),
                 Invocation::Plan("owner/repo".into(), 17),
@@ -238,6 +252,9 @@ mod tests {
     fn dispatcher_returns_executor_errors_unchanged() {
         struct FailingExecutor;
         impl CommandExecutor for FailingExecutor {
+            fn resume(&mut self, _: PathBuf) -> Result<(), String> {
+                unreachable!()
+            }
             fn inspect(&mut self, _: String) -> Result<(), String> {
                 Err("execution failed".into())
             }

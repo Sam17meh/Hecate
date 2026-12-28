@@ -70,7 +70,7 @@ fn escaped_character(character: char, layout: Layout, escape_rtl_scripts: bool) 
     }
 }
 
-fn is_bidi_or_invisible_control(character: char) -> bool {
+pub(crate) fn is_bidi_or_invisible_control(character: char) -> bool {
     matches!(
         character as u32,
         0x061c

@@ -1,7 +1,7 @@
 //! Same-generation Opportunity and Base Plan sources. No detached reports enter assembly.
 use super::*;
-use crate::analysis::evidence_reporting::{EvidenceCoverageSummary, build_evidence_coverage};
-use crate::planning::plan_with_opportunity;
+use crate::analysis::evidence_reporting::EvidenceCoverageSummary;
+use crate::planning::{opportunity_index, plan_for_member};
 pub(crate) use chain::advisory;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,11 +18,73 @@ pub(crate) enum Assessment {
 }
 
 impl Assessment {
+    fn opportunity(discovery: &DiscoveryReport, member: &ContributionOpportunity) -> Self {
+        Self::requested(opportunity::evaluate(
+            &discovery.github_repository,
+            member,
+            &discovery.analysis.repository.inventory,
+            &discovery.coverage,
+        ))
+    }
+
     fn requested(result: Result<IntelligenceReport, &'static str>) -> Self {
         match result {
             Ok(report) => Self::Available(report),
             Err(reason) => Self::Unavailable(reason),
         }
+    }
+}
+
+/// The immutable borrow keeps the selected position and its evidence together.
+/// Only this producer can supply the assessment to a guided review.
+pub(crate) struct GuidedOpportunity<'a> {
+    discovery: &'a DiscoveryReport,
+    index: usize,
+    pending: Assessment,
+    review: Option<Box<PlanReview>>,
+}
+
+impl<'a> GuidedOpportunity<'a> {
+    pub(crate) fn displayed(
+        discovery: &'a DiscoveryReport,
+        limit: usize,
+    ) -> impl Iterator<Item = Self> {
+        discovery
+            .opportunities
+            .iter()
+            .take(limit)
+            .enumerate()
+            .map(move |(index, member)| Self {
+                discovery,
+                index,
+                pending: Assessment::opportunity(discovery, member),
+                review: None,
+            })
+    }
+
+    pub(crate) fn member(&self) -> &'a ContributionOpportunity {
+        &self.discovery.opportunities[self.index]
+    }
+
+    pub(crate) fn assessment(&self) -> Result<&IntelligenceReport, &'static str> {
+        let source = self
+            .review
+            .as_ref()
+            .and_then(|review| review.input.as_ref().ok())
+            .and_then(|input| input.assessments.as_ref())
+            .map_or(&self.pending, |pair| &pair.opportunity);
+        match source {
+            Assessment::Available(report) => Ok(report),
+            Assessment::Unavailable(reason) => Err(reason),
+            Assessment::NotRequested => unreachable!("guided discovery always requests assessment"),
+        }
+    }
+
+    pub(crate) fn review(&mut self) -> &PlanReview {
+        if self.review.is_none() {
+            self.review = Some(Box::new(PlanReview::bind(self, false)));
+        }
+        self.review.as_deref().unwrap()
     }
 }
 
@@ -48,7 +110,7 @@ impl PlanInput {
 /// plan available, without a second pass through discovery or planning.
 pub(crate) struct PlanReview {
     input: Result<PlanInput, (ContributionPlan, String)>,
-    coverage: EvidenceCoverageSummary,
+    coverage: Arc<EvidenceCoverageSummary>,
 }
 
 impl PlanReview {
@@ -61,35 +123,42 @@ impl PlanReview {
         issue_number: u64,
         request_opportunity: bool,
     ) -> Result<Self, String> {
-        let (plan, selected) = plan_with_opportunity(discovery, issue_number)?;
-        let coverage = build_evidence_coverage(&discovery.analysis.structural_index());
-        let mut input = match PlanInput::from_generated(discovery, plan.clone()) {
+        let mut selection = GuidedOpportunity {
+            discovery,
+            index: opportunity_index(discovery, issue_number)?,
+            pending: Assessment::NotRequested,
+            review: None,
+        };
+        Ok(Self::bind(&mut selection, request_opportunity))
+    }
+
+    fn bind(selection: &mut GuidedOpportunity<'_>, evaluate_opportunity: bool) -> Self {
+        let discovery = selection.discovery;
+        let (plan, selected) = plan_for_member(discovery, selection.index);
+        let coverage = Arc::clone(&discovery.coverage);
+        let mut input = match PlanInput::bind_member(discovery, selected, plan.clone()) {
             Ok(input) => input,
             Err(error) => {
-                return Ok(Self {
+                return Self {
                     input: Err((plan, error)),
                     coverage,
-                });
+                };
             }
         };
-        let opportunity = if request_opportunity {
-            Assessment::requested(opportunity::evaluate(
-                &discovery.github_repository,
-                selected,
-                &discovery.analysis.repository.inventory,
-                &coverage,
-            ))
+        // Move only after binding succeeds. Failed binding still leaves Explain usable.
+        let opportunity = if evaluate_opportunity {
+            Assessment::opportunity(discovery, selected)
         } else {
-            Assessment::NotRequested
+            std::mem::replace(&mut selection.pending, Assessment::NotRequested)
         };
         input.assessments = Some(Box::new(Assessments {
             opportunity,
             base_plan: Assessment::requested(evaluate(&input)),
         }));
-        Ok(Self {
+        Self {
             input: Ok(input),
             coverage,
-        })
+        }
     }
 
     pub(crate) fn plan(&self) -> &ContributionPlan {

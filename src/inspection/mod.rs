@@ -406,29 +406,44 @@ fn role_for(path: &Path, language: &LanguageDetection) -> (FileRole, Vec<Detecti
     {
         return (FileRole::Header, evidence);
     }
-    let in_test_dir = path.components().any(|c| {
-        ["test", "tests", "__tests__"]
-            .iter()
-            .any(|n| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(n))
-    });
-    let test_name = lower.starts_with("test_")
-        || lower.ends_with("_test.rs")
-        || lower.ends_with("_test.go")
-        || lower.contains(".test.")
-        || lower.contains(".spec.");
     let is_language_file = matches!(
         language,
         LanguageDetection::Detected(_)
             | LanguageDetection::Ambiguous(_)
             | LanguageDetection::Unverified(_)
     );
-    if is_language_file && (in_test_dir || test_name) {
+    if is_language_file && has_test_path_hint(path, &lower) {
         (FileRole::Test, evidence)
     } else if is_language_file {
         (FileRole::Source, evidence)
     } else {
         (FileRole::Unknown, evidence)
     }
+}
+
+impl FileInventoryRecord {
+    pub(crate) fn has_relative_test_hint(&self) -> bool {
+        // An ancestor of the checkout may itself be named "tests".
+        let path = Path::new(&self.path);
+        self.role == FileRole::Test
+            && self.exclusion.is_none()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| has_test_path_hint(path, &name.to_ascii_lowercase()))
+    }
+}
+
+fn has_test_path_hint(path: &Path, lower_name: &str) -> bool {
+    path.components().any(|c| {
+        ["test", "tests", "__tests__"]
+            .iter()
+            .any(|n| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(n))
+    }) || lower_name.starts_with("test_")
+        || lower_name.ends_with("_test.rs")
+        || lower_name.ends_with("_test.go")
+        || lower_name.contains(".test.")
+        || lower_name.contains(".spec.")
 }
 
 fn read_sample(path: &Path, limit: usize, budget: &mut usize) -> Option<Vec<u8>> {

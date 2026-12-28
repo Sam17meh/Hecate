@@ -1,24 +1,29 @@
 //! Guided Discover is confined to the interactive home menu.
+mod explanation;
+
 use super::{
     DISPLAYED_OPPORTUNITY_LIMIT, advisory, bounded_report_text, detail_field,
     evidence_coverage_lines, render_opportunity_intelligence, structural_discovery_evidence_lines,
 };
-use crate::analysis::evidence_reporting::{EvidenceCoverageSummary, build_evidence_coverage};
+use crate::analysis::evidence_reporting::EvidenceCoverageSummary;
 use crate::application::DiscoveryReport;
-use crate::discovery::ContributionOpportunity;
-use crate::intelligence::{IntelligenceReport, opportunity};
+use crate::intelligence::plan::GuidedOpportunity;
 use crate::terminal::{escape::single_line, menu, presentation};
 use std::fmt::Write;
 
 struct Entry<'a> {
-    opportunity: &'a ContributionOpportunity,
-    assessment: Result<IntelligenceReport, &'static str>,
-    advisory: String,
+    selected: GuidedOpportunity<'a>,
+    advisory: advisory::DiscoverAdvisory,
 }
 
-impl Entry<'_> {
+impl<'a> Entry<'a> {
+    fn new(selected: GuidedOpportunity<'a>) -> Self {
+        let advisory = advisory::discover_advisory(selected.assessment());
+        Self { selected, advisory }
+    }
+
     fn summary(&self) -> String {
-        let op = self.opportunity;
+        let op = self.selected.member();
         let issue = &op.issue;
         let mut text = format!(
             "#{}  {}\n{}\n",
@@ -45,8 +50,9 @@ impl Entry<'_> {
         let _ = writeln!(
             text,
             "Ranking score {}/100 (heuristic, not a probability)\n\n{}",
-            op.ranking.score, self.advisory
+            op.ranking.score, self.advisory.text
         );
+        self.explain_rank(&mut text);
         if let Some(lead) = op.matches.first() {
             let _ = write!(text, "\nFirst heuristic lead: {}", detail_field(&lead.file));
             if let Some(line) = lead.line {
@@ -70,7 +76,7 @@ impl Entry<'_> {
         {
             let _ = write!(text, "\nFirst structural location: {}", detail_field(path));
         }
-        if let Ok(report) = &self.assessment {
+        if let Ok(report) = self.selected.assessment() {
             if !report.limitations().is_empty()
                 || report
                     .findings()
@@ -84,26 +90,21 @@ impl Entry<'_> {
     }
 
     fn evidence(&self) -> String {
-        let op = self.opportunity;
+        let op = self.selected.member();
         let mut text = format!("#{}  Ranking rationale\n", op.issue.number);
         for reason in &op.ranking.rationale {
             let _ = writeln!(text, "  {}", detail_field(reason));
         }
         text.push('\n');
-        match &self.assessment {
+        match self.selected.assessment() {
             Ok(report) => text.push_str(&render_opportunity_intelligence(report, true)),
             Err(_) => text.push_str("Opportunity assessment unavailable for this issue."),
         }
         text
     }
 
-    fn locations(&self) -> String {
-        let op = self.opportunity;
-        let mut text = format!("#{}  Legacy match leads (heuristic)\n", op.issue.number);
-        if op.matches.is_empty() {
-            text.push_str("  No location matched the issue text.\n");
-        }
-        for m in &op.matches {
+    fn write_matches(&self, text: &mut String) {
+        for m in &self.selected.member().matches {
             let _ = write!(text, "  {}", detail_field(&m.file));
             if let Some(line) = m.line {
                 let _ = write!(text, ":{line}");
@@ -116,6 +117,15 @@ impl Entry<'_> {
                 let _ = writeln!(text, "    {}", detail_field(reason));
             }
         }
+    }
+
+    fn locations(&self) -> String {
+        let op = self.selected.member();
+        let mut text = format!("#{}  Legacy match leads (heuristic)\n", op.issue.number);
+        if op.matches.is_empty() {
+            text.push_str("  No location matched the issue text.\n");
+        }
+        self.write_matches(&mut text);
         text.push_str("\nStructural context (adjacency alone does not establish relevance)\n");
         if op.structural_evidence.is_empty() {
             text.push_str("  No structural records retained.\n");
@@ -205,33 +215,16 @@ fn browse(
     report: &DiscoveryReport,
     mut select: impl FnMut(&str, &str, &[&str], usize) -> Result<Option<usize>, String>,
 ) -> Result<(), String> {
-    let coverage = build_evidence_coverage(&report.analysis.structural_index());
-    // Pair by original membership, never by issue number or a report-local finding ID.
-    let entries: Vec<_> = report
-        .opportunities
-        .iter()
-        .take(DISPLAYED_OPPORTUNITY_LIMIT)
-        .map(|op| {
-            let assessment = opportunity::evaluate(
-                &report.github_repository,
-                op,
-                &report.analysis.repository.inventory,
-                &coverage,
-            );
-            let advisory = advisory::discover(assessment.as_ref().map_err(|e| *e));
-            Entry {
-                opportunity: op,
-                assessment,
-                advisory,
-            }
-        })
+    let coverage = &report.coverage;
+    let mut entries: Vec<_> = GuidedOpportunity::displayed(report, DISPLAYED_OPPORTUNITY_LIMIT)
+        .map(Entry::new)
         .collect();
-    let intro = overview(report, &coverage, entries.len());
+    let intro = overview(report, coverage, entries.len());
     let labels: Vec<_> = entries
         .iter()
         .enumerate()
         .map(|(rank, entry)| {
-            let issue = &entry.opportunity.issue;
+            let issue = &entry.selected.member().issue;
             format!(
                 "{}. #{} {}",
                 rank + 1,
@@ -248,7 +241,7 @@ fn browse(
             return Ok(());
         };
         if index == entries.len() {
-            let details = evidence_coverage_lines(&coverage)
+            let details = evidence_coverage_lines(coverage)
                 .iter()
                 .map(|line| single_line(line))
                 .collect::<Vec<_>>()
@@ -261,7 +254,6 @@ fn browse(
         }
         current = index;
         loop {
-            let entry = &entries[current];
             let mut actions = vec!["Evidence", "Code locations"];
             if current + 1 < entries.len() {
                 actions.push("Next issue");
@@ -269,7 +261,8 @@ fn browse(
             if current > 0 {
                 actions.push("Previous issue");
             }
-            actions.push("Back to list");
+            actions.extend(["Explain", "Review plan and prepare", "Back to list"]);
+            let entry = &mut entries[current];
             let Some(action) = select("Opportunity", &entry.summary(), &actions, 0)? else {
                 break;
             };
@@ -279,6 +272,23 @@ fn browse(
                 }
                 "Code locations" => {
                     select("Code locations", &entry.locations(), &["Back to issue"], 0)?;
+                }
+                "Explain" => {
+                    select("Explain", &entry.explanation(), &["Back to issue"], 0)?;
+                }
+                "Review plan and prepare" => {
+                    let review = entry.selected.review();
+                    super::print_review_with_summary(review, advisory::prepare(review));
+                    if let Err(error) = super::prepare_reviewed_workspace(
+                        &report.github_repository,
+                        review.plan(),
+                        None,
+                        None,
+                        false,
+                        false,
+                    ) {
+                        presentation::error(&error);
+                    }
                 }
                 "Next issue" => current += 1,
                 "Previous issue" => current -= 1,
@@ -295,6 +305,8 @@ mod tests {
 
     fn rank(d: &mut DiscoveryReport) {
         let a = &d.analysis;
+        let index = a.structural_index();
+        d.coverage = crate::analysis::evidence_reporting::build_evidence_coverage(&index).into();
         d.opportunities = crate::discovery::discover_opportunities_with_structural(
             &d.issues,
             &a.repository,
@@ -302,8 +314,96 @@ mod tests {
             &a.symbols,
             &a.imports,
             &a.architecture,
-            &a.structural_index(),
+            &index,
         );
+    }
+
+    #[test]
+    fn guided_prepare_reviews_exact_selection_and_returns_after_refusal() {
+        const CHILD: &str = "HECATE_TEST_GUIDED_PREVIEW";
+        if std::env::var_os(CHILD).is_some() {
+            let mut d = discovery();
+            let mut second = d.opportunities[0].clone();
+            second.issue.labels = vec!["selected-row".into()];
+            d.opportunities.push(second);
+            let before = EVALUATIONS.get();
+            let decisions = advisory::SELECTIONS.get();
+            let mut visits = 0;
+            browse(&d, |title, _, choices, current| {
+                visits += 1;
+                Ok(match visits {
+                    1 => Some(1),
+                    2 | 3 => {
+                        assert_eq!(title, "Opportunity");
+                        Some(
+                            choices
+                                .iter()
+                                .position(|a| *a == "Review plan and prepare")
+                                .unwrap(),
+                        )
+                    }
+                    4 => Some(choices.iter().position(|a| *a == "Explain").unwrap()),
+                    5 => {
+                        assert_eq!(title, "Explain");
+                        None
+                    }
+                    6 => None,
+                    7 => {
+                        assert_eq!(title, "Discover");
+                        assert_eq!(current, 1);
+                        None
+                    }
+                    _ => unreachable!(),
+                })
+            })
+            .unwrap();
+            assert_eq!(visits, 7);
+            assert_eq!(EVALUATIONS.get() - before, 2);
+            assert_eq!(advisory::SELECTIONS.get() - decisions, 2);
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("hecate-guided-refusal-{}", std::process::id()));
+        assert!(!root.exists());
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cli::discover::tests::guided_prepare_reviews_exact_selection_and_returns_after_refusal", "--nocapture"])
+            .env(CHILD, "1")
+            .env("HECATE_WORKSPACE_DIR", &root)
+            .stdin(std::process::Stdio::null()).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text.matches("Labels: selected-row").count(), 2);
+        assert_eq!(
+            text.matches("Cancelled. No workspace files were created.")
+                .count(),
+            2
+        );
+        assert!(!text.contains("Workspace created") && !root.exists());
+    }
+
+    #[test]
+    fn reviewing_twice_reuses_the_plan_base_assessment_and_discover_decision() {
+        let d = discovery();
+        let before = EVALUATIONS.get();
+        let decisions = advisory::SELECTIONS.get();
+        let mut entry = Entry::new(GuidedOpportunity::displayed(&d, 1).next().unwrap());
+        let original = (entry.summary(), entry.evidence(), entry.explanation());
+        let review = entry.selected.review();
+        let plan = std::ptr::from_ref(review.plan());
+        let base = review.base().unwrap().findings().as_ptr();
+        assert_eq!(
+            original,
+            (entry.summary(), entry.evidence(), entry.explanation())
+        );
+        let again = entry.selected.review();
+        assert!(std::ptr::eq(plan, again.plan()));
+        assert_eq!(base, again.base().unwrap().findings().as_ptr());
+        assert_eq!(EVALUATIONS.get() - before, 1);
+        assert_eq!(advisory::SELECTIONS.get() - decisions, 1);
     }
 
     #[test]
@@ -328,13 +428,18 @@ mod tests {
             .collect();
         rank(&mut d);
         let before = EVALUATIONS.get();
+        let decisions = advisory::SELECTIONS.get();
         let mut steps = [
             ("Discover", Some(1)),
             ("Opportunity", Some(0)),
             ("Evidence", None),
+            ("Opportunity", Some(4)),
+            ("Explain", None),
             ("Opportunity", Some(2)),
             ("Opportunity", Some(0)),
             ("Evidence", Some(0)),
+            ("Opportunity", Some(4)),
+            ("Explain", Some(0)),
             ("Opportunity", Some(3)),
             ("Opportunity", Some(1)),
             ("Code locations", None),
@@ -349,6 +454,7 @@ mod tests {
             let (expected, selection) = steps.next().unwrap();
             assert_eq!(title, expected);
             assert_eq!(EVALUATIONS.get() - before, 10);
+            assert_eq!(advisory::SELECTIONS.get() - decisions, 10);
             let op = &d.opportunities[position];
             let label = &op.issue.labels[0];
             match title {
@@ -386,6 +492,13 @@ mod tests {
                     assert!(body.contains(&op.ranking.rationale[0]));
                     assert!(body.contains("Uncertainty:"));
                 }
+                "Explain" => {
+                    assert!(body.starts_with(&format!("#{} ", op.issue.number)));
+                    assert!(
+                        body.contains(&format!("{citation}  observed (selected check)  {label}"))
+                    );
+                    assert!(body.contains(&format!("issue carries label \"{label}\"")));
+                }
                 "Code locations" => {
                     assert!(body.contains("src/lib.rs"));
                     assert!(body.contains("Structural context"));
@@ -396,6 +509,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(steps.len(), 0);
+        assert_eq!(advisory::SELECTIONS.get() - decisions, 10);
+        assert_eq!(EVALUATIONS.get() - before, 10);
         assert_eq!(position, 1);
         assert_eq!(visits, 2);
     }

@@ -8,6 +8,7 @@ This document describes the implementation at the current repository revision. P
 |---|---|
 | Repository inspection and analysis | Implemented: local inventory; Rust module/dependency, symbol, import-resolution, architecture, heuristic test-gap, and evidence-backed finding analysis. |
 | GitHub contribution discovery | Implemented: public repository metadata/source archives, commit-pinned cache, paginated open issues (pull requests excluded), heuristic issue-to-code mapping and ranking. |
+| Milestone C — Guided Discover explanations | Implemented. Explain reuses retained ranking factors, matches, structural context and cited review advice. Opening the view requires no provider or additional network or repository access. |
 | Contribution planning | Implemented: selected issue metadata, candidate locations/relationships, documentation excerpts, test recommendations, validation suggestions, assumptions, and unresolved questions. Plans are recommendations, not verified fixes. |
 | Isolated workspace preparation | Implemented: explicit confirmation, dedicated local clone and issue branch, plan and audit metadata, collision refusal, and validation. No source edits or repository-code execution. |
 | Milestone 4A native runtime foundation | Implemented: typed provider contract, scripted mock provider, session, bounded runtime loop, cancellation, tool registry, and read-only permission policy. |

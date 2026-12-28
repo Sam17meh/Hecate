@@ -13,11 +13,28 @@ pub(crate) fn discovery() -> DiscoveryReport {
 }
 
 pub(crate) fn discovery_at(root: &Path, path: &str) -> DiscoveryReport {
-    let repository = super::super::tests::repository();
     let mut issue = super::super::tests::issue(1, &format!("Trace refresh_cache in {path}"));
     issue.body = format!("Check {path}");
+    discover_issue(root, issue)
+}
+
+pub(crate) fn discover_issue(root: &Path, issue: crate::github::GitHubIssue) -> DiscoveryReport {
     let analysis = analyze_local_repository(root).unwrap();
+    discover_with_inventory(analysis, issue, true)
+}
+
+fn discover_with_inventory(
+    analysis: crate::application::RepositoryAnalysis,
+    issue: crate::github::GitHubIssue,
+    include_inventory: bool,
+) -> DiscoveryReport {
+    let repository = super::super::tests::repository();
     let issues = vec![issue];
+    let index = if include_inventory {
+        analysis.structural_index()
+    } else {
+        crate::analysis::structural_index::StructuralIndex::new(&analysis.structural)
+    };
     let opportunities = discover_opportunities_with_structural(
         &issues,
         &analysis.repository,
@@ -25,13 +42,795 @@ pub(crate) fn discovery_at(root: &Path, path: &str) -> DiscoveryReport {
         &analysis.symbols,
         &analysis.imports,
         &analysis.architecture,
-        &analysis.structural_index(),
+        &index,
     );
     DiscoveryReport {
         github_repository: repository,
+        coverage: Arc::new(crate::analysis::evidence_reporting::build_evidence_coverage(&index)),
         issues,
         analysis,
         opportunities,
+    }
+}
+
+// Check concrete counterexamples in planner-authored fields, excluding the reporter excerpt.
+pub(crate) fn assert_no_direct_edit(plan: &ContributionPlan, path: &str) {
+    assert!(
+        plan.interpretation
+            .starts_with("Reporter description (unverified): ")
+    );
+    for line in std::iter::once(&plan.expected_outcome)
+        .chain(&plan.steps)
+        .chain(&plan.risks_and_assumptions)
+        .chain(&plan.test_recommendations)
+        .chain(&plan.unresolved_questions)
+    {
+        let lower = line.to_lowercase();
+        assert!(!lower.contains("extend them"), "{line}");
+        for verb in [
+            "modify", "edit", "change", "update", "extend", "rewrite", "delete",
+        ] {
+            assert!(
+                !lower.contains(&format!("{verb} {path}"))
+                    && !lower.contains(&format!("{verb} `{path}`")),
+                "{line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn negative_and_neutral_path_mentions_retain_the_same_reference_evidence() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambiguous_identifier");
+    let plan = |body: &str| {
+        let mut issue = super::super::tests::issue(1, "Unexpected behavior");
+        issue.body = body.into();
+        let d = discover_issue(&root, issue);
+        PlanInput::generate(&d, 1).unwrap().plan
+    };
+    let negative = plan("Do not modify src/lib.rs");
+    let neutral = plan("For context see src/lib.rs");
+    let diagnostic = plan("Example diagnostic: src/lib.rs");
+    assert!(
+        diagnostic
+            .interpretation
+            .contains("Example diagnostic: src/lib.rs")
+    );
+    assert_eq!(
+        diagnostic.change_justifications,
+        neutral.change_justifications
+    );
+    assert_eq!(
+        negative.interpretation,
+        "Reporter description (unverified): Do not modify src/lib.rs"
+    );
+    assert!(
+        neutral
+            .interpretation
+            .contains("For context see src/lib.rs")
+    );
+    // The reporter's words differ, but the reference carries no edit intent.
+    assert_eq!(
+        negative.change_justifications,
+        neutral.change_justifications
+    );
+    for plan in [&negative, &neutral, &diagnostic] {
+        assert_no_direct_edit(plan, "src/lib.rs");
+        assert_eq!(plan.steps, neutral.steps);
+        assert_eq!(plan.unresolved_questions, neutral.unresolved_questions);
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.contains("instructions and constraints"))
+        );
+        assert!(plan.steps.iter().any(|s| s.contains("Start with the paths")
+            && s.contains("neither cause nor permission to edit")));
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.contains("verified behavior") && s.contains("only when necessary"))
+        );
+    }
+    assert!(negative.change_justifications.iter().any(|row| {
+        row.path.as_deref() == Some("src/lib.rs")
+            && row.support == CandidateSupport::DirectIssueReference
+            && row.evidence.contains(&ChangeEvidence::IssueReference {
+                reference: IssueReferenceKind::ExactPath,
+                detail: "src/lib.rs".into(),
+            })
+            && row
+                .evidence
+                .iter()
+                .any(|e| matches!(e, ChangeEvidence::Structural { .. }))
+            && row
+                .uncertainties
+                .contains(&PlanUncertainty::CausalityUnverified)
+    }));
+}
+
+#[test]
+fn clarification_keywords_do_not_track_the_reported_outcome() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambiguous_identifier");
+    for body in [
+        "Expected behavior is unclear.",
+        "Acceptance criteria TBD.",
+        "Unexpected behavior occurs.",
+        "## Expected behavior\n\n## Actual behavior\n\n## Steps to reproduce\n",
+        "## Acceptance criteria\n\n- [ ]",
+        "Saving account settings should preserve the selected timezone.",
+    ] {
+        let mut issue = super::super::tests::issue(1, "Account settings");
+        issue.body = body.into();
+        let d = discover_issue(&root, issue);
+        let plan = PlanInput::generate(&d, 1).unwrap().plan;
+        assert!(
+            plan.interpretation
+                .contains(&body.split_whitespace().collect::<Vec<_>>().join(" "))
+        );
+        assert!(plan.change_justifications.is_empty() && plan.locations.is_empty());
+        assert!(plan.expected_outcome.contains("description is available"));
+        assert!(
+            plan.expected_outcome
+                .contains("Verify the intended behavior and constraints")
+        );
+        assert!(
+            plan.unresolved_questions
+                .iter()
+                .any(|q| q.contains("observable result") && q.contains("if any")),
+            "{body:?}"
+        );
+        assert!(
+            !plan
+                .unresolved_questions
+                .iter()
+                .any(|q| q.contains("omitted"))
+        );
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.contains("acceptance criteria before editing"))
+        );
+    }
+}
+
+#[test]
+fn title_references_survive_a_vague_description_without_promoting_legacy_matches() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambiguous_identifier");
+    for (title, reference, detail) in [
+        (
+            "Inspect src/lib.rs",
+            IssueReferenceKind::ExactPath,
+            "src/lib.rs",
+        ),
+        (
+            "Trace refresh_cache",
+            IssueReferenceKind::ExactIdentifier,
+            "refresh_cache",
+        ),
+    ] {
+        let mut issue = super::super::tests::issue(1, title);
+        let title_only = discover_issue(&root, issue.clone());
+        issue.body = "Something seems wrong.".into();
+        let vague = discover_issue(&root, issue);
+        let first = PlanInput::generate(&title_only, 1).unwrap();
+        let second = PlanInput::generate(&vague, 1).unwrap();
+        assert_ne!(first.binding.subject, second.binding.subject);
+        assert!(first.plan.expected_outcome.contains("Only the issue title"));
+        assert!(
+            second
+                .plan
+                .expected_outcome
+                .contains("description is available")
+        );
+        assert_eq!(first.plan.steps, second.plan.steps);
+        assert_eq!(first.plan.locations, second.plan.locations);
+        let rows = &first.plan.change_justifications;
+        assert_eq!(rows, &second.plan.change_justifications);
+        assert!(
+            rows.iter()
+                .any(|row| row.support == CandidateSupport::DirectIssueReference
+                    && row.evidence.contains(&ChangeEvidence::IssueReference {
+                        reference,
+                        detail: detail.into()
+                    }))
+        );
+        if reference == IssueReferenceKind::ExactIdentifier {
+            assert!(
+                second
+                    .plan
+                    .unresolved_questions
+                    .iter()
+                    .any(|q| q.contains("competing"))
+            );
+            for path in ["src/lib.rs", "src/other.rs"] {
+                assert!(second.scope_for_path(path).0.competing.is_some());
+                assert!(rows.iter().any(|row| row.path.as_deref() == Some(path)
+                    && row.support == CandidateSupport::Heuristic
+                    && row.evidence.iter().any(|e| matches!(
+                        e,
+                        ChangeEvidence::DiscoveryMatch {
+                            legacy_relevance: 90,
+                            ..
+                        }
+                    ))));
+            }
+        }
+    }
+}
+
+#[test]
+fn equal_excerpts_preserve_distinct_full_issue_subjects_and_late_constraints() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambiguous_identifier");
+    let prefix = "Reported symptom. ".repeat(50);
+    let generate = |suffix: &str| {
+        let mut issue = super::super::tests::issue(1, "Unexpected behavior");
+        issue.body = format!("{prefix}\n\nRequirements\n{suffix}");
+        let d = discover_issue(&root, issue);
+        assert!(d.opportunities[0].issue.body.ends_with(suffix));
+        let input = PlanInput::generate(&d, 1).unwrap();
+        assert_eq!(
+            input.binding.subject,
+            ContributionSubject::new(&d.github_repository, &d.issues[0]).unwrap()
+        );
+        let excerpt = format!("{}…", prefix.chars().take(699).collect::<String>());
+        assert!(input.plan.interpretation.contains(&excerpt));
+        assert!(
+            input
+                .plan
+                .test_recommendations
+                .iter()
+                .any(|s| s.contains("constraints outside the excerpt"))
+        );
+        assert!(
+            input
+                .plan
+                .expected_outcome
+                .contains("Only a description excerpt")
+        );
+        assert!(
+            input
+                .plan
+                .expected_outcome
+                .contains("additional requirements or constraints")
+        );
+        assert!(
+            input
+                .plan
+                .unresolved_questions
+                .iter()
+                .any(|q| q.contains("omitted text"))
+        );
+        assert!(!input.plan.interpretation.contains("Requirements"));
+        assert!(input.plan.steps.iter().any(|s| s.contains("full issue")));
+        assert!(
+            input
+                .plan
+                .change_justifications
+                .iter()
+                .any(
+                    |row| row.evidence.contains(&ChangeEvidence::IssueReference {
+                        reference: IssueReferenceKind::ExactPath,
+                        detail: "src/lib.rs".into()
+                    })
+                )
+        );
+        assert_no_direct_edit(&input.plan, "src/lib.rs");
+        input
+    };
+    let a = generate("Do not modify src/lib.rs. Preserve ordering.");
+    let b = generate("Do not modify src/lib.rs. Preserve grouping.");
+    assert_eq!(a.plan.interpretation, b.plan.interpretation);
+    assert_eq!(a.plan.issue_number, b.plan.issue_number);
+    assert_eq!(a.plan.updated_at, b.plan.updated_at);
+    assert_eq!(a.plan.issue_title, b.plan.issue_title);
+    assert_eq!(a.plan.locations, b.plan.locations);
+    assert_eq!(a.plan.change_justifications, b.plan.change_justifications);
+    assert_ne!(a.binding.subject, b.binding.subject);
+    assert_ne!(evaluate(&a).unwrap().subject, evaluate(&b).unwrap().subject);
+}
+
+#[test]
+fn excerpt_warning_uses_actual_truncation_even_with_a_literal_ellipsis() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambiguous_identifier");
+    let generate = |suffix: &str| {
+        let mut issue = super::super::tests::issue(1, "Inspect settings");
+        issue.body = format!("\x1b\n{}…{suffix}", "é".repeat(699));
+        let d = discover_issue(&root, issue);
+        let mut entry = GuidedOpportunity::displayed(&d, 1).next().unwrap();
+        entry.review().plan().clone()
+    };
+    let exact = generate(" \t");
+    let limited = generate("x");
+    assert_eq!(exact.interpretation, limited.interpretation);
+    assert!(exact.expected_outcome.contains("description is available"));
+    assert!(limited.expected_outcome.contains("excerpt"));
+    assert_eq!(exact.change_justifications, limited.change_justifications);
+    assert!(
+        !exact
+            .unresolved_questions
+            .iter()
+            .any(|q| q.contains("omitted"))
+    );
+    assert!(
+        limited
+            .unresolved_questions
+            .iter()
+            .any(|q| q.contains("omitted"))
+    );
+}
+
+#[test]
+fn comments_and_status_labels_remain_metadata_and_verification_requests() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambiguous_identifier");
+    for labels in [
+        vec![],
+        vec!["resolved"],
+        vec!["duplicate"],
+        vec!["duplicate", "resolved"],
+    ] {
+        for count in [0, 3] {
+            let mut issue = super::super::tests::issue(1, "Unexpected behavior");
+            issue.comments = count;
+            issue.labels = labels.iter().map(|s| s.to_string()).collect();
+            let d = discover_issue(&root, issue);
+            let mut entry = GuidedOpportunity::displayed(&d, 1).next().unwrap();
+            let plan = entry.review().plan();
+            assert_eq!(plan.comments, count);
+            assert_eq!(plan.labels, labels);
+            assert_eq!(
+                plan.unresolved_questions
+                    .iter()
+                    .any(|q| q.contains("comments")),
+                count > 0
+            );
+            assert!(plan.risks_and_assumptions.iter().any(|s| s.contains(
+                "Verify the latest issue status, discussion, assignment and existing work"
+            )));
+            assert!(
+                !plan
+                    .risks_and_assumptions
+                    .iter()
+                    .any(|s| s.contains("Assume the issue"))
+            );
+            assert!(plan.expected_outcome.contains("Only the issue title"));
+            let assessment = entry.assessment().unwrap();
+            assert_eq!(assessment.recommendations().len(), labels.len());
+            for label in &labels {
+                let action = if *label == "duplicate" {
+                    ReviewAction::VerifyCanonicalIssue
+                } else {
+                    ReviewAction::VerifyReportedFix
+                };
+                let finding = assessment
+                    .findings()
+                    .iter()
+                    .find(|f| f.id.claim == Claim::LabelRecorded && f.id.subject == *label)
+                    .unwrap();
+                assert_eq!(finding.support, ClaimSupport::DirectObservation);
+                assert!(
+                    assessment
+                        .recommendations()
+                        .iter()
+                        .any(|r| r.action == action && r.findings.contains(&finding.id))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_detail_without_repository_links_preserves_an_empty_map() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambiguous_identifier");
+    for body in [
+        "",
+        " \n\t ",
+        "The expected behavior and acceptance criteria are unclear.",
+        "When a payment expires, show a retry button and preserve the cart contents.",
+    ] {
+        let mut issue = super::super::tests::issue(1, "Unexpected behavior");
+        issue.body = body.into();
+        let d = discover_issue(&root, issue);
+        let plan = PlanInput::generate(&d, 1).unwrap().plan;
+        assert!(plan.locations.is_empty() && plan.change_justifications.is_empty());
+        assert!(!plan.change_justifications_truncated);
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.contains("cannot yet establish") && s.contains("trace it manually"))
+        );
+        if body.trim().is_empty() {
+            assert!(plan.interpretation.contains("title"));
+            assert!(!plan.unresolved_questions.is_empty());
+        } else {
+            assert!(plan.interpretation.contains(body));
+        }
+    }
+}
+
+#[test]
+fn empty_guided_scope_retains_inventory_and_diagnostic_limits_separately() {
+    use crate::inspection::{TraversalLimit, TraversalWarning};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambiguous_identifier");
+    // None models a structural index built without an inventory. Enough traversal
+    // warnings also exercise the separate cap on retained diagnostic examples.
+    for count in [Some(0), None, Some(1), Some(65)] {
+        let mut analysis = analyze_local_repository(&root).unwrap();
+        analysis.repository.inventory.traversal_warnings = (0..count.unwrap_or(0))
+            .map(|i| TraversalWarning {
+                path: format!("limited/{i}"),
+                limit: TraversalLimit::TotalEntries,
+            })
+            .collect();
+        let d = discover_with_inventory(
+            analysis,
+            super::super::tests::issue(1, "Unexpected behavior"),
+            count.is_some(),
+        );
+        let mut entry = GuidedOpportunity::displayed(&d, 1).next().unwrap();
+        let review = entry.review();
+        let coverage = d.coverage.as_ref();
+        assert!(std::ptr::eq(coverage, review.coverage()));
+        assert_eq!(coverage.inventory_available, count.is_some());
+        assert_eq!(coverage.inventory_truncated, count.unwrap_or(0) > 0);
+        assert_eq!(coverage.traversal_warning_count, count.unwrap_or(0));
+        assert_eq!(coverage.details_truncated, count == Some(65));
+        assert_eq!(
+            coverage.traversal_warnings.len(),
+            count.unwrap_or(0).min(64)
+        );
+        let plan = review.plan();
+        assert!(plan.locations.is_empty() && plan.change_justifications.is_empty());
+        let risks = plan.risks_and_assumptions.join(" ");
+        let checks = plan.test_recommendations.join(" ");
+        assert!(
+            checks.contains("No specific test identified") && checks.contains("behind the title")
+        );
+        assert_eq!(checks.contains("test suites manually"), count.is_none());
+        assert_eq!(
+            checks.contains("beyond the retained inventory"),
+            count.unwrap_or(0) > 0
+        );
+        assert!(plan.steps.iter().any(|s| s.contains("cannot yet establish")
+            && s.contains("reproduce")
+            && s.contains("trace it manually")));
+        assert!(risks.contains("Relevant code may still exist"));
+        assert_eq!(risks.contains("inventory unavailable"), count.is_none());
+        assert_eq!(
+            risks.contains("incomplete inventory"),
+            count.unwrap_or(0) > 0
+        );
+        assert_eq!(risks.contains("examples omitted"), count == Some(65));
+        assert!(!risks.contains("Collection limits"));
+        assert!(!plan.change_justifications_truncated);
+        assert_eq!(
+            plan.change_justifications_truncation_reasons.as_deref(),
+            Some(&[][..])
+        );
+        let limits = entry.assessment().unwrap().limitations();
+        assert_eq!(
+            limits.contains(&Uncertainty::InventoryUnavailable),
+            !coverage.inventory_available
+        );
+        assert_eq!(
+            limits.contains(&Uncertainty::InventoryIncomplete),
+            coverage.inventory_truncated
+        );
+        assert_eq!(
+            limits.contains(&Uncertainty::CoverageDetailsOmitted),
+            coverage.details_truncated
+        );
+    }
+}
+
+#[test]
+fn repository_limits_do_not_change_the_scope_of_an_unaffected_declaration() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambiguous_identifier");
+    // In the title, "other" would also match the module declaration in lib.rs.
+    let mut issue = super::super::tests::issue(1, "Unexpected behavior");
+    issue.body = "Inspect src/other.rs".into();
+    let original = discover_issue(&root, issue.clone());
+    let baseline = PlanInput::generate(&original, 1).unwrap().plan;
+    assert!(
+        baseline
+            .change_justifications
+            .iter()
+            .any(|row| row.path.as_deref() == Some("src/other.rs") && row.declaration_id.is_some())
+    );
+    for (status, expected) in [
+        (ParseStatus::Partial, "partial parses"),
+        (ParseStatus::Failed, "parse failures"),
+        (ParseStatus::NotParsed, "files without parsing"),
+    ] {
+        let mut analysis = analyze_local_repository(&root).unwrap();
+        analysis
+            .structural
+            .files
+            .iter_mut()
+            .find(|f| f.path == "src/lib.rs")
+            .unwrap()
+            .parse_status = status;
+        let d = discover_with_inventory(analysis, issue.clone(), true);
+        let plan = PlanInput::generate(&d, 1).unwrap().plan;
+        assert_eq!(plan.change_justifications, baseline.change_justifications);
+        assert_eq!(plan.locations, baseline.locations);
+        assert_eq!(plan.steps, baseline.steps);
+        assert!(
+            !baseline
+                .risks_and_assumptions
+                .iter()
+                .any(|s| s.contains(expected))
+        );
+        assert!(
+            plan.risks_and_assumptions
+                .iter()
+                .any(|s| s.contains("Repository coverage")
+                    && s.contains(expected)
+                    && !s.contains("other.rs"))
+        );
+    }
+}
+
+#[test]
+fn hostile_issue_text_keeps_bound_evidence_and_escapes_for_single_line_display() {
+    let mut issue = super::super::tests::issue(1, "Trace refresh_cache\n\x1b[2J\u{202e}report");
+    issue.body = "See src/lib.rs\r\n\x1b[31m\u{2066}details".into();
+    let d = discover_issue(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambiguous_identifier"),
+        issue,
+    );
+    let first = PlanInput::generate(&d, 1).unwrap();
+    let second = PlanInput::generate(&d, 1).unwrap();
+    assert_eq!(first.plan, second.plan);
+    assert_eq!(first.binding, second.binding);
+    assert_eq!(first.plan.issue_title, d.issues[0].title);
+    assert!(first.plan.change_justifications.iter().any(|row| {
+        row.evidence.contains(&ChangeEvidence::IssueReference {
+            reference: IssueReferenceKind::ExactPath,
+            detail: "src/lib.rs".into(),
+        })
+    }));
+    // The CLI's safe_line! escapes at presentation, after binding.
+    let title = crate::terminal::escape::single_line(&first.plan.issue_title);
+    let body = crate::terminal::escape::single_line(&first.plan.interpretation);
+    assert!(title.contains(r"\n\x1b[2J\u{202e}report"));
+    assert!(body.contains(r"\u{2066}details"));
+    for field in [title, body] {
+        assert!(!field.chars().any(char::is_control));
+        assert!(!field.contains(['\u{202e}', '\u{2066}']));
+    }
+}
+
+#[test]
+fn vague_description_binds_without_manufacturing_candidates() {
+    let mut issue = super::super::tests::issue(1, "Unexpected behavior");
+    issue.body = "Something seems wrong.".into();
+    let d = discover_issue(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambiguous_identifier"),
+        issue,
+    );
+    let input = PlanInput::generate(&d, 1).unwrap();
+    assert!(input.plan.locations.is_empty());
+    assert!(input.plan.change_justifications.is_empty());
+    assert!(!input.plan.change_justifications_truncated);
+    assert!(input.review.as_ref().unwrap().paths.is_empty());
+    assert!(evaluate(&input).unwrap().findings().is_empty());
+}
+
+#[test]
+fn guided_and_standalone_actions_survive_binding_and_schema_v1_round_trip() {
+    let d = discovery();
+    let mut entry = GuidedOpportunity::displayed(&d, 1).next().unwrap();
+    let guided = entry.review();
+    let plan = guided.plan();
+    let (actions, notes) = plan.steps.split_at(PLAN_ACTION_COUNT);
+    assert!(actions[0].contains("instructions and constraints"));
+    assert!(actions[1].contains("Compare responsibilities"));
+    assert!(actions[2].contains("If a change is justified"));
+    assert!(notes.len() == plan.change_justifications.len());
+    for (index, (row, note)) in plan.change_justifications.iter().zip(notes).enumerate() {
+        assert!(note.starts_with(&format!("Candidate index {index} — ")));
+        assert!(note.contains(row.path.as_deref().unwrap()));
+        if row.support == CandidateSupport::Heuristic {
+            assert!(!actions[1].contains(&format!("index {index} — ")));
+        }
+    }
+    let (preview, input) = PlanReview::generate(&d, 1).unwrap().into_patch_input();
+    let input = input.unwrap();
+    assert_eq!(plan, &preview);
+    assert_eq!(input.generated_plan(), Some(plan));
+    let bytes = encode_plan(plan).unwrap();
+    assert_eq!(crate::workspace::PLAN_SCHEMA_VERSION, 1);
+    assert_eq!(decode_plan(&bytes).unwrap(), *plan);
+    assert_eq!(
+        input.binding.digest,
+        <[u8; 32]>::from(Sha256::digest(&bytes))
+    );
+    assert_eq!(guided.base().unwrap().subject, input.binding.subject);
+}
+
+#[test]
+fn narrative_indices_follow_advisory_and_competing_declaration_witnesses() {
+    let d = discovery();
+    let review = PlanReview::generate(&d, 1).unwrap();
+    let summary = review.with_advisory(crate::cli::advisory::summary).unwrap();
+    let plan = review.plan();
+    assert!(plan.steps.iter().any(
+        |s| s.contains("Compare responsibilities and uses") && s.contains("supporting context")
+    ));
+    let step = |index: usize| {
+        let prefix = format!("Candidate index {index} — ");
+        plan.steps
+            .iter()
+            .find_map(|s| s.strip_prefix(&prefix))
+            .unwrap()
+    };
+    let mut paths = BTreeSet::new();
+    for record in review.base().unwrap().evidence() {
+        let Observation::RecordedPlanScope { path, scope, .. } = record.record().observation()
+        else {
+            continue;
+        };
+        paths.insert(path.as_str());
+        let (index, item) = scope.witnesses[&scope::ScopeBasis::IssueIdentifier];
+        let (current, other) = scope.competing.unwrap();
+        assert_eq!(current, index);
+        let declaration = &plan.change_justifications[index];
+        assert_eq!(declaration.path.as_ref(), Some(path));
+        assert_eq!(
+            declaration.evidence[item],
+            ChangeEvidence::IssueReference {
+                reference: IssueReferenceKind::ExactIdentifier,
+                detail: "refresh_cache".into(),
+            }
+        );
+        let alternative = &plan.change_justifications[other];
+        assert_ne!(alternative.declaration_id, declaration.declaration_id);
+        assert!(alternative.evidence.contains(&declaration.evidence[item]));
+        for position in [index, other] {
+            let row = &plan.change_justifications[position];
+            assert!(plan.steps[1].contains(&format!(
+                "index {position} — {}",
+                row.path.as_ref().unwrap()
+            )));
+            assert!(step(position).starts_with(row.path.as_ref().unwrap()));
+            assert!(
+                step(position).contains("refresh_cache") && step(position).contains("Ambiguous")
+            );
+        }
+        let legacy = plan
+            .change_justifications
+            .iter()
+            .position(|row| {
+                row.path.as_ref() == Some(path)
+                    && row.roles.contains(&ChangeCandidateRole::DiscoveryMatch)
+            })
+            .unwrap();
+        assert_ne!(legacy, index);
+        let matched = &plan.change_justifications[legacy];
+        assert_eq!(matched.symbol_name.as_deref(), Some("refresh_cache"));
+        assert_eq!(matched.support, CandidateSupport::Heuristic);
+        assert!(matched.evidence.iter().any(|item| matches!(
+            item,
+            ChangeEvidence::DiscoveryMatch {
+                legacy_relevance: 90,
+                ..
+            }
+        )));
+        assert!(
+            declaration
+                .uncertainties
+                .contains(&PlanUncertainty::StructuralCapabilityPartial)
+        );
+        assert!(declaration.evidence.iter().any(|item| matches!(
+            item,
+            ChangeEvidence::Structural {
+                capability: Some(PlanCapabilityStatus::Partial),
+                ..
+            }
+        )));
+        assert!(matched.declaration_id.is_none());
+        assert!(declaration.declaration_id.is_some());
+        assert_ne!(matched.evidence, declaration.evidence);
+        assert!(step(legacy).contains("heuristic discovery match"));
+        if path == "src/other.rs" {
+            assert!(
+                summary.contains(&format!(
+                    "IssueIdentifier lead at candidate {index}, evidence {item}"
+                )),
+                "{summary}"
+            );
+        }
+    }
+    assert_eq!(paths, BTreeSet::from(["src/lib.rs", "src/other.rs"]));
+}
+
+#[test]
+fn complete_rust_parse_with_limited_capability_is_not_a_partial_parse() {
+    let d = discovery();
+    let input = PlanInput::generate(&d, 1).unwrap();
+    let (index, row) = input
+        .plan
+        .change_justifications
+        .iter()
+        .enumerate()
+        .find(|(_, row)| {
+            row.uncertainties.contains(&PlanUncertainty::PartialParse)
+                && row.evidence.iter().any(|item| {
+                    matches!(
+                        item,
+                        ChangeEvidence::Structural {
+                            parse_status: Some(PlanParseStatus::Complete),
+                            capability: Some(PlanCapabilityStatus::Partial),
+                            ..
+                        }
+                    )
+                })
+        })
+        .unwrap();
+    assert_eq!(row.language, Some(LanguageId::Rust));
+    assert!(
+        input
+            .plan
+            .steps
+            .iter()
+            .any(|s| s.starts_with(&format!("Candidate index {index} — "))
+                && s.contains("limited structural analysis"))
+    );
+    assert!(!input.plan.steps.iter().any(|s| s.contains("partial parse")));
+}
+
+#[test]
+fn bound_path_and_ambiguous_identifier_have_distinct_witnesses() {
+    let d = discovery();
+    let input = PlanInput::generate(&d, 1).unwrap();
+    let rows = &input.plan.change_justifications;
+    assert!(rows.iter().any(|row| {
+        row.path.as_deref() == Some("src/lib.rs")
+            && row.support == CandidateSupport::DirectIssueReference
+            && row.evidence.contains(&ChangeEvidence::IssueReference {
+                reference: IssueReferenceKind::ExactPath,
+                detail: "src/lib.rs".into(),
+            })
+    }));
+    let identifier = ChangeEvidence::IssueReference {
+        reference: IssueReferenceKind::ExactIdentifier,
+        detail: "refresh_cache".into(),
+    };
+    let declarations: Vec<_> = rows
+        .iter()
+        .filter(|row| row.evidence.contains(&identifier))
+        .collect();
+    assert_eq!(declarations.len(), 2);
+    assert_ne!(
+        declarations[0].declaration_id,
+        declarations[1].declaration_id
+    );
+    for path in ["src/lib.rs", "src/other.rs"] {
+        assert!(
+            input.plan.steps.iter().any(|step| step.contains(path)
+                && step.contains("refresh_cache")
+                && step.contains("Ambiguous")),
+            "Missing alternative {path} in {:?}",
+            input.plan.steps
+        );
+        let row = declarations
+            .iter()
+            .find(|row| row.path.as_deref() == Some(path))
+            .unwrap();
+        assert!(
+            row.roles
+                .contains(&ChangeCandidateRole::StructuralDeclaration)
+        );
+        assert_eq!(row.support, CandidateSupport::DirectIssueReference);
+        assert!(
+            row.uncertainties
+                .contains(&PlanUncertainty::AmbiguousCandidates)
+        );
+        assert!(row.evidence.iter().any(|item| matches!(item,
+            ChangeEvidence::Structural { ambiguous_candidates, .. }
+                if declarations.iter().all(|other| ambiguous_candidates.contains(other.declaration_id.as_ref().unwrap()))
+        )));
     }
 }
 
