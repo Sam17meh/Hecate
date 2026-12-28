@@ -16,7 +16,7 @@ pub(super) struct Design {
     pub height: usize,
     pub dumb: bool,
     color: bool,
-    unicode: bool,
+    pub(super) unicode: bool,
 }
 
 impl Design {
@@ -39,7 +39,7 @@ impl Design {
         let color = color && !dumb;
         // Leave the last cell empty so the selector never wraps a row at the right edge.
         Self {
-            width: usize::from(columns.saturating_sub(1)).min(80),
+            width: usize::from(columns.saturating_sub(1)).min(119),
             height: usize::from(height),
             dumb,
             color,
@@ -47,17 +47,35 @@ impl Design {
         }
     }
 
+    pub(super) fn report(term: &Term) -> Option<Self> {
+        if !term.is_term() {
+            return None;
+        }
+        let mut design = Self::detect(term);
+        if term.size_checked().is_none() {
+            design.width = 79;
+        }
+        Some(design)
+    }
+
+    pub(super) fn accent(&self, tone: Tone, text: &str) -> String {
+        self.style(tone).apply_to(text).to_string()
+    }
+
     // Only style trusted labels or already escaped layout cells.
     pub fn paint(&self, tone: Tone, line: &str) -> String {
-        let style = Style::new().bold().force_styling(self.color);
-        let style = match tone {
+        self.style(tone).bold().apply_to(line).to_string()
+    }
+
+    fn style(&self, tone: Tone) -> Style {
+        let style = Style::new().force_styling(self.color);
+        match tone {
             Tone::Navigation => style.cyan(),
             Tone::Success => style.green(),
             Tone::Warning => style.yellow(),
             Tone::Error => style.red(),
             Tone::Hypothesis => style.magenta(),
-        };
-        style.apply_to(line).to_string()
+        }
     }
 
     pub fn panel(&self, title: &str, hint: &str) -> String {

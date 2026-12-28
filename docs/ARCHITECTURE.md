@@ -1,6 +1,43 @@
 # HECATE architecture
 
-HECATE is a modular Rust CLI application. Deterministic repository access and analysis produce typed evidence; discovery and planning use that evidence to create heuristic recommendations. The native agent runtime uses a mock provider in tests or a configurable OpenAI-compatible Chat Completions provider in `contribute --generate` to request explicitly registered read-only tools. The runtime does not have a general-purpose agent command.
+HECATE is a modular Rust CLI application. Deterministic repository access and analysis produce typed evidence; discovery and planning use that evidence to create heuristic recommendations. The native agent runtime uses a mock provider in tests or a configurable OpenAI-compatible Chat Completions provider during proposal generation to request explicitly registered read-only tools. The runtime does not have a general-purpose agent command.
+
+## Guided contribution
+
+`src/cli/guided.rs` handles the two-argument shortcut and `start`. The home menu dispatches the same command. One discovery report supplies the selected PlanReview, its opportunity assessment and the plan transferred to workspace creation. The brief and technical views use the same evidence. The activity and relevance checks run before any new workspace preview.
+
+Start offers receipt-verified resume for a matching issue scope and base commit. Resume keeps the approved plan and checks current readiness through `guided_issue` before sending data for generation and before interactive approval of either proposal type. The fresh assessment does not replace the saved plan or reconstruct its original live provenance. Changes to timestamps, comments or labels alone do not invalidate a workspace. The current decision, repository and issue identity, title, interpretation, locations, change justifications and revision must still support continuing. Guided and resumed generation require typing `generate` after the disclosure. The existing explicit `contribute --generate` command retains its combined preparation and disclosure prompt. Both presentation modes share the same validator, plan scope check, complete preview, one-use approval, application and verification.
+
+## Activity and relevance checks
+
+`application::guided_issue` retrieves one issue, including closed issues, and uses the same analysis and discovery pipeline as the repository-wide commands. A failed single-issue lookup stops with a recovery message. Only repository-wide discovery and planning enumerate open issues. Interactive Discover refreshes the selected issue before preparation and stops if its snapshot changed.
+
+[GitHub acquisition](../src/github/activity.rs) checks the [issue timeline](https://docs.github.com/en/rest/issues/timeline), issue comments, [pull requests](https://docs.github.com/en/rest/pulls/pulls) and [commits](https://docs.github.com/en/rest/commits/commits). It checks up to three pages of open PRs and two pages each of timeline events and comments, with 100 rows per page. A full last page leaves coverage uncertain. Closed PRs are sampled by update time (100), with separate lookups for missing same-repository timeline links. When at least two specific terms remain, a separate repository PR title search joins up to three of the longest terms with `OR` (two pages of 100 hits). Category words such as BUG and FEATURE are excluded. Technical details show the query, page count, reported total and distinct hits. A single shared term alone does not trigger a separate PR lookup. Search hits that share multiple terms or mention the issue and timeline references are checked against the PR lists. Missing, newer or conflicting leads trigger individual PR lookups. Incomplete searches and unresolved state prevent progression. GitHub may omit records from all endpoints. Up to three selected PRs receive commit checks. Changed-file calls are reserved for cases with an implementation lead, a timeline link or a reference to the issue. Candidate selection favors links and issue-title overlap. Recent history covers up to 30 commits at the analyzed revision and up to 10 for one directly referenced path or declaration. These samples cannot exclude other work. Discussion coverage consists of issue comments and cross-references, without a separate GitHub Discussions search.
+
+[Readiness](../src/intelligence/readiness.rs) uses one in-memory decision for the brief and detailed views. It recognizes explicit fix or closing statements for the exact issue, distinctive descriptions of the same behavior (ignoring a leading `[BUG]` category), relevant commit messages and a timeline reference corroborated by a change to the identified implementation file. A cross-reference alone or a partial title match can appear as a possible match without establishing competing work. An open match warns about duplicate work, a merged match warrants checking for a prior fix, and a closed unmerged attempt alone leaves the issue eligible. The PR record supplies current state even when the issue timestamp is older. Labels, assignees, comment wording and author association can signal a reason to pause. These heuristics cannot authenticate maintainer intent or prove resolution.
+
+Lexical matches stay hints. Direct references, imports and relationships can be investigation leads. An implementation path requires an exact identifier tied to behavioral wording in the report, a complete parse with an unambiguous declaration and source range, and no conflicting path for that identifier. Limited language support can still yield a complete parse of an individual file. The check is conservative for reports without code names and uses English wording. Truncated candidate evidence, incomplete inventory, unavailable or conflicting assessments and acquisition gaps can prevent preparation. Discovery rankings, stored plan schema, patch scope and approval checks remain independent. Activity records are transient and are never a patch authorization.
+
+### GitHub request budget
+
+Each guided investigation uses a fresh client. Successful JSON reads are reused by exact URL within that client, with a 64-entry, 56 MiB memory ceiling. The ceiling accommodates three initial JSON responses of up to 8 MiB and the 32 MiB activity budget. Reading a cached response still respects the caller's byte limit. Archive reuse is keyed by repository and commit. A resumed generation and a resumed approval each get fresh GitHub data. Neither reuses an earlier readiness decision.
+
+| Stage | REST requests |
+|---|---:|
+| Repository metadata, default branch commit and single issue | 3 core |
+| Commit-pinned archive on a cache miss | 0–1 core |
+| Issue timeline and linked issues embedded in it | 1–2 core |
+| Open and recently closed PR lists | 1–3 open + 1 closed core |
+| Independent PR title search | 0–2 search |
+| Current PR details missing from lists or inconsistent with other records | 1 core per distinct unresolved PR, within the shared cap |
+| Comments | 0 when distinct complete timeline comments agree with the issue count, otherwise up to 2 core |
+| Selected PR commits and changed files | 0–3 core each |
+| Recent history and optional focused file history | 1–2 core |
+| Classification, plan, preview and approval of a new workspace | 0 |
+
+The activity rows together share a 20-request ceiling. A cold guided run therefore starts at most 24 logical REST calls, excluding HTTP redirects and separate Git transport. The [counting fixture](../src/github/efficiency_tests.rs) expects **11 requests**. It uses four initial core calls, one timeline page containing the complete discussion, one open and one closed page, one search page, one linked PR's commit and file checks, and one recent-history call. The list already includes the current linked PR. No file is individually identified. Reusing the pinned archive saves one call. Interactive Discover uses its existing repository report and refreshes the selected issue and activity. Repository-wide listing is separately bounded to 1,000 pages, 10,000 issues and 64 MiB.
+
+Quota observations are process-local. Core and search have separate primary budgets. The client checks quota before network access and checks the minimum remaining activity budget before starting that phase. Secondary limits pause both resources. There is no quota polling, automatic retry or background wait. A missing header leaves the estimate uncertain. The server may account for redirects or other applications sharing the same credentials or network.
 
 ## Components
 
@@ -181,13 +218,14 @@ limitations. Linux x64 and Apple silicon macOS await future native validation.
 
 ```mermaid
 flowchart LR
-    CLI["CLI: inspect / discover / plan / prepare / contribute"] --> APP["application.rs"]
+    CLI["CLI: start / inspect / discover / plan / prepare / contribute / resume"] --> APP["application.rs"]
     APP --> GH["GitHub client and commit-pinned source cache"]
     APP --> INSPECT["local repository inventory"]
     INSPECT --> ANALYSIS["Rust legacy analysis + shared multi-language structural records"]
     ANALYSIS --> DISCOVERY["issue mapping and heuristic ranking"]
     DISCOVERY --> PLAN["contribution plan"]
-    PLAN --> APPROVAL["explicit prepare confirmation"]
+    PLAN --> CHECK["activity and relevance checks"]
+    CHECK --> APPROVAL["explicit prepare confirmation"]
     APPROVAL --> WORKSPACE["dedicated clone, branch, plan and manifest"]
     WORKSPACE --> PROPOSAL["bounded user-supplied or runtime-generated proposal"]
     PROPOSAL --> VALIDATE["read-only patch validation"]

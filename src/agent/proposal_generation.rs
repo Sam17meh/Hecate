@@ -263,7 +263,6 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     struct Fixture {
@@ -276,12 +275,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let root = std::env::temp_dir().join(format!(
-                "hecate-proposal-generation-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
+            let root = crate::workspace::tests::test_root();
             let source = root.join("source");
             fs::create_dir_all(source.join("src")).unwrap();
             fs::write(source.join("src/lib.rs"), "pub fn before() {}\n").unwrap();

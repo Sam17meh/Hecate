@@ -7,11 +7,12 @@ use crate::{agent, application, contribution_cli, github, planning, terminal, wo
 use clap::{CommandFactory, Parser};
 use std::path::Path;
 use std::{env, fmt::Write as FmtWrite, io::IsTerminal};
+use terminal::presentation::{self, Column, Mark, Report};
 
 macro_rules! safe_line {
     ($($argument:tt)*) => {{
         let line = format!($($argument)*);
-        println!("{}", terminal::escape::single_line(&line));
+        terminal::presentation::line(&line);
     }};
 }
 
@@ -19,7 +20,8 @@ macro_rules! safe_line {
 #[command(
     name = "hecate",
     version,
-    about = "Repository intelligence for open-source contributors"
+    about = "Repository intelligence for open-source contributors",
+    after_help = "Quick start: hecate https://github.com/owner/repo 123"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -28,6 +30,12 @@ struct Cli {
 
 #[derive(clap::Subcommand, Debug, PartialEq, Eq)]
 pub(crate) enum Command {
+    /// Start a guided contribution with a public GitHub URL and an open issue number
+    Start {
+        repository: String,
+        #[arg(value_parser = clap::value_parser!(u64).range(1..))]
+        issue_number: u64,
+    },
     /// Review a clean prepared issue workspace using its independent preparation receipt
     Resume { workspace: std::path::PathBuf },
     /// Inspect a local directory or public GitHub repository
@@ -83,7 +91,15 @@ pub(crate) fn run() {
         return;
     }
 
-    let cli = Cli::parse();
+    let mut args: Vec<_> = env::args_os().collect();
+    if args
+        .get(1)
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.contains('/'))
+    {
+        args.insert(1, "start".into());
+    }
+    let cli = Cli::parse_from(args);
     if let Err(error) = dispatch::dispatch(cli.command) {
         terminal::presentation::error(&error);
         std::process::exit(1);
@@ -123,6 +139,7 @@ pub(crate) fn help_text() -> String {
 pub(crate) mod advisory;
 mod discover;
 mod dispatch;
+pub(crate) mod guided;
 
 #[cfg(test)]
 mod startup_tests {
@@ -321,7 +338,7 @@ mod evidence_reporting_tests {
         if std::env::var_os(CHILD).is_some() {
             let mut discovery = crate::intelligence::plan::tests::discovery();
             let (source, result) = workspace::tests::patch_fixture(&mut discovery);
-            print_prepared_workspace(&discovery.github_repository, &result, false);
+            print_prepared_workspace(&discovery.github_repository, &result, Preparation::Only);
             for value in [
                 format!("Repository: {}", discovery.github_repository.url),
                 format!("Workspace: {}", result.path.display()),
@@ -389,13 +406,16 @@ mod evidence_reporting_tests {
             let preview =
                 workspace::preview_workspace(&discovery.github_repository, 1, &root).unwrap();
             let contribute = mode == "contribute";
+            let review = crate::intelligence::plan::PlanReview::generate(&discovery, 1).unwrap();
             let result = prepare_discovered_workspace(
-                discovery,
-                1,
+                discovery.github_repository,
+                review,
                 Some(&root),
-                !contribute,
-                contribute,
-                false,
+                if contribute {
+                    Preparation::File
+                } else {
+                    Preparation::Only
+                },
             )
             .unwrap();
             assert!(result.is_none());
@@ -1174,7 +1194,7 @@ mod evidence_reporting_tests {
         let structural = StructuralAnalysis::default();
         let index = StructuralIndex::with_inventory(&structural, &inventory);
         let summary = build_evidence_coverage(&index);
-        let lines = evidence_coverage_lines(&summary);
+        let lines = coverage_text(&summary, true);
         let rendered = lines.join("\n");
         assert!(rendered.contains("repository intelligence"));
         assert!(rendered.contains("parse complete"));
@@ -1197,14 +1217,13 @@ fn prepare_workspace(
         repository_input,
         issue_number,
         workspace_root,
-        true,
-        false,
-        false,
+        Preparation::Only,
     )
     .map(|_| ())
 }
 
 struct PreparedContribution {
+    resumed: bool,
     plan: planning::ContributionPlan,
     workspace: workspace::WorkspaceResult,
 }
@@ -1213,49 +1232,47 @@ fn prepare_workspace_with_proposal(
     repository_input: &str,
     issue_number: u64,
     workspace_root: Option<&Path>,
-    display_full_plan: bool,
-    applying_proposal: bool,
-    model_generation: bool,
+    mode: Preparation,
 ) -> Result<Option<PreparedContribution>, String> {
     terminal::presentation::information(
-        "Loading the issue and generating its contribution plan...",
+        "Checking issue activity and looking for code connected to the report...",
     );
-    let discovery = application::discover_github_contributions(repository_input)?;
-    prepare_discovered_workspace(
-        discovery,
-        issue_number,
-        workspace_root,
-        display_full_plan,
-        applying_proposal,
-        model_generation,
-    )
+    let (discovery, activity) = application::guided_issue(repository_input, issue_number)?;
+    let review = crate::intelligence::plan::PlanReview::generate(&discovery, issue_number)?;
+    let decision = crate::intelligence::readiness::decide(&review, &discovery.issues[0], &activity);
+    println!("{}", guided::summary(&review, &activity, &decision));
+    if decision.stop.is_some() {
+        return Err("Preparation stopped. No workspace was created or patch requested. Use Start to inspect the evidence.".into());
+    }
+    prepare_discovered_workspace(discovery.github_repository, review, workspace_root, mode)
 }
 
 fn prepare_discovered_workspace(
-    discovery: application::DiscoveryReport,
-    issue_number: u64,
+    repository: github::GitHubRepository,
+    review: crate::intelligence::plan::PlanReview,
     workspace_root: Option<&Path>,
-    display_full_plan: bool,
-    applying_proposal: bool,
-    model_generation: bool,
+    mode: Preparation,
 ) -> Result<Option<PreparedContribution>, String> {
-    let review = crate::intelligence::plan::PlanReview::generate(&discovery, issue_number)?;
-    let repository = discovery.github_repository;
-    let (plan, patch_input) = if display_full_plan {
+    let (plan, patch_input) = if mode == Preparation::Only {
         print_review_with_summary(&review, advisory::prepare(&review));
         (review.into_plan(), None)
     } else {
         review.into_patch_input()
     };
-    let result = prepare_reviewed_workspace(
-        &repository,
-        &plan,
-        patch_input,
-        workspace_root,
-        applying_proposal,
-        model_generation,
-    )?;
-    Ok(result.map(|workspace| PreparedContribution { plan, workspace }))
+    let result = prepare_reviewed_workspace(&repository, &plan, patch_input, workspace_root, mode)?;
+    Ok(result.map(|workspace| PreparedContribution {
+        plan,
+        workspace,
+        resumed: false,
+    }))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Preparation {
+    Only,
+    File,
+    Generate,
+    Guided,
 }
 
 fn prepare_reviewed_workspace(
@@ -1263,9 +1280,9 @@ fn prepare_reviewed_workspace(
     plan: &planning::ContributionPlan,
     patch_input: Option<crate::intelligence::plan::PlanInput>,
     workspace_root: Option<&Path>,
-    applying_proposal: bool,
-    model_generation: bool,
+    mode: Preparation,
 ) -> Result<Option<workspace::WorkspaceResult>, String> {
+    let applying_proposal = mode != Preparation::Only;
     let issue_number = plan.issue_number;
     let root = workspace_root
         .map(Path::to_owned)
@@ -1273,21 +1290,21 @@ fn prepare_reviewed_workspace(
     let root = std::path::absolute(root).map_err(|e| format!("Invalid workspace root: {e}"))?;
     let preview = workspace::preview_workspace(repository, issue_number, &root)?;
     terminal::presentation::section_title("HECATE — ISOLATED WORKSPACE PREPARATION");
-    println!(
+    safe_line!(
         "Repository: {}",
         contribution_cli::safe_cli_error(&repository.url)
     );
-    println!(
+    safe_line!(
         "Issue: #{} {}",
         plan.issue_number,
         contribution_cli::safe_cli_error(&plan.issue_title)
     );
-    if applying_proposal {
+    if matches!(mode, Preparation::File | Preparation::Generate) {
         print_plan_overview(plan);
         safe_line!(
             "For a separate detailed review, use hecate plan. Issue or repository data may have changed."
         );
-    } else {
+    } else if mode == Preparation::Only {
         safe_line!("Reviewed plan: {}", plan.expected_outcome);
         if let Some(scope) = plan.steps.get(1) {
             safe_line!("Investigation: {scope}");
@@ -1296,49 +1313,53 @@ fn prepare_reviewed_workspace(
             safe_line!("  - {risk}");
         }
         if !plan.unresolved_questions.is_empty() {
-            println!("Open questions:");
+            safe_line!("Open questions:");
         }
         for question in &plan.unresolved_questions {
             safe_line!("  - {question}");
         }
     }
     safe_line!("Base revision (analyzed commit): {}", repository.commit);
-    println!(
+    safe_line!(
         "Base branch: {}",
         contribution_cli::safe_cli_error(&repository.default_branch)
     );
-    println!(
+    safe_line!(
         "New branch: {}",
         contribution_cli::safe_cli_error(&preview.branch)
     );
-    println!(
+    safe_line!(
         "Workspace: {}",
         contribution_cli::safe_cli_error(&preview.path.display().to_string())
     );
-    println!(
+    safe_line!(
         "Git checkout: {}",
         contribution_cli::safe_cli_error(&preview.checkout_path.display().to_string())
     );
-    println!(
+    safe_line!(
         "Plan metadata: .hecate/plan-v1.json (version {})",
         workspace::PLAN_SCHEMA_VERSION
     );
-    println!(
+    safe_line!(
         "After confirmation, Git checks for a branch conflict and clones the base branch. It creates a local branch at the selected revision and leaves the remote unchanged. Existing workspaces and contribution branches are never reused."
     );
-    println!(
+    safe_line!(
         "HECATE creates missing parent directories and writes the plan and manifest under .hecate. Only the new clone switches branches. A destination inside another checkout may appear as untracked files there."
     );
-    if applying_proposal && model_generation {
-        println!(
+    if mode == Preparation::Guided {
+        safe_line!(
+            "Creating this copy does not send data to a model or edit source files. You decide separately whether to request a proposal and whether to apply it. HECATE will not run tests, commit, push or open a pull request."
+        );
+    } else if mode == Preparation::Generate {
+        safe_line!(
             "HECATE will send the contribution plan and read-only repository excerpts to the configured model provider to generate an untrusted proposal. HECATE will validate it, show the complete diff, and require separate full-hash approval before applying it. It will not run tests, commit, push, or create a pull request."
         );
     } else if applying_proposal {
-        println!(
+        safe_line!(
             "HECATE will validate the supplied proposal, show its complete diff, and require separate full-hash approval before applying it. It will not run tests, commit, push, or create a pull request."
         );
     } else {
-        println!(
+        safe_line!(
             "Preparation does not edit source files, run tests, commit, push or create a pull request."
         );
     }
@@ -1358,71 +1379,83 @@ fn prepare_reviewed_workspace(
     let Some(result) = result else {
         return Ok(None);
     };
-    print_prepared_workspace(repository, &result, applying_proposal);
+    print_prepared_workspace(repository, &result, mode);
     Ok(Some(result))
 }
 
 fn print_prepared_workspace(
     repository: &github::GitHubRepository,
     result: &workspace::WorkspaceResult,
-    applying_proposal: bool,
+    mode: Preparation,
 ) {
     terminal::presentation::success("Workspace created and verified.");
-    safe_line!("Repository: {}", repository.url);
-    safe_line!("Workspace: {}", result.path.display());
-    println!(
-        "Branch: {}",
-        contribution_cli::safe_cli_error(&result.branch)
-    );
-    println!(
-        "Checkout: {}",
-        contribution_cli::safe_cli_error(&result.checkout_path.display().to_string())
-    );
-    println!(
-        "Workspace metadata: {}",
-        contribution_cli::safe_cli_error(&result.path.join(".hecate").display().to_string())
-    );
-    println!(
-        "Base commit: {}",
-        contribution_cli::safe_cli_error(&result.commit)
-    );
-    println!(
-        "Git status: {}",
-        contribution_cli::safe_cli_error(&result.git_status)
-    );
-    println!(
-        "Checkout clean at verification. Preparation made no source edits. Git reported no tracked changes or untracked files. Preparation ran no tests."
-    );
+    if mode != Preparation::Guided {
+        safe_line!("Repository: {}", repository.url);
+        safe_line!("Workspace: {}", result.path.display());
+        safe_line!(
+            "Branch: {}",
+            contribution_cli::safe_cli_error(&result.branch)
+        );
+        safe_line!(
+            "Checkout: {}",
+            contribution_cli::safe_cli_error(&result.checkout_path.display().to_string())
+        );
+        safe_line!(
+            "Workspace metadata: {}",
+            contribution_cli::safe_cli_error(&result.path.join(".hecate").display().to_string())
+        );
+        safe_line!(
+            "Base commit: {}",
+            contribution_cli::safe_cli_error(&result.commit)
+        );
+        safe_line!(
+            "Git status: {}",
+            contribution_cli::safe_cli_error(&result.git_status)
+        );
+        safe_line!(
+            "Checkout clean at verification. Preparation made no source edits. Git reported no tracked changes or untracked files. Preparation ran no tests."
+        );
+    } else {
+        safe_line!("Workspace: {}", result.path.display());
+        safe_line!("Your files are in {}", result.checkout_path.display());
+        safe_line!("Git found no local changes. HECATE made no source edits and ran no tests.");
+    }
     match result.receipt() {
         Ok(receipt) => {
             println!(
                 "Save this preparation receipt outside the workspace for later use:\n{receipt}"
             );
-            println!(
+            safe_line!(
                 "To continue while clean, use hecate resume <issue-workspace> with the workspace path above."
             );
         }
         Err(e) => safe_line!("Resume unavailable: {e}"),
     }
-    if applying_proposal {
-        println!(
+    if mode == Preparation::Guided {
+        safe_line!(
+            "You can stop here or choose a proposal source. You will see the changes before deciding."
+        );
+    } else if mode != Preparation::Only {
+        safe_line!(
             "Next: review the proposal and diff. Applying changes requires separate approval."
         );
     } else {
         safe_line!("Reviewed plan: {}", result.plan_path.display());
-        println!(
+        safe_line!(
             "Next: open the checkout, reproduce the behavior and confirm scope before editing. Review and run appropriate checks yourself."
         );
     }
 }
 
 fn provider_configuration() -> Result<agent::OpenAiCompatibleConfig, String> {
-    let config=agent::OpenAiCompatibleConfig::from_env().map_err(|e|format!("OpenAI-compatible generation requires HECATE_API_KEY, HECATE_BASE_URL and HECATE_MODEL. {}. Check configuration or choose a proposal file.",e.message))?;
+    let config = agent::OpenAiCompatibleConfig::from_env().map_err(|e| {
+        format!("To generate a proposal, set HECATE_API_KEY, HECATE_BASE_URL and HECATE_MODEL in your terminal. {}. Check the settings or choose a proposal file.",e.message)
+    })?;
     safe_line!(
         "OpenAI-compatible endpoint: {}. Network access is required. Reachability is unknown until the request.",
         config.endpoint_host()
     );
-    println!(
+    safe_line!(
         "Generation shares the plan, tool definitions and requested repository excerpts with this provider."
     );
     Ok(config)
@@ -1442,18 +1475,38 @@ fn prompt_line(label: &str) -> Result<String, String> {
 }
 
 fn resume(path: &Path) -> Result<(), String> {
+    resume_checked(path, None, false)
+}
+
+fn resume_checked(
+    path: &Path,
+    expected: Option<(&planning::ContributionPlan, &str)>,
+    detailed: bool,
+) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err("Resume requires interactive input and output terminals".into());
     }
-    println!(
+    safe_line!(
         "Use only the receipt you saved during preparation. Never use a value supplied by the checkout. Without it, prepare in a new workspace root."
     );
     let receipt = prompt_line("Preparation receipt")?;
     if receipt.is_empty() {
+        terminal::presentation::information("Resume cancelled. No patch was applied.");
         return Ok(());
     }
-    let (workspace, plan) = workspace::WorkspaceResult::resume(path, &receipt)?;
-    let prepared = PreparedContribution { workspace, plan };
+    let (workspace, plan) = workspace::WorkspaceResult::resume(path, &receipt).map_err(|e| {
+        format!("Could not verify this workspace. No patch was applied. Check the folder and your original receipt. Preserve any local work and prepare a fresh copy if needed. {e}")
+    })?;
+    if expected.is_some_and(|(current, commit)| {
+        !guided::same_scope(&plan, current) || workspace.commit != commit
+    }) {
+        return Err("The saved plan or revision differs from the one just checked. No patch was applied. Keep this workspace and choose a different HECATE_WORKSPACE_DIR for the current issue.".into());
+    }
+    let prepared = PreparedContribution {
+        workspace,
+        plan,
+        resumed: true,
+    };
     let plan = &prepared.plan;
     let ws = &prepared.workspace;
     terminal::presentation::section_title("Prepared contribution");
@@ -1465,15 +1518,33 @@ fn resume(path: &Path) -> Result<(), String> {
     );
     safe_line!("Workspace: {}", ws.path.display());
     safe_line!("Branch: {} • Base: {}", ws.branch, ws.commit);
-    println!(
-        "Clean checkout. Preparation made no source edits. Stored plan follows. Live assessment details are unavailable after restart."
+    safe_line!(
+        "Clean checkout. You can inspect it offline. HECATE will check GitHub again before generation or patch approval."
     );
-    print_plan_overview(plan);
-    for note in plan.steps.iter().skip(planning::PLAN_ACTION_COUNT) {
-        safe_line!("  {note}");
+    if detailed {
+        print_plan_overview(plan);
+        for note in plan.steps.iter().skip(planning::PLAN_ACTION_COUNT) {
+            safe_line!("  {note}");
+        }
     }
     safe_line!("Full reviewed plan: {}", ws.plan_path.display());
-    println!("Only recorded plan paths are eligible. Check reporter constraints before approving.");
+    safe_line!(
+        "Only recorded plan paths are eligible. Check reporter constraints before approving."
+    );
+    proposal_menu(&prepared, &receipt, detailed)
+}
+
+fn proposal_menu(
+    prepared: &PreparedContribution,
+    receipt: &str,
+    mut detailed: bool,
+) -> Result<(), String> {
+    let ws = &prepared.workspace;
+    let can_propose = guided::has_path(&prepared.plan);
+    terminal::presentation::section_title("Choose how to propose changes");
+    safe_line!(
+        "Generate asks a model to suggest edits. You can also inspect files, supply a saved proposal or stop and resume later."
+    );
     loop {
         match terminal::menu::choose(
             "Contribution",
@@ -1481,10 +1552,27 @@ fn resume(path: &Path) -> Result<(), String> {
                 "Inspect a source file",
                 "Use a proposal JSON file",
                 "Generate with the configured provider",
-                "Back",
+                "Stop and keep this workspace",
+                "Show technical details for the saved plan and patch",
             ],
-            0,
+            if can_propose && !prepared.resumed {
+                2
+            } else {
+                0
+            },
         )? {
+            Some(4) => {
+                detailed = true;
+                print_plan_overview(&prepared.plan);
+                for note in prepared.plan.steps.iter().skip(planning::PLAN_ACTION_COUNT) {
+                    safe_line!("  {note}");
+                }
+            }
+            Some(1 | 2) if !can_propose => {
+                terminal::presentation::warning(
+                    "The plan lists no files for a proposal. Nothing was sent or applied. Inspect files or ask for a more specific report.",
+                );
+            }
             Some(0) => {
                 let file = prompt_line("Repository-relative text file")?;
                 if file.is_empty() {
@@ -1498,10 +1586,10 @@ fn resume(path: &Path) -> Result<(), String> {
                         let text = agent::repository_tools::redact_sensitive_text(&text);
                         for (i, line) in text.lines().take(100).enumerate() {
                             let excerpt: String = line.chars().take(240).collect();
-                            safe_line!(
+                            println!(
                                 "{:4}  {}{}",
                                 i + 1,
-                                excerpt,
+                                terminal::escape::single_line(&excerpt),
                                 if excerpt.len() < line.len() {
                                     "…"
                                 } else {
@@ -1510,7 +1598,9 @@ fn resume(path: &Path) -> Result<(), String> {
                             );
                         }
                         if text.lines().nth(100).is_some() {
-                            println!("First 100 lines shown. Open the checkout for the remainder.");
+                            safe_line!(
+                                "First 100 lines shown. Open the checkout for the remainder."
+                            );
                         }
                     }
                     Err(e) => safe_line!("Cannot inspect file: {e}"),
@@ -1522,16 +1612,46 @@ fn resume(path: &Path) -> Result<(), String> {
                 if file.is_empty() {
                     continue;
                 }
-                let proposal = contribution_cli::load_proposal(Path::new(&file))?;
-                return finish_contribution(&prepared, Some(proposal), None, &receipt);
-            }
-            Some(2) => {
-                let config = provider_configuration()?;
-                if prompt_line("Type generate to send this context")? == "generate" {
-                    return finish_contribution(&prepared, None, Some(config), &receipt);
+                match contribution_cli::load_proposal(Path::new(&file)) {
+                    Ok(proposal) => {
+                        return finish_contribution(
+                            prepared,
+                            Some(proposal),
+                            None,
+                            receipt,
+                            detailed,
+                        );
+                    }
+                    Err(e) => terminal::presentation::warning(&format!(
+                        "Could not use this proposal. No patch was applied. Check the file or choose Generate. {e}"
+                    )),
                 }
             }
-            _ => return Ok(()),
+            Some(2) => {
+                let config = match provider_configuration() {
+                    Ok(config) => config,
+                    Err(e) => {
+                        terminal::presentation::warning(&format!(
+                            "Generation is unavailable. Nothing was sent or applied. {e} See docs/PROVIDERS.md, then resume with the saved receipt."
+                        ));
+                        continue;
+                    }
+                };
+                if prompt_line("Only use a provider you trust. Type generate to send this context")?
+                    == "generate"
+                {
+                    return finish_contribution(prepared, None, Some(config), receipt, detailed);
+                }
+                terminal::presentation::information(
+                    "Generation cancelled. Nothing was sent or applied.",
+                );
+            }
+            _ => {
+                terminal::presentation::information(
+                    "Stopped. No patch was applied. Keep your receipt to resume while the copy is clean.",
+                );
+                return Ok(());
+            }
         }
     }
 }
@@ -1567,15 +1687,17 @@ fn contribute(
         repository_input,
         issue_number,
         workspace_root,
-        false,
-        true,
-        generate,
+        if generate {
+            Preparation::Generate
+        } else {
+            Preparation::File
+        },
     )?
     else {
         return Ok(());
     };
     let receipt = prepared.workspace.receipt()?;
-    finish_contribution(&prepared, proposal, provider_config, &receipt)
+    finish_contribution(&prepared, proposal, provider_config, &receipt, true)
 }
 
 impl PreparedContribution {
@@ -1596,23 +1718,55 @@ impl PreparedContribution {
     }
 }
 
+fn generation_advice(error: &agent::proposal_generation::ProposalGenerationError) -> &'static str {
+    use agent::proposal_generation::ProposalGenerationError::*;
+    match error {
+        Runtime(agent::RuntimeError::Provider(provider)) => match provider.kind {
+            agent::ProviderErrorKind::Authentication => {
+                "Check your provider API key and model access."
+            }
+            agent::ProviderErrorKind::RateLimited => {
+                "Your provider is limiting requests. Wait before retrying."
+            }
+            agent::ProviderErrorKind::Timeout | agent::ProviderErrorKind::Unavailable => {
+                "Check your connection and the provider address, then retry."
+            }
+            _ => "Check your provider settings or use a proposal file.",
+        },
+        InvalidWorkspace(_) => "Keep your local work and check the workspace and saved plan.",
+        NoActionableProposal | EmptyProposal => {
+            "The model offered no usable edit. Review the evidence and clarify the expected behavior before retrying."
+        }
+        _ => {
+            "The model could not provide a usable change. Review the plan and try a smaller proposal file."
+        }
+    }
+}
+
 fn finish_contribution(
     prepared: &PreparedContribution,
     proposal: Option<agent::patch::PatchProposal>,
     provider_config: Option<agent::OpenAiCompatibleConfig>,
     receipt: &str,
+    detailed: bool,
 ) -> Result<(), String> {
-    prepared.workspace.check_clean(receipt)?;
-    prepared.workspace.check_plan(&prepared.plan)?;
+    prepared.workspace.check_clean(receipt)
+        .and_then(|_| prepared.workspace.check_plan(&prepared.plan))
+        .map_err(|e| {
+            format!("Workspace verification failed. No patch was applied. Preserve your files and check the branch and saved plan. {e}")
+        })?;
     let context = prepared.context();
     let session_id = contribution_cli::new_cli_session_id()?;
     let proposal = if let Some(proposal) = proposal {
         proposal
     } else {
         let config = provider_config.ok_or_else(|| "A proposal source is required".to_string())?;
+        if prepared.resumed {
+            guided::refresh(prepared, detailed)?;
+        }
         let provider = agent::OpenAiCompatibleProvider::new(config).map_err(|error| {
             format!(
-                "Could not initialize configured model provider: {}",
+                "No patch was applied. Check docs/PROVIDERS.md and resume with your receipt. Could not initialize configured model provider: {}",
                 error.message
             )
         })?;
@@ -1630,16 +1784,19 @@ fn finish_contribution(
         )
         .map_err(|error| {
             format!(
-                "{error}. No patch was applied. Prepared workspace was preserved at {}",
+                "Generation stopped. No patch was applied. {} Use hecate resume with your receipt and this workspace: {}. {error}",
+                generation_advice(&error),
                 contribution_cli::safe_cli_error(&prepared.workspace.path.display().to_string())
             )
         })?;
-        println!(
+        safe_line!(
             "Proposal generated after {} model iteration(s) and {} read-only tool call(s).",
-            generated.summary.model_iterations, generated.summary.tool_calls
+            generated.summary.model_iterations,
+            generated.summary.tool_calls
         );
         generated.proposal
     };
+    terminal::presentation::section_title("Check the proposed changes");
     contribution_cli::review_contribution(
         &prepared.workspace,
         &prepared.plan,
@@ -1647,16 +1804,22 @@ fn finish_contribution(
         &proposal,
         &session_id,
         receipt,
-        agent::patch_approval::approve_interactively,
+        detailed,
+        |patch, validator, id| {
+            if prepared.resumed {
+                guided::refresh(prepared, detailed).map_err(agent::patch_approval::ApprovalError::Precondition)?;
+            }
+            agent::patch_approval::approve_interactively(patch, validator, id)
+        },
     )
     .map_err(|error| {
         format!(
-            "{error}. Prepared workspace was preserved at {}",
+            "{error}. Inspect the workspace before retrying. Resume only if clean, using your receipt and this folder: {}",
             prepared.workspace.path.display()
         )
     })?;
-    println!(
-        "Behavior remains unverified. Review the checkout and run appropriate checks yourself."
+    safe_line!(
+        "The approved files match the preview. Behavior remains unverified. Review the checkout, then reproduce the issue and run appropriate checks yourself in a trusted environment. Nothing was committed or published."
     );
     print_validation(&prepared.plan);
     Ok(())
@@ -1720,7 +1883,6 @@ fn print_plan(
     safe_line!("Issue: #{} {}", plan.issue_number, plan.issue_title);
     terminal::presentation::section_title("Expected outcome");
     print_plan_overview(plan);
-
     let mut notes = plan
         .steps
         .iter()
@@ -1732,6 +1894,14 @@ fn print_plan(
             safe_line!("  - {note}");
         }
     }
+    print_evidence(plan, coverage, intelligence);
+}
+
+fn print_evidence(
+    plan: &planning::ContributionPlan,
+    coverage: &EvidenceCoverageSummary,
+    intelligence: &str,
+) {
     terminal::presentation::section_title("Issue metadata");
     safe_line!("URL: {}", plan.issue_url);
     safe_line!(
@@ -1751,28 +1921,70 @@ fn print_plan(
     if !plan.locations.is_empty() {
         terminal::presentation::section_title("Discovery matches (heuristic)");
     }
-    for location in &plan.locations {
-        safe_line!(
-            "  {}{}{}",
-            location.file,
-            location
-                .line
-                .map(|line| format!(":{line}"))
-                .unwrap_or_default(),
-            location
-                .symbol
-                .as_ref()
-                .map(|symbol| format!(" ({symbol})"))
-                .unwrap_or_default()
+    if let Some(report) = Report::stdout()
+        && !plan.locations.is_empty()
+    {
+        let rows: Vec<_> = plan
+            .locations
+            .iter()
+            .map(|location| {
+                let mut evidence = location.evidence.clone();
+                evidence.extend(
+                    location
+                        .relationships
+                        .iter()
+                        .map(|s| format!("Relationship: {s}")),
+                );
+                evidence.extend(
+                    location
+                        .test_gaps
+                        .iter()
+                        .map(|s| format!("Test-gap signal (heuristic): {s}")),
+                );
+                [
+                    location.file.clone(),
+                    location.line.map(|v| v.to_string()).unwrap_or_default(),
+                    location.symbol.clone().unwrap_or_default(),
+                    evidence.join(" | "),
+                ]
+            })
+            .collect();
+        println!(
+            "{}",
+            report.table(
+                [
+                    ("File", Column::Code),
+                    ("Line", Column::Count),
+                    ("Symbol", Column::Code),
+                    ("Evidence", Column::Text)
+                ],
+                &rows
+            )
         );
-        for evidence in &location.evidence {
-            safe_line!("    Evidence: {evidence}");
-        }
-        for relationship in &location.relationships {
-            safe_line!("    Relationship: {relationship}");
-        }
-        for gap in &location.test_gaps {
-            safe_line!("    Test-gap signal (heuristic): {gap}");
+    } else {
+        for location in &plan.locations {
+            safe_line!(
+                "  {}{}{}",
+                location.file,
+                location
+                    .line
+                    .map(|line| format!(":{line}"))
+                    .unwrap_or_default(),
+                location
+                    .symbol
+                    .as_ref()
+                    .map(|symbol| format!(" ({symbol})"))
+                    .unwrap_or_default()
+            );
+            for evidence in &location.evidence {
+                safe_line!("    Evidence: {evidence}");
+            }
+            for relationship in &location.relationships {
+                safe_line!("    Relationship: {relationship}");
+            }
+            for gap in &location.test_gaps {
+                safe_line!("    Test-gap signal (heuristic): {gap}");
+            }
         }
     }
     terminal::presentation::section_title("Relevant repository documentation");
@@ -1792,11 +2004,9 @@ fn print_plan(
     ) {
         safe_line!("  {line}");
     }
-    println!("{intelligence}");
+    presentation::block(intelligence);
     terminal::presentation::section_title("Structural analysis coverage");
-    for line in evidence_coverage_lines(coverage) {
-        safe_line!("  {line}");
-    }
+    print_coverage(coverage);
     println!();
 }
 
@@ -1867,7 +2077,7 @@ fn plan_detail_text(
     for finding in report.findings().iter().take(6) {
         let label = match finding.id.claim {
             Claim::PlanPathReferenceRecorded => "Recorded issue reference",
-            Claim::PlanScopeLead => "Inferred scope lead to investigate",
+            Claim::PlanScopeLead => "Unverified location hint",
             Claim::PlanCandidateRecorded => "Recorded plan context",
             Claim::PlanJustificationUnavailable => "Justification to investigate",
             _ => continue,
@@ -2146,8 +2356,90 @@ fn change_justification_lines(
     lines
 }
 
-fn evidence_coverage_lines(summary: &EvidenceCoverageSummary) -> Vec<String> {
-    const MAX_LANGUAGES: usize = 32;
+const MAX_LANGUAGES: usize = 32;
+
+fn print_coverage(summary: &EvidenceCoverageSummary) {
+    let report = Report::stdout();
+    let mut lines = coverage_text(summary, report.is_none()).into_iter();
+    if let Some(first) = lines.next() {
+        safe_line!("  {first}");
+    }
+    if let Some(r) = report
+        && !summary.languages.is_empty()
+    {
+        use Column::*;
+        let languages = summary.languages.iter().take(MAX_LANGUAGES);
+        let parse: Vec<_> = languages
+            .clone()
+            .map(|l| {
+                [
+                    l.language.as_str().to_owned(),
+                    format!("{:?}", l.capabilities.structural),
+                    format!("{:?}", l.capabilities.repository_intelligence),
+                    l.complete_parse_files.to_string(),
+                    l.partial_parse_files.to_string(),
+                    l.failed_parse_files.to_string(),
+                    l.not_parsed_files.to_string(),
+                ]
+            })
+            .collect();
+        println!(
+            "\n{}",
+            r.table(
+                [
+                    ("Language", Code),
+                    ("Structural", State),
+                    ("Repo intel", State),
+                    ("Complete", Count),
+                    ("Partial", Count),
+                    ("Failed", Count),
+                    ("Unparsed", Count)
+                ],
+                &parse
+            )
+        );
+        let inventory: Vec<_> = languages
+            .map(|l| {
+                [
+                    l.language.as_str().to_owned(),
+                    l.inventory_only_candidates.to_string(),
+                    l.ambiguous_language_candidates.to_string(),
+                    l.unverified_language_candidates.to_string(),
+                    l.excluded_files.to_string(),
+                    l.structural_files_without_inventory_language_candidate
+                        .to_string(),
+                    l.attributed_diagnostics.to_string(),
+                    l.ambiguous_diagnostics.to_string(),
+                ]
+            })
+            .collect();
+        println!(
+            "\n{}",
+            r.table(
+                [
+                    ("Language", Code),
+                    ("Only", Count),
+                    ("Ambig.", Count),
+                    ("Unverified", Count),
+                    ("Excluded", Count),
+                    ("Unlisted", Count),
+                    ("Diag.", Count),
+                    ("Unclear", Count)
+                ],
+                &inventory
+            )
+        );
+        presentation::line(
+            "Only = inventory only. Ambig. = ambiguous language. Unlisted = structural file without an inventory language candidate.",
+        );
+        presentation::line("Diag. = attributed diagnostics. Unclear = ambiguous diagnostics.");
+    }
+    for line in lines {
+        safe_line!("  {line}");
+    }
+}
+
+fn coverage_text(summary: &EvidenceCoverageSummary, include_languages: bool) -> Vec<String> {
     const MAX_DETAILS: usize = 4;
     let mut lines = vec![format!(
         "Inventory: {}; traversal limited: {}. Complete parse means parser status only, not full language or semantic understanding.",
@@ -2158,7 +2450,11 @@ fn evidence_coverage_lines(summary: &EvidenceCoverageSummary) -> Vec<String> {
         },
         summary.inventory_truncated
     )];
-    for language in summary.languages.iter().take(MAX_LANGUAGES) {
+    for language in summary
+        .languages
+        .iter()
+        .take(if include_languages { MAX_LANGUAGES } else { 0 })
+    {
         lines.push(format!(
             "{} — structural {:?}; repository intelligence {:?}; parse complete {}, partial {}, failed {}, not parsed {}; inventory-only {}; ambiguous {}, unverified {}, excluded {}; structural files without an inventory language candidate {}; diagnostics attributed {}, ambiguous {}.",
             language.language.as_str(),
@@ -2715,6 +3011,62 @@ fn print_analysis(
     safe_line!("Language inventory (extension detection and text verification):");
     if analysis.repository.inventory.language_counts.is_empty() {
         safe_line!("  No catalog languages detected.");
+    } else if let Some(report) = Report::stdout() {
+        use Column::*;
+        let counts = &analysis.repository.inventory.language_counts;
+        let rows: Vec<_> = counts
+            .iter()
+            .map(|c| {
+                [
+                    c.language.as_str().to_owned(),
+                    c.files.to_string(),
+                    c.ambiguous_files.to_string(),
+                    c.unverified_files.to_string(),
+                ]
+            })
+            .collect();
+        println!(
+            "{}",
+            report.table(
+                [
+                    ("Language", Code),
+                    ("Text samples", Count),
+                    ("Ambiguous headers", Count),
+                    ("Unverified", Count)
+                ],
+                &rows
+            )
+        );
+        presentation::section_title("Analyzer capabilities");
+        presentation::line("Detection does not imply structural support.");
+        let rows: Vec<_> = counts
+            .iter()
+            .map(|c| {
+                let caps = capabilities_for(c.language);
+                [
+                    c.language.as_str().to_owned(),
+                    format!("{:?}", caps.detection),
+                    format!("{:?}", caps.structural),
+                    format!("{:?}", caps.repository_intelligence),
+                ]
+            })
+            .collect();
+        println!(
+            "{}",
+            report.table(
+                [
+                    ("Language", Code),
+                    ("Detection", State),
+                    ("Structural", State),
+                    ("Repository intelligence", State)
+                ],
+                &rows
+            )
+        );
+        presentation::item(
+            Mark::Uncertain,
+            "Partial structural support is a bounded syntax projection, not full language understanding.",
+        );
     } else {
         for count in &analysis.repository.inventory.language_counts {
             safe_line!(
@@ -2761,6 +3113,9 @@ fn print_analysis(
         for warning in &analysis.repository.inventory.traversal_warnings {
             safe_line!("  {}: {:?}", warning.path, warning.limit);
         }
+    }
+    if Report::stdout().is_some() {
+        presentation::section_title("Repository structure");
     }
     safe_line!("Project ecosystems (manifest evidence):");
     if analysis.repository.inventory.ecosystems.is_empty() {
@@ -2868,18 +3223,51 @@ fn print_analysis(
     for error in &analysis.dependency_graph.parse_errors {
         safe_line!("  parse diagnostic {}: {}", error.source, error.message);
     }
+    if Report::stdout().is_some() {
+        presentation::section_title("Symbols and imports");
+    }
     safe_line!("Rust symbols: {}", analysis.symbols.symbols.len());
-    for symbol in &analysis.symbols.symbols {
-        let test = if symbol.is_test { " [test]" } else { "" };
-        safe_line!(
-            "  {} {}:{}:{}-{}{}",
-            symbol.kind,
-            symbol.name,
-            symbol.file,
-            symbol.start_line,
-            symbol.end_line,
-            test
-        );
+    if let Some(report) = Report::stdout()
+        && !analysis.symbols.symbols.is_empty()
+    {
+        for batch in analysis.symbols.symbols.chunks(40) {
+            let rows: Vec<_> = batch
+                .iter()
+                .map(|s| {
+                    [
+                        format!("{}{}", s.kind, if s.is_test { " [test]" } else { "" }),
+                        s.name.clone(),
+                        s.file.clone(),
+                        format!("{}-{}", s.start_line, s.end_line),
+                    ]
+                })
+                .collect();
+            println!(
+                "{}",
+                report.table(
+                    [
+                        ("Kind", Column::Text),
+                        ("Symbol", Column::Code),
+                        ("File", Column::Code),
+                        ("Lines", Column::Count)
+                    ],
+                    &rows
+                )
+            );
+        }
+    } else {
+        for symbol in &analysis.symbols.symbols {
+            let test = if symbol.is_test { " [test]" } else { "" };
+            safe_line!(
+                "  {} {}:{}:{}-{}{}",
+                symbol.kind,
+                symbol.name,
+                symbol.file,
+                symbol.start_line,
+                symbol.end_line,
+                test
+            );
+        }
     }
     for diagnostic in &analysis.symbols.diagnostics {
         safe_line!(
@@ -2911,11 +3299,30 @@ fn print_analysis(
             diagnostic.message
         );
     }
+    if Report::stdout().is_some() {
+        presentation::hypothesis_title("Test coverage clues");
+    }
     safe_line!(
         "Potential test gaps (heuristic): {}",
         analysis.test_gaps.gaps.len()
     );
     for gap in &analysis.test_gaps.gaps {
+        if let Some(report) = Report::stdout() {
+            println!(
+                "{}",
+                report.item(
+                    Mark::Uncertain,
+                    &gap.symbol.name,
+                    &format!(
+                        "{}:{}-{}",
+                        gap.symbol.file, gap.symbol.start_line, gap.symbol.end_line
+                    ),
+                    0
+                )
+            );
+            println!("{}", report.item(Mark::Info, "", &gap.explanation, 2));
+            continue;
+        }
         safe_line!(
             "  {} {}:{}-{} — {}",
             gap.symbol.name,
@@ -2933,20 +3340,66 @@ fn print_analysis(
         );
     }
     let summary = &analysis.architecture.summary;
-    safe_line!(
-        "Architecture files: {} ({} Rust) | with symbols: {} | without symbols: {} | symbols: {} ({} tests) | dependencies: {} | unresolved modules: {} | parse errors: {} | symbol diagnostics: {} | total diagnostics: {}",
-        summary.total_source_files,
-        summary.rust_files,
-        summary.files_with_symbols,
-        summary.files_without_symbols,
-        summary.total_symbols,
-        summary.test_symbols,
-        summary.module_dependencies,
-        summary.unresolved_modules,
-        summary.dependency_parse_errors,
-        summary.symbol_diagnostics,
-        analysis.architecture.diagnostics.len()
-    );
+    if let Some(report) = Report::stdout() {
+        presentation::section_title("Architecture");
+        println!(
+            "{}",
+            report.fields(&[
+                (
+                    "Source files",
+                    format!(
+                        "{} total, {} Rust",
+                        summary.total_source_files, summary.rust_files
+                    )
+                ),
+                (
+                    "Symbol coverage",
+                    format!(
+                        "With symbols {}, without {}",
+                        summary.files_with_symbols, summary.files_without_symbols
+                    )
+                ),
+                (
+                    "Symbols",
+                    format!(
+                        "{} total, tests {}",
+                        summary.total_symbols, summary.test_symbols
+                    )
+                ),
+                (
+                    "Modules",
+                    format!(
+                        "{} dependencies, {} unresolved",
+                        summary.module_dependencies, summary.unresolved_modules
+                    )
+                ),
+                (
+                    "Diagnostics",
+                    format!(
+                        "{} total, {} parse errors, {} symbol diagnostics",
+                        analysis.architecture.diagnostics.len(),
+                        summary.dependency_parse_errors,
+                        summary.symbol_diagnostics
+                    )
+                )
+            ])
+        );
+    } else {
+        safe_line!(
+            "Architecture files: {} ({} Rust) | with symbols: {} | without symbols: {} | symbols: {} ({} tests) | dependencies: {} | unresolved modules: {} | parse errors: {} | symbol diagnostics: {} | total diagnostics: {}",
+            summary.total_source_files,
+            summary.rust_files,
+            summary.files_with_symbols,
+            summary.files_without_symbols,
+            summary.total_symbols,
+            summary.test_symbols,
+            summary.module_dependencies,
+            summary.unresolved_modules,
+            summary.dependency_parse_errors,
+            summary.symbol_diagnostics,
+            analysis.architecture.diagnostics.len()
+        );
+    }
     for file in &analysis.architecture.files {
         let classification = if file.is_test_file {
             " [test file]"
@@ -2983,6 +3436,9 @@ fn print_analysis(
             diagnostic.message
         );
     }
+    if Report::stdout().is_some() {
+        presentation::hypothesis_title("Findings");
+    }
     safe_line!(
         "Current deterministic findings: {}",
         analysis.findings.len()
@@ -3009,16 +3465,42 @@ fn print_analysis(
                 )
             })
             .unwrap_or_default();
-        safe_line!(
-            "  [{:?}] {} — {} (impact {:?}, confidence {:?}, effort {:?}, {:?})",
-            finding.category,
-            finding.title,
-            location,
-            finding.impact,
-            finding.confidence,
-            finding.effort,
-            finding.validation_status
-        );
+        if let Some(report) = Report::stdout() {
+            println!(
+                "{}",
+                report.item(
+                    Mark::Finding,
+                    &format!("[{:?}]", finding.category),
+                    &finding.title,
+                    0
+                )
+            );
+            println!(
+                "{}",
+                report.fields(&[
+                    ("Location", location),
+                    (
+                        "Assessment",
+                        format!(
+                            "Impact {:?}, confidence {:?}, effort {:?}",
+                            finding.impact, finding.confidence, finding.effort
+                        )
+                    ),
+                    ("Validation", format!("{:?}", finding.validation_status))
+                ])
+            );
+        } else {
+            safe_line!(
+                "  [{:?}] {} — {} (impact {:?}, confidence {:?}, effort {:?}, {:?})",
+                finding.category,
+                finding.title,
+                location,
+                finding.impact,
+                finding.confidence,
+                finding.effort,
+                finding.validation_status
+            );
+        }
         for evidence in &finding.evidence {
             safe_line!("    {}", evidence.explanation);
         }
@@ -3049,9 +3531,7 @@ fn print_discovery(report: &application::DiscoveryReport) {
         report.analysis.symbols.symbols.len()
     );
     terminal::presentation::section_title("Structural analysis coverage");
-    for line in evidence_coverage_lines(&report.coverage) {
-        safe_line!("  {line}");
-    }
+    print_coverage(&report.coverage);
     if report.opportunities.is_empty() {
         println!();
         safe_line!("No open issues were returned by GitHub.");
@@ -3209,12 +3689,12 @@ fn print_discovery(report: &application::DiscoveryReport) {
             &report.coverage,
         );
         let source = assessment.as_ref().map_err(|e| *e);
-        println!("{}", advisory::discover(source));
+        presentation::block(&advisory::discover(source));
         match source {
             Ok(intelligence) => {
                 let rendered = opportunity_intelligence_lines(intelligence);
                 for line in rendered.lines() {
-                    println!("{line}");
+                    presentation::line(line);
                 }
             }
             Err(_) => safe_line!(

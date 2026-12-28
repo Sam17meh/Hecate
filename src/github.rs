@@ -1,11 +1,16 @@
+pub(crate) mod activity;
+mod limits;
 use flate2::read::GzDecoder;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{ACCEPT, USER_AGENT};
 use serde::Deserialize;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const MAX_SOURCE_ARCHIVE_BYTES: u64 = 200 * 1024 * 1024;
@@ -41,6 +46,8 @@ pub struct GitHubClient {
     http: Client,
     api_base: String,
     cache_dir: PathBuf,
+    limits: Arc<Mutex<limits::Limits>>,
+    responses: RefCell<BTreeMap<String, Vec<u8>>>,
 }
 
 #[derive(Deserialize)]
@@ -71,6 +78,21 @@ struct IssueResponse {
     pull_request: Option<serde_json::Value>,
 }
 
+impl From<IssueResponse> for GitHubIssue {
+    fn from(issue: IssueResponse) -> Self {
+        Self {
+            number: issue.number,
+            title: issue.title,
+            body: issue.body.unwrap_or_default(),
+            labels: issue.labels.into_iter().map(|label| label.name).collect(),
+            url: issue.html_url,
+            comments: issue.comments,
+            created_at: issue.created_at,
+            updated_at: issue.updated_at,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct LabelResponse {
     name: String,
@@ -79,7 +101,10 @@ struct LabelResponse {
 impl GitHubClient {
     pub fn new() -> Result<Self, String> {
         let cache_dir = cache_dir_from_config(std::env::var_os("HECATE_CACHE_DIR"));
-        Self::with_config("https://api.github.com".to_string(), cache_dir)
+        static LIMITS: OnceLock<Arc<Mutex<limits::Limits>>> = OnceLock::new();
+        let mut client = Self::with_config("https://api.github.com".to_string(), cache_dir)?;
+        client.limits = LIMITS.get_or_init(Default::default).clone();
+        Ok(client)
     }
 
     fn with_config(api_base: String, cache_dir: PathBuf) -> Result<Self, String> {
@@ -91,6 +116,8 @@ impl GitHubClient {
             http,
             api_base,
             cache_dir,
+            limits: Default::default(),
+            responses: Default::default(),
         })
     }
 
@@ -113,7 +140,18 @@ impl GitHubClient {
         Ok((parts[0].to_string(), parts[1].to_string()))
     }
 
+    pub(crate) fn check_budget(&self, search: bool, needed: u64) -> Result<(), String> {
+        self.limits
+            .lock()
+            .unwrap()
+            .check(search, needed, limits::now())
+    }
+
     fn request(&self, url: &str) -> Result<Response, String> {
+        let search = url
+            .strip_prefix(self.api_base.trim_end_matches('/'))
+            .is_some_and(|p| p.starts_with("/search/"));
+        self.check_budget(search, 1)?;
         let mut request = self
             .http
             .get(url)
@@ -130,24 +168,36 @@ impl GitHubClient {
             .send()
             .map_err(|error| format!("GitHub network request failed: {error}"))?;
         if response.status().is_success() {
+            self.limits.lock().unwrap().observe(
+                search,
+                response.status().as_u16(),
+                response.headers(),
+                "",
+                limits::now(),
+            )?;
             return Ok(response);
         }
         let status = response.status();
-        if status.as_u16() == 403 || status.as_u16() == 429 {
-            return Err("GitHub API rate limit reached or access was denied; retry later or configure authentication".to_string());
+        let headers = response.headers().clone();
+        let bytes =
+            read_response_limited(response, MAX_GITHUB_ERROR_RESPONSE_BYTES).unwrap_or_default();
+        let body = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
+        self.limits.lock().unwrap().observe(
+            search,
+            status.as_u16(),
+            &headers,
+            body["message"].as_str().unwrap_or_default(),
+            limits::now(),
+        )?;
+        if matches!(status.as_u16(), 401 | 403) {
+            return Err("GitHub denied access. Check repository visibility and your GitHub token permissions.".into());
         }
         if status.as_u16() == 404 {
             return Err(
                 "GitHub repository or resource was not found, or is not public".to_string(),
             );
         }
-        let detail = read_response_limited(response, MAX_GITHUB_ERROR_RESPONSE_BYTES)
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_else(|_| "<error response omitted>".to_string());
-        Err(format!(
-            "GitHub API returned HTTP {status}: {}",
-            detail.chars().take(300).collect::<String>()
-        ))
+        Err(format!("GitHub API returned HTTP {status}. Retry later."))
     }
 
     fn json<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<T, String> {
@@ -160,10 +210,26 @@ impl GitHubClient {
         url: &str,
         limit: u64,
     ) -> Result<(T, u64), String> {
+        let decode = |bytes: &[u8]| {
+            serde_json::from_slice(bytes)
+                .map_err(|error| format!("Could not decode GitHub API response: {error}"))
+        };
+        if let Some(bytes) = self.responses.borrow().get(url) {
+            if bytes.len() as u64 > limit {
+                return Err(format!("GitHub response exceeds the {limit} byte limit"));
+            }
+            return Ok((decode(bytes)?, bytes.len() as u64));
+        }
         let bytes = read_response_limited(self.request(url)?, limit)?;
         let length = bytes.len() as u64;
-        let value = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("Could not decode GitHub API response: {error}"))?;
+        let value = decode(&bytes)?;
+        let mut cache = self.responses.borrow_mut();
+        // Bound retained JSON even for repository-wide issue pagination.
+        if cache.len() < 64
+            && cache.values().map(|v| v.len()).sum::<usize>() + bytes.len() <= 56 * 1024 * 1024
+        {
+            cache.insert(url.into(), bytes);
+        }
         Ok((value, length))
     }
 
@@ -250,16 +316,7 @@ impl GitHubClient {
                 records
                     .into_iter()
                     .filter(|issue| issue.pull_request.is_none())
-                    .map(|issue| GitHubIssue {
-                        number: issue.number,
-                        title: issue.title,
-                        body: issue.body.unwrap_or_default(),
-                        labels: issue.labels.into_iter().map(|label| label.name).collect(),
-                        url: issue.html_url,
-                        comments: issue.comments,
-                        created_at: issue.created_at,
-                        updated_at: issue.updated_at,
-                    }),
+                    .map(GitHubIssue::from),
             );
             if count < 100 {
                 return Ok(issues);
@@ -419,6 +476,9 @@ fn repository_root(cache: &Path) -> Result<PathBuf, String> {
 }
 
 #[cfg(test)]
+mod efficiency_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use flate2::Compression;
@@ -428,7 +488,7 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    fn mock_server(responses: Vec<(u16, String)>) -> String {
+    pub(super) fn mock_server(responses: Vec<(u16, String)>) -> String {
         mock_byte_server(
             responses
                 .into_iter()
@@ -485,16 +545,36 @@ mod tests {
     }
 
     fn mock_byte_server(responses: Vec<(u16, Vec<u8>)>) -> String {
+        inspect_requests(responses, |_| {})
+    }
+
+    pub(super) fn inspect_requests(
+        responses: Vec<(u16, Vec<u8>)>,
+        inspect: impl Fn(&str) + Send + 'static,
+    ) -> String {
+        serve(
+            responses
+                .into_iter()
+                .map(|(status, body)| (status, String::new(), body))
+                .collect(),
+            inspect,
+        )
+    }
+
+    pub(super) fn serve(
+        responses: Vec<(u16, String, Vec<u8>)>,
+        inspect: impl Fn(&str) + Send + 'static,
+    ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         thread::spawn(move || {
-            for (status, body) in responses {
+            for (status, headers, body) in responses {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut request = [0; 2048];
                 let read = stream.read(&mut request).unwrap();
-                let _request_text = String::from_utf8_lossy(&request[..read]);
+                inspect(&String::from_utf8_lossy(&request[..read]));
                 let reason = if status == 200 { "OK" } else { "Not Found" };
-                write!(stream, "HTTP/1.1 {status} {reason}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                write!(stream, "HTTP/1.1 {status} {reason}\r\n{headers}Content-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
                 stream.write_all(&body).unwrap();
             }
         });
@@ -648,8 +728,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn caches_commit_pinned_source_archive() {
+    pub(super) fn fixture_archive() -> Vec<u8> {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         {
             let mut archive = tar::Builder::new(&mut encoder);
@@ -672,7 +751,12 @@ mod tests {
                 .unwrap();
             archive.finish().unwrap();
         }
-        let archive_bytes = encoder.finish().unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn caches_commit_pinned_source_archive() {
+        let archive_bytes = fixture_archive();
         let base = mock_byte_server(vec![(200, archive_bytes)]);
         let cache =
             std::env::temp_dir().join(format!("hecate_github_cache_test_{}", std::process::id()));

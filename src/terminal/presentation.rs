@@ -1,5 +1,6 @@
-use super::design::{Design, Tone};
+use super::design::Tone;
 use super::escape::{multiline, single_line};
+pub(crate) use super::report::{Column, Mark, Report};
 use dialoguer::console::Term;
 
 pub(crate) fn section_title(title: &str) {
@@ -11,14 +12,17 @@ pub(crate) fn hypothesis_title(title: &str) {
 }
 
 fn heading(tone: Tone, title: &str) {
-    let design = Design::detect(&Term::stdout());
-    println!("\n{}", design.paint(tone, &section_line(title)));
+    let title = Report::stdout().map_or_else(
+        || section_line(title),
+        |r| r.heading(title, matches!(tone, Tone::Hypothesis)),
+    );
+    println!("\n{title}");
 }
 
 fn status(term: &Term, tone: Tone, line: String) -> String {
-    if !term.is_term() {
+    let Some(report) = Report::for_term(term) else {
         return line;
-    }
+    };
     let Some((label, text)) = line.split_once(':') else {
         return line;
     };
@@ -26,7 +30,38 @@ fn status(term: &Term, tone: Tone, line: String) -> String {
         Tone::Error => "HECATE error",
         _ => label,
     };
-    format!("{}:{text}", Design::detect(term).paint(tone, label))
+    let mark = match tone {
+        Tone::Navigation => Mark::Info,
+        Tone::Warning => Mark::Warning,
+        Tone::Error => Mark::Error,
+        Tone::Success => Mark::Success,
+        Tone::Hypothesis => Mark::Finding,
+    };
+    report.item(mark, &format!("{label}:"), text.trim_start(), 0)
+}
+
+pub(crate) fn line(text: &str) {
+    if let Some(report) = Report::stdout() {
+        println!("{}", report.line(text));
+    } else {
+        println!("{}", single_line(text));
+    }
+}
+
+pub(crate) fn block(text: &str) {
+    if let Some(report) = Report::stdout() {
+        println!("{}", report.block(text));
+    } else {
+        println!("{}", multiline(text));
+    }
+}
+
+pub(crate) fn item(mark: Mark, text: &str) {
+    if let Some(report) = Report::stdout() {
+        println!("{}", report.item(mark, "", text, 0));
+    } else {
+        println!("{}", single_line(text));
+    }
 }
 
 pub(crate) fn information(message: &str) {

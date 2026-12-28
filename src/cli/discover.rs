@@ -2,8 +2,8 @@
 mod explanation;
 
 use super::{
-    DISPLAYED_OPPORTUNITY_LIMIT, advisory, bounded_report_text, detail_field,
-    evidence_coverage_lines, render_opportunity_intelligence, structural_discovery_evidence_lines,
+    DISPLAYED_OPPORTUNITY_LIMIT, advisory, bounded_report_text, coverage_text, detail_field,
+    render_opportunity_intelligence, structural_discovery_evidence_lines,
 };
 use crate::analysis::evidence_reporting::EvidenceCoverageSummary;
 use crate::application::DiscoveryReport;
@@ -204,15 +204,23 @@ fn overview(report: &DiscoveryReport, coverage: &EvidenceCoverageSummary, shown:
 }
 
 pub(super) fn run(report: &DiscoveryReport) -> Result<(), String> {
-    browse(report, |title, text, choices, current| {
-        presentation::section_title(title);
-        presentation::multiline_block("", text);
-        menu::choose("Navigate", choices, current)
-    })
+    browse(
+        report,
+        crate::application::review_activity,
+        |title, text, choices, current| {
+            presentation::section_title(title);
+            presentation::block(text);
+            menu::choose("Navigate", choices, current)
+        },
+    )
 }
 
 fn browse(
     report: &DiscoveryReport,
+    activity: impl Fn(
+        &crate::github::GitHubRepository,
+        &crate::discovery::ContributionOpportunity,
+    ) -> crate::github::activity::Activity,
     mut select: impl FnMut(&str, &str, &[&str], usize) -> Result<Option<usize>, String>,
 ) -> Result<(), String> {
     let coverage = &report.coverage;
@@ -241,7 +249,7 @@ fn browse(
             return Ok(());
         };
         if index == entries.len() {
-            let details = evidence_coverage_lines(coverage)
+            let details = coverage_text(coverage, true)
                 .iter()
                 .map(|line| single_line(line))
                 .collect::<Vec<_>>()
@@ -277,15 +285,24 @@ fn browse(
                     select("Explain", &entry.explanation(), &["Back to issue"], 0)?;
                 }
                 "Review plan and prepare" => {
+                    let issue = &entry.selected.member().issue;
+                    let snapshot = activity(&report.github_repository, entry.selected.member());
                     let review = entry.selected.review();
+                    let decision = crate::intelligence::readiness::decide(review, issue, &snapshot);
+                    println!("{}", super::guided::summary(review, &snapshot, &decision));
+                    if decision.stop.is_some() {
+                        presentation::information(
+                            "Stopped before workspace creation. Use Start to inspect the evidence.",
+                        );
+                        continue;
+                    }
                     super::print_review_with_summary(review, advisory::prepare(review));
                     if let Err(error) = super::prepare_reviewed_workspace(
                         &report.github_repository,
                         review.plan(),
                         None,
                         None,
-                        false,
-                        false,
+                        super::Preparation::Only,
                     ) {
                         presentation::error(&error);
                     }
@@ -301,6 +318,19 @@ fn browse(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn browse(
+        report: &DiscoveryReport,
+        select: impl FnMut(&str, &str, &[&str], usize) -> Result<Option<usize>, String>,
+    ) -> Result<(), String> {
+        super::browse(
+            report,
+            |_, _| crate::github::activity::Activity {
+                state: Some("open".into()),
+                ..Default::default()
+            },
+            select,
+        )
+    }
     use crate::intelligence::{opportunity::EVALUATIONS, plan::tests::discovery};
 
     fn rank(d: &mut DiscoveryReport) {
@@ -322,7 +352,7 @@ mod tests {
     fn guided_prepare_reviews_exact_selection_and_returns_after_refusal() {
         const CHILD: &str = "HECATE_TEST_GUIDED_PREVIEW";
         if std::env::var_os(CHILD).is_some() {
-            let mut d = discovery();
+            let mut d = crate::intelligence::readiness::credible_fixture();
             let mut second = d.opportunities[0].clone();
             second.issue.labels = vec!["selected-row".into()];
             d.opportunities.push(second);

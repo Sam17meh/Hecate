@@ -103,6 +103,7 @@ fn conflict_and_context_precede_complete_diff_and_explicit_approval() {
         &PatchProposal::new(vec![create("new.md")]),
         "review",
         Some(&intent),
+        true,
         &mut output,
         |patch, validator, session| {
             assert!(!target.exists());
@@ -183,6 +184,7 @@ fn reject(
         proposal,
         "review",
         intent,
+        true,
         &mut output,
         |patch, validator, session| {
             let mut preview = Vec::new();

@@ -112,6 +112,47 @@ The goal is not to produce a long report or maximise the number of agents. The g
 
 ## The current CLI
 
+### Start with one issue
+
+In an interactive terminal, replace the example URL and number with a public GitHub repository and an open issue.
+
+```powershell
+hecate https://github.com/owner/repo 123
+```
+
+You can also run `hecate start owner/repo 123` or select **Start** on the home screen. For a report you can redirect to a file, use `hecate plan owner/repo 123`.
+
+1. Read the recommendation. HECATE checks current work and whether the reported behavior points to specific code. Choose **Show technical details** for sources, search limits and supporting evidence. If preparation stops, you can still review the findings.
+2. Preview the local copy and branch. Press Enter to cancel or type `yes` to create it. Save the receipt outside the workspace. If the folder exists, resume a clean copy using your own receipt or set `HECATE_WORKSPACE_DIR` to a different folder. Start checks that the saved issue scope and revision match the current review.
+3. Choose **Generate** to see the [provider configuration](docs/PROVIDERS.md) requirements. Type `generate` only if you trust the provider with the plan, tool definitions and requested repository excerpts. You can also inspect a file, use a proposal JSON file, or stop and return with `hecate resume <issue-workspace>`.
+4. Review every line of the proposed change. Press Enter to reject or enter the exact `approve` command with the full hash shown. HECATE verifies the written files and checks Git status. You still need to check behavior yourself. HECATE runs no project tests and makes no commits, pushes or pull requests.
+
+### Reading terminal reports
+
+The guided view shows the issue, decision, activity, code evidence and next action. Choose **Show technical details** for the underlying records. Tables wrap long cells and switch to labeled rows when space is tight. A question mark indicates uncertainty. A check mark or `+` indicates a positive result, while `×` or `x` marks a stop. Read the label beside each marker for its meaning.
+
+Set `$env:NO_COLOR = '1'` in PowerShell to disable colour and use plain markers. Redirected reports stay plain. Approval hashes, receipts and complete diffs retain their original text even when the terminal wraps them.
+
+### Why preparation may stop
+
+A pull request (PR) is someone’s proposed change. HECATE checks the issue and its discussion, recent commits, and open and recently closed PRs. It follows up on timeline links and searches PR titles separately when the issue has enough specific words. The title search accepts alternative words and ignores category tags such as `[BUG]` and `[FEATURE]`. Similar wording may surface a possible match for review. A search hit alone cannot establish a PR's current state or block preparation. Choose **Show technical details** to see the query, coverage and evidence. The search is bounded and may miss work. Check the linked discussion before you start.
+
+| Finding | Recommended next step |
+|---|---|
+| A matching PR is open | Review that change and offer help there. HECATE stops before creating a duplicate workspace. |
+| A matching change merged | Test the current version yourself and report any remaining problem. A merge alone cannot prove a fix. |
+| A previous attempt closed without merging | Read the discussion. This alone leaves preparation available. |
+| Only words, filenames or nearby code match | Ask for a failing example and the function involved. The technical view keeps these hints. |
+| GitHub checks failed or required results were incomplete | Check access, wait out rate limits and retry. Missing data cannot clear the issue for work. |
+
+If GitHub asks HECATE to pause, wait for the displayed interval and rerun the same command. A private or inaccessible repository may instead require checking visibility and token permissions. HECATE does not scan all open issues after a failed issue lookup. A partial investigation cannot authorize a workspace. Technical details show which checks returned evidence and the last known core and search budgets. See the [request budget](docs/ARCHITECTURE.md#github-request-budget).
+
+Preparation requires an open issue, sufficiently complete checks and a specific connection between reported behavior and a declaration found in the code. For example, a report that `refresh_cache` returns stale entries gives HECATE a concrete function to look for. Assignment, a maintainer request to wait, conflicting evidence or signs of a prior fix can also stop preparation.
+
+This check applies to **Start**, **Review plan and prepare**, `prepare` and `contribute`. The standalone `plan` command remains an investigation report. You can inspect a resumed workspace offline. Before model generation and again before patch approval, `resume` checks GitHub and compares the current issue scope and revision with the saved work. An unavailable check or a changed recommendation pauses the workflow and preserves your workspace. Retry after restoring access. If the revision or scope changed, review a new copy under a different `HECATE_WORKSPACE_DIR`. See [activity and relevance checks](docs/ARCHITECTURE.md#activity-and-relevance-checks) for limits.
+
+### Individual commands
+
 Inspect a local repository or public GitHub repository:
 
 ```bash
@@ -134,7 +175,7 @@ From the interactive home menu, choose **Discover**, open an issue and select **
 
 Opening Explain reuses the current results. It needs no model, API key, additional GitHub request or repository scan. The initial Discover search still uses GitHub.
 
-In the same opportunity, choose **Review plan and prepare** to review the selected issue's plan and preview a new workspace at the analyzed commit. Check the destination, branch, scope and open questions. Press Enter to cancel and return to the issue, or type `yes` to authorize preparation. The guided path uses the default workspace root or `HECATE_WORKSPACE_DIR`. To choose a different root for one command, use `prepare --workspace-dir`.
+In the same opportunity, choose **Review plan and prepare** to check activity for the selected issue. If the checks pass, review the plan and preview a new workspace at the analyzed commit. Check the destination, branch, scope and open questions. Press Enter to cancel and return to the issue, or type `yes` to authorize preparation. The guided path uses the default workspace root or `HECATE_WORKSPACE_DIR`. To choose a different root for one command, use `prepare --workspace-dir`.
 
 After approval, HECATE checks the clone's origin, branch, commit, Git status and stored metadata. A failed check stops preparation and leaves any reserved workspace for inspection. On success, open the reported checkout and review the suggested checks yourself. Preparing a workspace never authorizes a patch.
 
@@ -147,7 +188,7 @@ hecate plan https://github.com/owner/repo 123
 
 Planning retrieves the same cached repository snapshot and current open issues, then includes issue metadata, candidate code locations, module/import relationships, applicable heuristic test-gap signals, and relevant README/CONTRIBUTING/docs excerpts. It proposes implementation steps, test recommendations, validation commands, risks, assumptions, and unresolved questions. The command only reads and analyzes repository content; it does not implement the issue or modify the target repository. Review the plan and confirm issue scope before any future implementation.
 
-Both `plan` and `prepare` show the advisory after the change justification map. Labels such as `Opportunity/F1` and `BasePlan/F1` refer to separate findings in this review. Missing evidence, omitted results and unresolved conflicts limit what you can conclude. You still decide whether to create the workspace.
+Both `plan` and eligible `prepare` reviews show the advisory after the change justification map. Labels such as `Opportunity/F1` and `BasePlan/F1` refer to separate findings in this review. Missing evidence, omitted results and unresolved conflicts limit what you can conclude. You still decide whether to create the workspace.
 
 After reviewing a plan, prepare an isolated local clone for that issue. HECATE retrieves/analyzes the repository first (which may populate its source cache), then shows the target and asks for explicit confirmation before creating the contribution workspace:
 
@@ -287,7 +328,7 @@ The model agent has a restricted repository-reading interface, not a complete se
 
 Workspace preparation and Git operations still use path-based operations. Identity checks before and after these operations detect many workspace, checkout, or metadata substitutions, but cannot prevent every concurrent path replacement. A malicious concurrent process running as the same OS user with write access to the selected workspace parent is outside HECATE's current threat model. Capability-relative patch validation protects reads after its capabilities are established; it does not retroactively secure preparation. A prepared workspace is not an OS security sandbox. Windows path duplicate checks use ordinal case-insensitive comparison and do not prove equivalence under every volume's filesystem rules. See [SECURITY.md](docs/SECURITY.md) for the precise boundaries.
 
-When `contribute --generate` uses the native runtime, conversation context, repository excerpts, and tool results are sent to the configured model provider. Configure only a provider trusted with that repository data. Exact configured-key redaction helps prevent accidental exposure but does not replace secret management or guarantee detection of every secret. There is no general-purpose agent command or separate provider consent workflow. Provider request-size limits are separate from HTTP timeouts; see the [provider guide](docs/PROVIDERS.md).
+When `contribute --generate` uses the native runtime, conversation context, repository excerpts, and tool results are sent to the configured model provider. Configure only a provider trusted with that repository data. Exact configured-key redaction helps prevent accidental exposure but does not replace secret management or guarantee detection of every secret. Guided and resumed workflows ask before sending data. The direct `contribute --generate` command includes disclosure in the workspace preview. Provider request-size limits are separate from HTTP timeouts; see the [provider guide](docs/PROVIDERS.md).
 
 The runtime includes a real provider adapter and deterministic reliability/integration coverage. The `contribute --generate` workflow lets the model inspect through read-only tools and propose a patch, but HECATE validation and human approval are still mandatory before application. Independent review/verification is not implemented.
 

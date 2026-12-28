@@ -170,6 +170,87 @@ pub fn discover_github_contributions(input: &str) -> Result<DiscoveryReport, Str
     let checkout = client.source_checkout(&github_repository)?;
     let analysis = analyze_local_repository(&checkout)?;
     let issues = client.open_issues(&github_repository)?;
+    Ok(discovery_report(github_repository, analysis, issues))
+}
+
+pub(crate) fn guided_issue(
+    input: &str,
+    number: u64,
+) -> Result<(DiscoveryReport, crate::github::activity::Activity), String> {
+    let client = GitHubClient::new()?;
+    guided_issue_with(&client, input, number)
+}
+
+pub(crate) fn guided_issue_with(
+    client: &GitHubClient,
+    input: &str,
+    number: u64,
+) -> Result<(DiscoveryReport, crate::github::activity::Activity), String> {
+    let repo = client
+        .repository(input)
+        .map_err(|e| format!("Could not verify the repository and revision. {e}"))?;
+    let (issue, mut activity) = client
+        .activity_issue(&repo, number)
+        .map_err(|e| format!("Repository checked. Could not verify issue #{number}. {e}"))?;
+    let source = client
+        .source_checkout(&repo)
+        .map_err(|e| format!("Repository and issue checked. Could not retrieve the code. {e}"))?;
+    let analysis = analyze_local_repository(&source)?;
+    let report = discovery_report(repo, analysis, vec![issue]);
+    client.collect_activity(
+        &report.github_repository,
+        &report.issues[0],
+        report.opportunities.first().and_then(activity_path),
+        &mut activity,
+    );
+    Ok((report, activity))
+}
+
+fn activity_path(op: &ContributionOpportunity) -> Option<&str> {
+    use crate::discovery::StructuralEvidenceBasisKind::{
+        ExactIdentifierReference, ExactPathReference,
+    };
+    op.structural_evidence
+        .iter()
+        .find(|e| {
+            e.ambiguous_candidates.is_empty()
+                && e.basis
+                    .iter()
+                    .any(|b| matches!(b.kind, ExactIdentifierReference | ExactPathReference))
+        })
+        .and_then(|e| e.file.as_deref())
+}
+
+pub(crate) fn review_activity(
+    repo: &GitHubRepository,
+    op: &ContributionOpportunity,
+) -> crate::github::activity::Activity {
+    let issue = &op.issue;
+    let Ok(client) = GitHubClient::new() else {
+        return crate::github::activity::Activity::unavailable();
+    };
+    let (current, mut activity) = match client.activity_issue(repo, issue.number) {
+        Ok(pair) => pair,
+        Err(error) => {
+            let mut activity = crate::github::activity::Activity::unavailable();
+            activity.recovery = Some(error);
+            return activity;
+        }
+    };
+    if &current != issue {
+        activity
+            .gaps
+            .insert("issue changed since discovery, refresh before preparing");
+    }
+    client.collect_activity(repo, &current, activity_path(op), &mut activity);
+    activity
+}
+
+fn discovery_report(
+    github_repository: GitHubRepository,
+    analysis: RepositoryAnalysis,
+    issues: Vec<GitHubIssue>,
+) -> DiscoveryReport {
     let structural_index = analysis.structural_index();
     let opportunities = discover_opportunities_with_structural(
         &issues,
@@ -180,13 +261,13 @@ pub fn discover_github_contributions(input: &str) -> Result<DiscoveryReport, Str
         &analysis.architecture,
         &structural_index,
     );
-    Ok(DiscoveryReport {
+    DiscoveryReport {
         github_repository,
         coverage: Arc::new(build_evidence_coverage(&structural_index)),
         analysis,
         issues,
         opportunities,
-    })
+    }
 }
 
 #[allow(dead_code)] // Compatibility API for callers that only need serialized plan data.

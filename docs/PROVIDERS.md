@@ -14,9 +14,9 @@ The runtime, session, tool registry, permissions, and dispatch belong to HECATE.
 
 ## Current status
 
-The provider is configured through environment variables and is used by `contribute --generate`; there is no general-purpose agent CLI command. Streaming and MCP are not implemented. The provider method is synchronous; runtime cancellation cannot interrupt a request already in progress, so the HTTP adapter applies a bounded request timeout. There is no separate provider data-disclosure consent prompt in the CLI.
+The provider uses environment variables. Guided contributions, resume and `contribute --generate` use it only for proposal generation. Streaming and MCP are not implemented. The provider method is synchronous; runtime cancellation cannot interrupt a request already in progress, so the HTTP adapter applies a bounded request timeout. Guided and resumed workflows display the endpoint host and ask you to type `generate` before sharing data.
 
-In `contribute --generate`, contribution-plan context, registered tool definitions, tool-call arguments, and repository excerpts/results are sent to the configured model provider. Users must configure only a provider they trust with that repository data. The workspace-creation and patch-approval prompts are not a separate provider disclosure/consent step.
+During generation, contribution-plan context, registered tool definitions, tool-call arguments, and repository excerpts/results are sent to the configured model provider. Users must configure only a provider they trust with that repository data. The direct `contribute --generate` command discloses sharing before workspace confirmation and has no separate provider prompt.
 
 ## Configuration and transport behavior
 

@@ -292,6 +292,16 @@ fn plan_check(view: &PlanAdvisory<'_>) -> Option<String> {
 }
 
 pub(crate) fn summary(view: PlanAdvisory<'_>) -> String {
+    render_summary(view, false)
+}
+
+pub(super) fn hints(review: &PlanReview) -> String {
+    review
+        .with_prepare_advisory(|view| render_summary(view, true))
+        .unwrap_or_else(|| UNAVAILABLE.into())
+}
+
+fn render_summary(view: PlanAdvisory<'_>, blocked: bool) -> String {
     let (status, conflict) = match view.outcome() {
         Outcome::PrioritizedNextAction => ("Review this first", None),
         Outcome::InsufficientEvidence => ("Insufficient evidence", None),
@@ -301,8 +311,18 @@ pub(crate) fn summary(view: PlanAdvisory<'_>) -> String {
     };
     let mut out = format!("Review advisory — {status}.\n");
     let mut limits = format!(
-        "  Opportunity: {}. Base Plan: {}.\n",
+        "  {}: {}. {}: {}.\n",
+        if blocked {
+            "Issue evidence"
+        } else {
+            "Opportunity"
+        },
         source_status(view.source(Role::Opportunity)),
+        if blocked {
+            "Location evidence"
+        } else {
+            "Base Plan"
+        },
         source_status(view.source(Role::BasePlan))
     );
     if view.is_contribute() {
@@ -314,7 +334,7 @@ pub(crate) fn summary(view: PlanAdvisory<'_>) -> String {
     } else {
         limits.push_str("  Not requested: Intent, Relationships, LocalPatterns, Cargo.\n");
     }
-    if view.is_prepare() {
+    if view.is_prepare() && !blocked {
         limits.push_str("  Workspace creation still requires your confirmation.\n");
     }
     let coverage = view.coverage();

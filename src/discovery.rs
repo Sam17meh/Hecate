@@ -907,7 +907,30 @@ fn map_issue(
     matches
 }
 
-fn meaningful_tokens(value: &str) -> BTreeSet<String> {
+pub(crate) fn problem_terms(title: &str) -> BTreeSet<String> {
+    let mut terms = meaningful_tokens(&title.to_ascii_lowercase());
+    terms.retain(|t| {
+        !matches!(
+            t.as_str(),
+            "bug"
+                | "feature"
+                | "request"
+                | "enhancement"
+                | "report"
+                | "wrongly"
+                | "incorrectly"
+                | "listed"
+                | "should"
+                | "does"
+                | "fix"
+                | "returns"
+                | "fails"
+        )
+    });
+    terms
+}
+
+pub(crate) fn meaningful_tokens(value: &str) -> BTreeSet<String> {
     let mut tokens = BTreeSet::new();
     let mut current = String::new();
     let mut previous_lower = false;

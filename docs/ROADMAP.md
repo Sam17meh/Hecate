@@ -6,6 +6,8 @@ This document describes the implementation at the current repository revision. P
 
 | Stage | Status |
 |---|---|
+| Milestone F activity and readiness | Implemented. [Activity and relevance checks](ARCHITECTURE.md#activity-and-relevance-checks) precede new workspace creation and resumed generation or approval. Incomplete checks leave evidence available for investigation. |
+| Milestone E guided contribution | Implemented. [Start with a repository URL and issue number](../README.md#start-with-one-issue) to review evidence, prepare or resume a workspace, request a proposal and approve a verified local edit. Behavior checks and publication remain manual. |
 | Repository inspection and analysis | Implemented: local inventory; Rust module/dependency, symbol, import-resolution, architecture, heuristic test-gap, and evidence-backed finding analysis. |
 | GitHub contribution discovery | Implemented: public repository metadata/source archives, commit-pinned cache, paginated open issues (pull requests excluded), heuristic issue-to-code mapping and ranking. |
 | Milestone C — Guided Discover explanations | Implemented. Explain reuses retained ranking factors, matches, structural context and cited review advice. Opening the view requires no provider or additional network or repository access. |

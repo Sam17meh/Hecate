@@ -880,9 +880,6 @@ mod tests {
     use crate::workspace::{create_workspace_from_source_for_tests, preview_workspace_for_tests};
     use std::fs;
     use std::process::Command;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
     const ORIGINAL: &str = "alpha\nneedle\nomega\n";
 
     struct Fixture {
@@ -894,11 +891,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let serial = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let root = std::env::temp_dir().join(format!(
-                "hecate-patch-validation-{}-{serial}",
-                std::process::id()
-            ));
+            let root = crate::workspace::tests::test_root();
             let source = root.join("source");
             fs::create_dir_all(source.join("src")).unwrap();
             let git = |args: &[&str]| {

@@ -2993,7 +2993,7 @@ fn bounded_path(path: &str) -> (Option<String>, bool) {
     }
 }
 
-fn is_test_path(path: &str) -> bool {
+pub(crate) fn is_test_path(path: &str) -> bool {
     let normalized = path.replace('\\', "/");
     normalized.starts_with("tests/")
         || normalized.contains("/tests/")

@@ -8,6 +8,7 @@ use crate::agent::session::ContributionContext;
 use crate::application::patch_review::ValidatedReview;
 use crate::intelligence::plan::intent::BoundChangeIntent;
 use crate::terminal::escape::single_line;
+use crate::terminal::presentation::{self, Column, Mark, Report};
 use crate::workspace::WorkspaceResult;
 use std::fs;
 use std::io::{BufRead, Read, Write};
@@ -140,6 +141,7 @@ pub(crate) fn review_contribution(
     proposal: &PatchProposal,
     session: &str,
     receipt: &str,
+    detailed: bool,
     approve: impl FnOnce(ValidatedPatch, &PatchValidator, &str) -> Result<ApprovedPatch, ApprovalError>,
 ) -> Result<(), String> {
     workspace.check_plan(plan)?;
@@ -150,6 +152,7 @@ pub(crate) fn review_contribution(
         proposal,
         session,
         None,
+        detailed,
         &mut std::io::stdout(),
         |patch, validator, id| {
             for change in patch.changes() {
@@ -166,8 +169,57 @@ pub(crate) fn review_contribution(
                     )));
                 }
             }
-            println!(
-                "Paths validated inside this checkout and listed in the plan. Check intent and behavior yourself. File matches alone do not authorize edits. No tests ran."
+            presentation::item(
+                Mark::Success,
+                "All proposed files passed the path checks and appear in the plan. This does not prove the change solves the issue. No tests ran.",
+            );
+            if let Some(report) = Report::stdout() {
+                let rows: Vec<_> = patch
+                    .changes()
+                    .iter()
+                    .map(|change| {
+                        [
+                            change.path().to_owned(),
+                            if change.is_new_file() {
+                                "Create".into()
+                            } else {
+                                "Replace text".into()
+                            },
+                            if change.is_new_file() {
+                                String::new()
+                            } else {
+                                change.edit_count().to_string()
+                            },
+                        ]
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    report.table(
+                        [
+                            ("File", Column::Code),
+                            ("Operation", Column::Text),
+                            ("Edits", Column::Count)
+                        ],
+                        &rows
+                    )
+                );
+            } else {
+                for change in patch.changes() {
+                    if change.is_new_file() {
+                        println!("Create {}", single_line(change.path()));
+                    } else {
+                        println!(
+                            "Replace text in {} ({} edits)",
+                            single_line(change.path()),
+                            change.edit_count()
+                        );
+                    }
+                }
+            }
+            presentation::item(
+                Mark::Next,
+                "Read the diff below. Lines starting with - are removed and + are added. The hash identifies this exact set of changes. Press Enter to reject if unsure.",
             );
             workspace
                 .check_clean(receipt)
@@ -179,15 +231,18 @@ pub(crate) fn review_contribution(
             Ok(approved)
         },
         |approved| {
-            diff = approved.patch().summary().preview.clone();
+            if detailed {
+                diff = approved.patch().summary().preview.clone();
+            }
+            presentation::line("Applying the approved changes and checking the written files...");
             crate::agent::patch_application::apply_approved_patch(approved)
         },
     )?;
     let changes = workspace.changes(receipt);
     if let Ok(lines) = &changes {
-        println!("Git status (excluding ignored files):");
+        presentation::line("Git status (excluding ignored files):");
         if lines.is_empty() {
-            println!("  Clean");
+            presentation::item(Mark::Success, "  Clean");
         }
         for line in lines.iter().take(40) {
             println!("  {}", single_line(line));
@@ -196,7 +251,10 @@ pub(crate) fn review_contribution(
             println!("  {} more entries", lines.len() - 40);
         }
     } else {
-        println!("Git status verification incomplete. Inspect the checkout and branch manually.");
+        presentation::item(
+            Mark::Warning,
+            "Git status verification incomplete. Inspect the checkout and branch manually.",
+        );
     }
     if report.status != ApplicationStatus::AppliedAndVerified {
         return report_application(&report);
@@ -217,7 +275,9 @@ pub(crate) fn review_contribution(
             ));
         }
     }
-    println!("Verified file diff against pre-application contents:\n{diff}");
+    if detailed {
+        println!("Verified file diff against pre-application contents:\n{diff}");
+    }
     let changes = changes
         .map_err(|e| format!("Files were written. Workspace verification incomplete: {e}"))?;
     if changes.len() != report.operations.len()
@@ -236,8 +296,15 @@ pub(crate) fn review_contribution(
         print!("{}", render_application_report(&report)?);
         return Err("Workspace check incomplete. Unexpected or missing Git changes after writing. Inspect all files before continuing.".into());
     }
-    report_application(&report)?;
-    println!("No other changes reported by Git.");
+    if detailed {
+        report_application(&report)?;
+    } else {
+        presentation::item(
+            Mark::Success,
+            "Patch applied and every resulting file was verified.",
+        );
+    }
+    presentation::line("No other changes reported by Git.");
     Ok(())
 }
 
@@ -249,6 +316,7 @@ pub(crate) fn validate_approve_apply<Approve, Apply>(
     proposal: &PatchProposal,
     session_id: &str,
     intent: Option<&BoundChangeIntent<'_>>,
+    detailed: bool,
     output: &mut impl Write,
     approve: Approve,
     apply: Apply,
@@ -258,8 +326,20 @@ where
     Apply: FnOnce(ApprovedPatch) -> ApplicationReport,
 {
     let (validator, review) = ValidatedReview::validate(prepared, context, proposal, intent)
-        .map_err(|error| format!("Patch validation failed: {error}"))?;
-    let advisory = patch_review::render(&review);
+        .map_err(|error| format!("Patch validation failed: {error}. No patch was applied. Check the proposed files and their original text against the clean copy, then request a corrected proposal."))?;
+    let advisory = if detailed {
+        patch_review::render(&review)
+    } else {
+        review.with_contribution_advisory(|view,report| {
+            let mut message = view.map(crate::cli::guided::recommendation).unwrap_or_else(|| {
+                "The original evidence comparison is unavailable. Compare every change with the saved plan yourself.".into()
+            });
+            if report.is_some_and(|r| !r.limitations().is_empty()) {
+                message.push_str("\nThe comparison has limits. Check for missed files and unrelated edits.");
+            }
+            message
+        })
+    };
     let patch = review.into_patch();
     print_review_context(output, context, &prepared.path, &patch, &advisory)?;
     let approved = approve(patch, &validator, session_id).map_err(|error| match error {
@@ -270,7 +350,7 @@ where
         ApprovalError::NonInteractive => {
             "Patch approval requires interactive stdin and stdout terminals".into()
         }
-        other => format!("Patch approval failed: {other}"),
+        other => format!("Patch approval failed: {other}. No patch was applied. Review the current files before trying again."),
     })?;
     Ok(apply(approved))
 }
@@ -288,8 +368,7 @@ fn print_review_context(
     let workspace = safe_text(&workspace_path.display().to_string())?;
     let commit = safe_text(&patch.workspace().checkout_commit)?;
     let branch = safe_text(&patch.workspace().branch)?;
-    writeln!(
-        output,
+    let context_text = format!(
         "HECATE CONTRIBUTION PATCH REVIEW\n\
          Repository: {repository}\nIssue: #{issue_number} {title}\n\
          Pinned commit: {commit}\nContribution branch: {branch}\n\
@@ -297,9 +376,15 @@ fn print_review_context(
          {advisory}\nThe complete diff follows. Review it before entering the full hash.",
         patch.changes().len(),
         patch.patch_sha256(),
-    )
-    .and_then(|_| output.flush())
-    .map_err(|error| format!("Could not display patch review: {error}"))
+    );
+    let rendered = if let Some(report) = Report::stdout() {
+        report.review(&context_text)
+    } else {
+        context_text
+    };
+    writeln!(output, "{rendered}")
+        .and_then(|_| output.flush())
+        .map_err(|error| format!("Could not display patch review: {error}"))
 }
 
 pub(crate) fn render_application_report(report: &ApplicationReport) -> Result<String, String> {
@@ -317,7 +402,7 @@ pub(crate) fn render_application_report(report: &ApplicationReport) -> Result<St
             );
         }
         ApplicationStatus::RecoveryRequired => {
-            output.push_str("RECOVERY REQUIRED: inspect this workspace before continuing.\n");
+            output.push_str("RECOVERY REQUIRED: some files may still be changed. Keep all backups and inspect this workspace before continuing.\n");
         }
     }
     if let Some(error) = &report.error {
@@ -360,7 +445,27 @@ pub(crate) fn render_application_report(report: &ApplicationReport) -> Result<St
 
 pub(crate) fn report_application(report: &ApplicationReport) -> Result<(), String> {
     let rendered = render_application_report(report)?;
-    print!("{rendered}");
+    if let Some(layout) = Report::stdout() {
+        let mut lines = rendered.lines();
+        let status = if report.status == ApplicationStatus::AppliedAndVerified {
+            Mark::Success
+        } else {
+            Mark::Error
+        };
+        println!(
+            "{}",
+            layout.item(status, "", lines.next().unwrap_or_default(), 0)
+        );
+        for line in lines {
+            if line.contains("SHA-256: ") {
+                println!("{line}");
+            } else {
+                println!("{}", layout.line(line));
+            }
+        }
+    } else {
+        print!("{rendered}");
+    }
     if report.status == ApplicationStatus::AppliedAndVerified {
         Ok(())
     } else {
@@ -395,7 +500,6 @@ mod tests {
     use std::io::Cursor;
     use std::path::PathBuf;
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Fixture {
         root: PathBuf,
@@ -406,12 +510,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let root = std::env::temp_dir().join(format!(
-                "hecate-contribute-cli-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
+            let root = crate::workspace::tests::test_root();
             let source = root.join("source");
             fs::create_dir_all(source.join("src")).unwrap();
             fs::write(source.join("src/lib.rs"), "before\n").unwrap();
@@ -598,6 +697,7 @@ mod tests {
             &load_proposal(&file).unwrap(),
             "resume-test",
             &receipt,
+            false,
             |patch, validator, session| {
                 let hash = patch.patch_sha256().to_string();
                 let mut output = Vec::new();
@@ -640,6 +740,7 @@ mod tests {
                 &proposal,
                 "scope",
                 &receipt,
+                false,
                 |_, _, _| panic!("approval reached")
             )
             .unwrap_err()
@@ -653,6 +754,7 @@ mod tests {
                 &f.proposal(),
                 "resume-test",
                 &receipt,
+                false,
                 |patch, validator, session| {
                     let response = if answer == "valid" {
                         format!("approve {}\n", patch.patch_sha256())
@@ -756,6 +858,7 @@ mod tests {
             &proposal,
             "cli-test-session",
             None,
+            true,
             &mut output,
             |patch, validator, session| {
                 let hash = patch.patch_sha256().to_string();
@@ -816,6 +919,7 @@ mod tests {
             &proposal,
             "cli-test-session",
             None,
+            true,
             &mut Vec::new(),
             |patch, validator, session| {
                 approvals.set(approvals.get() + 1);
@@ -850,6 +954,7 @@ mod tests {
             &fixture.proposal(),
             "cli-test-session",
             None,
+            true,
             &mut Vec::new(),
             |_patch, _validator, _session| Err(ApprovalError::Rejected),
             |approved| {
@@ -863,6 +968,47 @@ mod tests {
             fs::read(fixture.prepared.checkout_path.join("src/lib.rs")).unwrap(),
             b"before\n"
         );
+    }
+
+    #[test]
+    fn guided_application_failure_preserves_a_file_created_after_approval() {
+        let fixture = Fixture::new();
+        let path = fixture.prepared.checkout_path.join("src/new.rs");
+        let mut output = Vec::new();
+        let report = validate_approve_apply(
+            &fixture.prepared,
+            &fixture.context,
+            &fixture.proposal(),
+            "guided",
+            None,
+            false,
+            &mut output,
+            |patch, validator, id| {
+                let answer = format!("approve {}\n", patch.patch_sha256());
+                approve_with_io(
+                    patch,
+                    validator,
+                    id,
+                    true,
+                    true,
+                    answer.as_bytes(),
+                    &mut Vec::new(),
+                )
+            },
+            |approved| {
+                fs::write(&path, "local work").unwrap();
+                crate::agent::patch_application::apply_approved_patch(approved)
+            },
+        )
+        .unwrap();
+        let summary = String::from_utf8(output).unwrap();
+        assert!(
+            summary.contains("comparison is unavailable")
+                && !summary.contains("PATCH INTELLIGENCE")
+        );
+        assert_eq!(report.status, ApplicationStatus::FailedBeforeModification);
+        assert!(report_application(&report).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "local work");
     }
 
     #[test]

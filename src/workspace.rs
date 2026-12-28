@@ -309,7 +309,7 @@ fn nonblank_configured_path(value: Option<OsString>) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-pub fn preview_workspace(
+pub(crate) fn workspace_destination(
     repository: &GitHubRepository,
     issue_number: u64,
     root: &Path,
@@ -342,7 +342,21 @@ pub fn preview_workspace(
         }
     }
     let path = parent.join(format!("issue-{issue_number}"));
-    match fs::symlink_metadata(&path) {
+    Ok(WorkspacePreview {
+        checkout_path: path.join("repository"),
+        path,
+        branch,
+    })
+}
+
+pub fn preview_workspace(
+    repository: &GitHubRepository,
+    issue_number: u64,
+    root: &Path,
+) -> Result<WorkspacePreview, String> {
+    let preview = workspace_destination(repository, issue_number, root)?;
+    let path = &preview.path;
+    match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             return Err(format!(
@@ -357,11 +371,7 @@ pub fn preview_workspace(
             ));
         }
     }
-    Ok(WorkspacePreview {
-        checkout_path: path.join("repository"),
-        path,
-        branch,
-    })
+    Ok(preview)
 }
 
 // Only the producer of the workspace can retain provenance. There is no
@@ -1722,11 +1732,15 @@ pub(crate) mod tests {
     use crate::planning::ContributionPlan;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn test_root() -> PathBuf {
+    pub(crate) fn test_root() -> PathBuf {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
         std::env::temp_dir().join(format!(
-            "hecate-workspace-test-{}-{}",
+            "hecate-workspace-test-{}-{}-{}",
             std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ))
     }

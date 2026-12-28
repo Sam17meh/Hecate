@@ -16,7 +16,8 @@ const LOGO: &[&str] = &[
     " |  _  | | |___  | |___   / ___ \\    | |   | |___",
     " |_| |_| |_____|  \\____| /_/   \\_\\   |_|   |_____|",
 ];
-const MENU_ITEMS: [(&str, &str); 7] = [
+const MENU_ITEMS: [(&str, &str); 8] = [
+    ("Start", "GitHub URL and issue number"),
     ("Inspect", "Explore a repository"),
     ("Discover", "Find contribution opportunities"),
     ("Plan", "Review an issue and plan a change"),
@@ -29,6 +30,7 @@ const MAX_PROMPT_LINE_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuAction {
+    Start,
     Inspect,
     Discover,
     Plan,
@@ -67,7 +69,7 @@ pub(crate) fn run() -> Result<(), String> {
         collect_action,
         crate::cli::dispatch_command,
         || print_help().map_err(|error| format!("Could not display command help: {error}")),
-        |error| crate::terminal::presentation::error(error),
+        crate::terminal::presentation::error,
     )
 }
 
@@ -105,7 +107,7 @@ fn run_loop(
 
 fn home(design: &Design, first: bool) -> String {
     let mut header = String::new();
-    if first && design.width >= 59 && design.height >= 19 {
+    if first && design.width >= 59 && design.height >= 20 {
         for line in LOGO {
             header.push_str(&design.paint(Tone::Navigation, line));
             header.push('\n');
@@ -243,13 +245,14 @@ fn collect_action(action: MenuAction) -> Result<CollectedCommand, String> {
 
 fn action_for_selection(index: usize) -> Option<MenuAction> {
     match index {
-        0 => Some(MenuAction::Inspect),
-        1 => Some(MenuAction::Discover),
-        2 => Some(MenuAction::Plan),
-        3 => Some(MenuAction::Prepare),
-        4 => Some(MenuAction::Contribute),
-        5 => Some(MenuAction::Help),
-        6 => Some(MenuAction::Exit),
+        0 => Some(MenuAction::Start),
+        1 => Some(MenuAction::Inspect),
+        2 => Some(MenuAction::Discover),
+        3 => Some(MenuAction::Plan),
+        4 => Some(MenuAction::Prepare),
+        5 => Some(MenuAction::Contribute),
+        6 => Some(MenuAction::Help),
+        7 => Some(MenuAction::Exit),
         _ => None,
     }
 }
@@ -276,8 +279,9 @@ fn collect_command(
             };
             Command::Discover { repository }
         }
-        MenuAction::Plan => {
-            let repository = match required_value(input, output, "Public GitHub repository")? {
+        MenuAction::Start | MenuAction::Plan => {
+            let repository = match required_value(input, output, "Public GitHub URL or owner/repo")?
+            {
                 PromptResult::Value(value) => value,
                 PromptResult::Cancelled => return Ok(CollectedCommand::Cancelled),
                 PromptResult::EndOfInput => return Ok(CollectedCommand::EndOfInput),
@@ -287,9 +291,16 @@ fn collect_command(
                 PromptResult::Cancelled => return Ok(CollectedCommand::Cancelled),
                 PromptResult::EndOfInput => return Ok(CollectedCommand::EndOfInput),
             };
-            Command::Plan {
-                repository,
-                issue_number,
+            if action == MenuAction::Start {
+                Command::Start {
+                    repository,
+                    issue_number,
+                }
+            } else {
+                Command::Plan {
+                    repository,
+                    issue_number,
+                }
             }
         }
         MenuAction::Prepare => {
@@ -406,10 +417,10 @@ fn issue_number(
             PromptResult::EndOfInput => return Ok(PromptResult::EndOfInput),
         };
         match value.trim().parse::<u64>() {
-            Ok(number) => return Ok(PromptResult::Value(number)),
-            Err(_) => writeln!(
+            Ok(number) if number > 0 => return Ok(PromptResult::Value(number)),
+            _ => writeln!(
                 output,
-                "Enter a valid unsigned issue number, or leave blank to cancel."
+                "Enter a positive issue number, or leave blank to cancel."
             )?,
         }
     }
@@ -555,7 +566,7 @@ mod tests {
                         .all(|s| measure_text_width(s) < usize::from(columns))
                 );
                 let rows = table(&MENU_ITEMS, design.width - 2);
-                assert_eq!(rows.len(), 7);
+                assert_eq!(rows.len(), 8);
                 for (row, (label, detail)) in rows.iter().zip(MENU_ITEMS) {
                     assert!(row.starts_with(label));
                     assert_eq!(row.contains(detail), columns >= 59);
@@ -604,19 +615,28 @@ mod tests {
 
     #[test]
     fn maps_every_menu_selection_including_help_and_exit() {
-        assert_eq!(action_for_selection(0), Some(MenuAction::Inspect));
-        assert_eq!(action_for_selection(1), Some(MenuAction::Discover));
-        assert_eq!(action_for_selection(2), Some(MenuAction::Plan));
-        assert_eq!(action_for_selection(3), Some(MenuAction::Prepare));
-        assert_eq!(action_for_selection(4), Some(MenuAction::Contribute));
-        assert_eq!(action_for_selection(5), Some(MenuAction::Help));
-        assert_eq!(action_for_selection(6), Some(MenuAction::Exit));
-        assert_eq!(action_for_selection(7), None);
+        assert_eq!(action_for_selection(0), Some(MenuAction::Start));
+        assert_eq!(action_for_selection(1), Some(MenuAction::Inspect));
+        assert_eq!(action_for_selection(2), Some(MenuAction::Discover));
+        assert_eq!(action_for_selection(3), Some(MenuAction::Plan));
+        assert_eq!(action_for_selection(4), Some(MenuAction::Prepare));
+        assert_eq!(action_for_selection(5), Some(MenuAction::Contribute));
+        assert_eq!(action_for_selection(6), Some(MenuAction::Help));
+        assert_eq!(action_for_selection(7), Some(MenuAction::Exit));
+        assert_eq!(action_for_selection(8), None);
     }
 
     #[test]
     fn collects_direct_command_arguments_without_reparsing_strings() {
         let mut output = Vec::new();
+        let mut start = Cursor::new(b"https://github.com/owner/repo\n0\n42\n");
+        assert_eq!(
+            collect_command(MenuAction::Start, &mut start, &mut output).unwrap(),
+            CollectedCommand::Ready(Command::Start {
+                repository: "https://github.com/owner/repo".into(),
+                issue_number: 42
+            })
+        );
         let mut inspect_input = Cursor::new(b".\n".to_vec());
         assert_eq!(
             collect_command(MenuAction::Inspect, &mut inspect_input, &mut output).unwrap(),
@@ -717,7 +737,7 @@ mod tests {
         assert!(
             String::from_utf8(output)
                 .unwrap()
-                .contains("valid unsigned issue number")
+                .contains("positive issue number")
         );
 
         let mut escaped = Cursor::new(b"\x1b\n".to_vec());
