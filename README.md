@@ -17,6 +17,23 @@
 
 ---
 
+## Getting started
+
+HECATE helps you decide whether to work on a GitHub issue. It checks for existing work, looks for relevant code and explains when the evidence is too weak to proceed. You decide whether to create a workspace and whether to apply a proposed patch.
+
+**Version 0.2.0.** Check [GitHub Releases](https://github.com/Sam17meh/Hecate/releases) for published builds. The [published 0.1.0 release](https://github.com/Sam17meh/Hecate/releases/tag/v0.1.0) predates the guided commands below. The [Windows x64 installation guide](WINDOWS.md) covers the ZIP. If you downloaded the ZIP, use the [online documentation](https://github.com/Sam17meh/Hecate/tree/main/docs) for guides outside the archive. Windows x64, Linux x64 and Apple silicon macOS have source builds tested in CI.
+
+From a checkout of this version, install current stable Rust, the native C/C++ build tools for your platform and Git. On Windows use the MSVC toolchain and Windows SDK. Then run:
+
+```sh
+cargo install --locked --path .
+hecate --version
+hecate inspect .
+hecate https://github.com/owner/repo 123
+```
+
+Make sure Cargo's bin directory is on your `PATH`. Replace the URL and number with a public repository and an open issue. Use an interactive terminal for the guided command. GitHub access requires a network connection. You can investigate without a model provider.
+
 ## The idea
 
 Contributing to an unfamiliar open-source project takes more than finding an issue and asking an AI to write code. A contributor has to understand the architecture, trace behaviour across files, investigate existing discussions, identify a problem that actually matters, implement a suitable change, and prove that the change works.
@@ -111,6 +128,8 @@ Contribution preparation uses a dedicated local clone and issue branch, separate
 The goal is not to produce a long report or maximise the number of agents. The goal is to identify a small number of changes that genuinely help a project.
 
 ## The current CLI
+
+To try this checkout without installing, run `cargo run --locked -- --help`. The examples below use the installed command.
 
 ### Start with one issue
 
@@ -334,11 +353,11 @@ The runtime includes a real provider adapter and deterministic reliability/integ
 
 ## Project status
 
-The [Milestone 9 Windows review](docs/MILESTONE_9E.md#windows-first-acceptance-scope)
-covers Windows x64 MSVC. All 526 native tests passed on the identified
-source candidate. Independent readiness review, hosted package verification
-and clean-machine testing remain open. Native Linux x64 and Apple silicon
-macOS validation are deferred to a future milestone.
+[CI for commit `b4f013f`](https://github.com/Sam17meh/Hecate/actions/runs/52359712508)
+passed formatting, compilation and tests on Windows x64 MSVC (629 tests),
+Ubuntu x64 GNU and Apple silicon macOS (630 tests each, including one Unix-only test).
+The Windows packaging workflow targets only `v0.2.0` and creates a draft for manual review.
+Hosted packaging for this revision and clean-machine installation remain unverified.
 
 **Hecate is in early implementation.** The CLI supports local inspection, public GitHub repository retrieval, Rust source analysis, open-issue retrieval, heuristic issue-to-code mapping and contribution ranking, evidence-backed draft plans, explicitly approved isolated local Git workspaces, and `contribute` flows for user-supplied or model-generated replacement/new-file proposals with full-hash approval. The model agent is limited to six read-only repository tools; patch application is restricted to validated human-approved operations. There is no general-purpose write tool, shell tool, or validation runner. Planning and reference matching remain heuristic; HECATE does not execute repository code or tests. HECATE is dual-licensed under MIT OR Apache-2.0.
 

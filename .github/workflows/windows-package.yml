@@ -3,10 +3,13 @@ name: Windows package
 on:
   push:
     tags:
-      - 'v0.1.0'
+      - 'v0.2.0'
 
 permissions:
   contents: read
+
+env:
+  PACKAGE: hecate-${{ github.ref_name }}-x86_64-pc-windows-msvc
 
 concurrency:
   group: hecate-release-${{ github.workflow }}-${{ github.ref }}
@@ -15,11 +18,12 @@ concurrency:
 jobs:
   package:
     name: Build and verify Windows x64 candidates
+    if: github.event.created && !github.event.deleted
     runs-on: windows-2022
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: x86_64-pc-windows-msvc
@@ -27,12 +31,12 @@ jobs:
         shell: pwsh
         run: ./scripts/package-windows.ps1
       - name: Upload verified package and inspection report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: hecate-v0.1.0-x86_64-pc-windows-msvc
+          name: ${{ env.PACKAGE }}
           path: |
-            dist/hecate-v0.1.0-x86_64-pc-windows-msvc.zip
-            dist/hecate-v0.1.0-x86_64-pc-windows-msvc.zip.sha256
+            dist/${{ env.PACKAGE }}.zip
+            dist/${{ env.PACKAGE }}.zip.sha256
             dist/build-inspection.txt
           if-no-files-found: error
           retention-days: 14
@@ -56,15 +60,15 @@ jobs:
           mkdir -p "$asset_dir"
           gh run download "$GITHUB_RUN_ID" \
             --repo "$GITHUB_REPOSITORY" \
-            --name hecate-v0.1.0-x86_64-pc-windows-msvc \
+            --name "$PACKAGE" \
             --dir "$asset_dir"
 
       - name: Verify release asset names and checksum
         shell: bash
         run: |
           set -euo pipefail
-          tag="v0.1.0"
-          zip_name="hecate-v0.1.0-x86_64-pc-windows-msvc.zip"
+          tag="$GITHUB_REF_NAME"
+          zip_name="$PACKAGE.zip"
           checksum_name="$zip_name.sha256"
           report_name="build-inspection.txt"
           asset_dir="$RUNNER_TEMP/hecate-release-assets"
@@ -114,19 +118,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="v0.1.0"
-          set +e
-          response="$(gh api --include "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>&1)"
-          status=$?
-          set -e
-          if [[ "$status" -eq 0 ]]; then
-            echo "A release already exists for $tag; refusing to modify or reuse it" >&2
-            exit 1
-          fi
-          if [[ "$response" =~ HTTP/[0-9.]+[[:space:]]+404 ]] || [[ "$response" == *'(HTTP 404)'* ]]; then
-            echo "No existing release found for $tag"
-          else
-            echo 'Could not safely determine whether a release already exists; aborting' >&2
+          tag="$GITHUB_REF_NAME"
+          # The tag endpoint only finds published releases. Include drafts on retries.
+          tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -Fxq -- "$tag" <<< "$tags"; then
+            echo "A release or draft already exists for $tag; refusing to modify or reuse it" >&2
             exit 1
           fi
 
@@ -135,16 +131,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="v0.1.0"
+          tag="$GITHUB_REF_NAME"
           asset_dir="$RUNNER_TEMP/hecate-release-assets"
           gh release create "$tag" \
-            "$asset_dir/hecate-v0.1.0-x86_64-pc-windows-msvc.zip" \
-            "$asset_dir/hecate-v0.1.0-x86_64-pc-windows-msvc.zip.sha256" \
+            "$asset_dir/$PACKAGE.zip" \
+            "$asset_dir/$PACKAGE.zip.sha256" \
             "$asset_dir/build-inspection.txt" \
             --repo "$GITHUB_REPOSITORY" \
             --draft \
             --verify-tag \
-            --title 'HECATE v0.1.0 for Windows x64' \
+            --title "HECATE $tag for Windows x64" \
             --notes 'Windows x64 package for x86_64-pc-windows-msvc. See WINDOWS.md in the archive for usage and runtime requirements. Clean-machine Windows 10 compatibility remains unverified.'
 
       - name: Verify draft release and report its URL
@@ -152,11 +148,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="v0.1.0"
+          tag="$GITHUB_REF_NAME"
           release="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,url,assets)"
           jq -e --arg tag "$tag" \
-            --arg zip 'hecate-v0.1.0-x86_64-pc-windows-msvc.zip' \
-            --arg checksum 'hecate-v0.1.0-x86_64-pc-windows-msvc.zip.sha256' \
+            --arg zip "$PACKAGE.zip" \
+            --arg checksum "$PACKAGE.zip.sha256" \
             --arg report 'build-inspection.txt' \
             '.tagName == $tag and .isDraft == true and ([.assets[].name] | sort) == ([$zip, $checksum, $report] | sort)' \
             <<< "$release" >/dev/null || {

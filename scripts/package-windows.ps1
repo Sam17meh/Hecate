@@ -14,8 +14,8 @@ $metadata = $metadataJson | ConvertFrom-Json
 $package = @($metadata.packages | Where-Object { $_.name -eq 'hecate' }) | Select-Object -First 1
 if ($null -eq $package) { throw 'Cargo metadata did not contain the hecate package.' }
 $version = [string]$package.version
-if ($version -ne '0.1.0') { throw "Expected package version 0.1.0, found $version." }
-if ($env:GITHUB_REF -and $env:GITHUB_REF -ne "refs/tags/v$version") {
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Expected a stable package version, found $version." }
+if ($env:GITHUB_REF -and $env:GITHUB_REF -cne "refs/tags/v$version") {
     throw "Workflow tag '$env:GITHUB_REF' does not match package version v$version."
 }
 
@@ -125,7 +125,7 @@ $archive = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
 $extractedDir = Join-Path $runnerTemp "hecate-verify-$([guid]::NewGuid().ToString('N'))"
 try {
     $actualEntries = @($archive.Entries | ForEach-Object { $_.FullName } | Sort-Object)
-    if (Compare-Object -ReferenceObject $expectedEntries -DifferenceObject $actualEntries) {
+    if (Compare-Object -ReferenceObject $expectedEntries -DifferenceObject $actualEntries -CaseSensitive) {
         throw "Archive contents mismatch. Found: $($actualEntries -join ', ')"
     }
     [System.IO.Compression.ZipFileExtensions]::ExtractToDirectory($archive, $extractedDir)
@@ -137,6 +137,8 @@ try {
     if ($LASTEXITCODE -ne 0 -or $packagedVersion -ne "hecate $version") {
         throw "Packaged executable version check failed: '$packagedVersion'."
     }
+    $null = & (Join-Path $extractedDir 'hecate.exe') --help
+    if ($LASTEXITCODE -ne 0) { throw 'Packaged executable --help failed.' }
 } finally {
     Remove-Item -LiteralPath $extractedDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $buildRoot -Recurse -Force -ErrorAction SilentlyContinue
