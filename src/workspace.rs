@@ -1805,8 +1805,16 @@ pub(crate) mod tests {
                     fs::File::create_new("started").unwrap();
                     std::thread::sleep(Duration::from_secs(30));
                 }
-                "stderr" => std::io::stderr().write_all(&[b'e'; 65537]).unwrap(),
-                "stdout" => std::io::stdout().write_all(&[b'o'; 65537]).unwrap(),
+                "stderr" | "stdout" | "fast-exit" => {
+                    if mode == "stdout" {
+                        std::io::stdout().write_all(&[b'o'; 65537]).unwrap();
+                    } else {
+                        std::io::stderr().write_all(&[b'e'; 65537]).unwrap();
+                    }
+                    if mode == "fast-exit" {
+                        std::process::exit(0);
+                    }
+                }
                 "both" => {
                     std::io::stderr().write_all(&[b'e'; 32768]).unwrap();
                     std::io::stdout().write_all(&[b'o'; 32768]).unwrap();
@@ -1834,8 +1842,8 @@ pub(crate) mod tests {
         assert_eq!(output.status.code(), Some(17));
         assert!(output.stdout.ends_with(&[b'o'; 32768]));
         assert!(output.stderr.ends_with(&[b'e'; 32768]));
-        for mode in ["stdout", "stderr"] {
-            assert_eq!(run(mode, 10).unwrap_err(), Error::Limit);
+        for mode in ["stdout", "stderr", "fast-exit"] {
+            assert_eq!(run(mode, 10).unwrap_err(), Error::Limit, "{mode}");
         }
         for mode in ["stall", "launcher"] {
             let start = std::time::Instant::now();

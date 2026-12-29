@@ -23,24 +23,53 @@ fn nonblocking(pipe: &impl std::os::fd::AsFd) -> Result<()> {
 }
 
 #[cfg(unix)]
-struct Group;
+struct Group {
+    verify_after_reap: Option<rustix::process::Pid>,
+}
 #[cfg(unix)]
 impl Group {
     fn prepare(cmd: &mut Command) -> Result<Self> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
-        Ok(Self)
+        Ok(Self {
+            verify_after_reap: None,
+        })
     }
     fn start(&mut self, _: &Child, _: &Control) -> Result<()> {
         Ok(())
     }
     fn empty(&self) -> Result<bool> {
-        Ok(true)
-    } // Only direct, non-daemonizing Git is supported here.
+        let Some(pid) = self.verify_after_reap else {
+            return Ok(true); // Only direct, non-daemonizing Git is supported here.
+        };
+        // Never send another destructive signal after reaping (PID reuse).
+        match rustix::process::test_kill_process_group(pid) {
+            Err(rustix::io::Errno::SRCH) => Ok(true),
+            Ok(()) => Ok(false),
+            Err(_) => Err(Error::AccountingFailed),
+        }
+    }
     fn terminate(&mut self, child: &mut Child) -> Result<()> {
         use rustix::process::{Pid, Signal, kill_process_group};
         let pid = Pid::from_raw(child.id() as i32).ok_or(Error::TerminationFailed)?;
-        kill_process_group(pid, Signal::KILL).map_err(|_| Error::TerminationFailed)
+        self.signal_result(pid, kill_process_group(pid, Signal::KILL))
+    }
+    fn signal_result(
+        &mut self,
+        pid: rustix::process::Pid,
+        result: rustix::io::Result<()>,
+    ) -> Result<()> {
+        use rustix::io::Errno;
+        match result {
+            Ok(()) => Ok(()),
+            // Darwin skips zombies when signaling a group and can return EPERM
+            // for an exiting leader. Require both a reap and a missing group.
+            Err(e) if e == Errno::SRCH || (cfg!(target_os = "macos") && e == Errno::PERM) => {
+                self.verify_after_reap = Some(pid);
+                Ok(())
+            }
+            Err(_) => Err(Error::TerminationFailed),
+        }
     }
 }
 
@@ -286,6 +315,37 @@ fn confirm_stop(
             reap: exit.is_err() || termination == Err(Error::ReapFailed),
             timeout: exit == Ok(false),
         };
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn exit_during_limit_cleanup_requires_a_missing_group() {
+    use rustix::{io::Errno, process::Pid};
+    // Simulate the signal result without ever signaling a recycled PID.
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.arg("--list").stdout(Stdio::null());
+    let mut group = Group::prepare(&mut cmd).unwrap();
+    let mut child = cmd.spawn().unwrap();
+    let pid = Pid::from_raw(child.id() as i32).unwrap();
+    child.wait().unwrap();
+    for errno in [Errno::SRCH, Errno::PERM] {
+        let result = group.signal_result(pid, Err(errno));
+        if errno == Errno::PERM && !cfg!(target_os = "macos") {
+            assert_eq!(result, Err(Error::TerminationFailed));
+            continue;
+        }
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            confirm_stop(Instant::now(), Error::Limit, result, || group.empty()),
+            Error::Limit
+        );
+        let live = group.signal_result(rustix::process::getpgrp(), Err(errno));
+        assert_eq!(live, Ok(()));
+        assert!(matches!(
+            confirm_stop(Instant::now(), Error::Limit, live, || group.empty()),
+            Error::CleanupFailed { timeout: true, .. }
+        ));
     }
 }
 
