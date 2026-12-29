@@ -12,7 +12,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const PLAN_SCHEMA_VERSION: u32 = 1;
 const WORKSPACE_SCHEMA_VERSION: u32 = 1;
@@ -138,6 +138,9 @@ impl WorkspaceResult {
             return Err("Preparation receipt mismatch. Check the workspace path and original receipt. Do not trust replacement metadata.".into());
         }
         let plan = decode_plan(&bytes)?;
+        if plan.issue_body_sha256.is_none() {
+            return Err("This older plan lacks a full issue description digest. Keep the existing workspace and prepare a fresh copy in another directory.".into());
+        }
         let verified = validate_prepared_workspace_capabilities(
             &result.workspace_parent_capability,
             &result.workspace_name,
@@ -1467,6 +1470,15 @@ fn validate_plan(plan: &ContributionPlan) -> Result<(), String> {
     if plan.issue_number == 0 {
         return Err("Stored plan has an invalid zero issue number".to_string());
     }
+    if plan
+        .issue_body_sha256
+        .as_ref()
+        .is_some_and(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(
+            "Invalid issue description digest in stored plan. Prepare a fresh copy.".into(),
+        );
+    }
     if plan.issue_title.trim().is_empty() {
         return Err("Stored plan has an empty issue title".to_string());
     }
@@ -1672,9 +1684,7 @@ fn git_command<const N: usize>(
         command.current_dir(directory);
     }
     command.env("GIT_TERMINAL_PROMPT", "0");
-    command
-        .output()
-        .map_err(|error| format!("Could not execute Git; ensure Git is installed: {error}"))
+    run_workspace_git(&mut command, args[0])
 }
 
 fn git_workspace_command<const N: usize>(
@@ -1708,9 +1718,39 @@ fn git_workspace_command<const N: usize>(
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", isolated_global_config)
         .env("GIT_LFS_SKIP_SMUDGE", "1");
-    command.output().map_err(|error| {
-        format!("Could not execute isolated Git; ensure Git is installed: {error}")
-    })
+    run_workspace_git(&mut command, args[0])
+}
+
+fn run_workspace_git(command: &mut Command, operation: &str) -> Result<Output, String> {
+    let seconds = match operation {
+        "clone" => 300,
+        "ls-remote" => 60,
+        _ => 30,
+    };
+    crate::application::verified_git::capture_workspace(
+        command,
+        Duration::from_secs(seconds),
+        &crate::agent::CancellationToken::default(),
+    )
+    .map_err(|error| git_process_error(operation, error))
+}
+
+fn git_process_error(operation: &str, error: crate::application::verified_git::Error) -> String {
+    use crate::application::verified_git::Error;
+    let reason = match error {
+        Error::Timeout => "timed out. Check your connection and repository size before retrying",
+        Error::Cancelled => "was cancelled",
+        Error::Limit => "exceeded the 64 KiB output limit on stdout or stderr",
+        Error::CleanupFailed { .. }
+        | Error::TerminationFailed
+        | Error::ReapFailed
+        | Error::AccountingFailed => {
+            "stopped without confirmed cleanup. Check for running Git processes and inspect the workspace before retrying"
+        }
+        Error::Unsupported => "could not be isolated on this system",
+        _ => "could not run. Check that Git is installed and accessible",
+    };
+    format!("Git {operation} {reason}.")
 }
 
 fn ensure_success(operation: &str, output: Output) -> Result<Output, String> {
@@ -1743,6 +1783,72 @@ pub(crate) mod tests {
                 .as_nanos(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    #[test]
+    fn bounded_workspace_git_stops_stalls_and_caps_both_pipes() {
+        use crate::agent::CancellationToken;
+        use crate::application::verified_git::{Error, capture_workspace};
+        // Re-enter only this test to simulate Git without relying on a shell or network.
+        if let Ok(mode) = std::env::var("HECATE_TEST_WORKSPACE_CHILD") {
+            match mode.as_str() {
+                "launcher" => {
+                    // Leave the descendant holding both pipes after the launcher exits.
+                    let _descendant = Command::new(std::env::current_exe().unwrap())
+                        .args(std::env::args_os().skip(1))
+                        .env("HECATE_TEST_WORKSPACE_CHILD", "stall")
+                        .spawn()
+                        .unwrap();
+                    return;
+                }
+                "stall" => {
+                    fs::File::create_new("started").unwrap();
+                    std::thread::sleep(Duration::from_secs(30));
+                }
+                "stderr" => std::io::stderr().write_all(&[b'e'; 65537]).unwrap(),
+                "stdout" => std::io::stdout().write_all(&[b'o'; 65537]).unwrap(),
+                "both" => {
+                    std::io::stderr().write_all(&[b'e'; 32768]).unwrap();
+                    std::io::stdout().write_all(&[b'o'; 32768]).unwrap();
+                    std::process::exit(17);
+                }
+                _ => panic!("Unknown test case"),
+            }
+            return;
+        }
+        let root = test_root();
+        fs::create_dir(&root).unwrap();
+        let cancel = CancellationToken::default();
+        let run = |mode: &str, seconds| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.current_dir(&root)
+                .args([
+                    "--exact",
+                    "workspace::tests::bounded_workspace_git_stops_stalls_and_caps_both_pipes",
+                    "--nocapture",
+                ])
+                .env("HECATE_TEST_WORKSPACE_CHILD", mode);
+            capture_workspace(&mut cmd, Duration::from_secs(seconds), &cancel)
+        };
+        let output = run("both", 10).unwrap();
+        assert_eq!(output.status.code(), Some(17));
+        assert!(output.stdout.ends_with(&[b'o'; 32768]));
+        assert!(output.stderr.ends_with(&[b'e'; 32768]));
+        for mode in ["stdout", "stderr"] {
+            assert_eq!(run(mode, 10).unwrap_err(), Error::Limit);
+        }
+        for mode in ["stall", "launcher"] {
+            let start = std::time::Instant::now();
+            let error = run(mode, 3).unwrap_err();
+            fs::remove_file(root.join("started")).unwrap();
+            // Unconfirmed cleanup is a distinct error.
+            assert_eq!(error, Error::Timeout, "{mode}");
+            assert!(git_process_error("clone", error).contains("Git clone timed out"));
+            assert!(start.elapsed() < Duration::from_secs(10));
+        }
+        cancel.cancel();
+        assert_eq!(run("stall", 10).unwrap_err(), Error::Cancelled);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1801,6 +1907,7 @@ pub(crate) mod tests {
             comments: 0,
             expected_outcome: "The behavior is corrected".into(),
             interpretation: "A reported behavior requires investigation".into(),
+            issue_body_sha256: Some(crate::planning::issue_body_digest("")),
             locations: vec![],
             documents: vec![],
             steps: vec!["Review the behavior".into()],
@@ -2365,6 +2472,34 @@ pub(crate) mod tests {
                 .unwrap_err();
         assert!(error.contains("Git could not clone repository"));
         assert!(preview.path.is_dir());
+        assert!(!preview.path.join(".hecate/plan-v1.json").exists());
+        assert!(!preview.path.join(".hecate/workspace-v1.json").exists());
+        let _ = fs::remove_dir_all(source);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn legacy_description_is_readable_but_cannot_resume() {
+        let mut old = plan();
+        old.issue_body_sha256 = Some("invalid".into());
+        assert!(
+            encode_plan(&old)
+                .unwrap_err()
+                .contains("description digest")
+        );
+        old.issue_body_sha256 = None;
+        let source = init_source_repository();
+        let root = test_root();
+        let mut repo = repository();
+        repo.commit = git_text(&source, ["rev-parse", "HEAD"]).unwrap();
+        let preview = preview_workspace(&repo, 123, &root).unwrap();
+        let ws =
+            create_workspace_from_source(&repo, &old, &preview, source.to_str().unwrap()).unwrap();
+        assert_eq!(load_plan(&ws.plan_path).unwrap(), old);
+        let err = WorkspaceResult::resume(&ws.path, &ws.receipt().unwrap()).unwrap_err();
+        assert!(err.contains("older plan") && err.contains("fresh copy"));
+        assert!(ws.plan_path.exists());
+        drop(ws);
         let _ = fs::remove_dir_all(source);
         let _ = fs::remove_dir_all(root);
     }

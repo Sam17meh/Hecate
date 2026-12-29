@@ -45,8 +45,7 @@ pub fn analyze_rust_file(source_code: &str, file_path: &str) -> Result<Vec<Symbo
     let mut symbols = Vec::new();
     let mut scope = Vec::new();
 
-    let normalized_path = file_path.replace('\\', "/");
-    let path_is_test = normalized_path.starts_with("tests/") || normalized_path.contains("/tests/");
+    let path_is_test = crate::inspection::is_test_path(file_path);
 
     collect_symbols(
         tree.root_node(),
@@ -100,20 +99,16 @@ pub fn analyze_repository(
     })
 }
 
-fn node_has_test_attribute(node: Node, source_code: &str) -> bool {
-    let mut cursor = node.walk();
-
-    for child in node.children(&mut cursor) {
-        if child.kind() == "attribute_item" {
-            if let Ok(attribute) = child.utf8_text(source_code.as_bytes()) {
-                if attribute.contains("cfg(test)") || attribute.contains("#[test]") {
-                    return true;
-                }
-            }
-        }
-    }
-
-    false
+pub(super) fn is_test_attribute(attribute: &str) -> bool {
+    let Some(inner) = attribute
+        .trim()
+        .strip_prefix("#[")
+        .and_then(|s| s.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let path = inner.split('(').next().unwrap_or_default().trim();
+    path == "test" || path.ends_with("::test")
 }
 
 fn extract_visibility(node: Node, source_code: &str) -> Result<Option<String>, String> {
@@ -141,7 +136,22 @@ fn collect_symbols(
 ) -> Result<(), String> {
     let mut cursor = parent_node.walk();
 
+    // Rust outer attributes are siblings of the item they annotate.
+    let mut test_attribute = false;
     for node in parent_node.named_children(&mut cursor) {
+        match node.kind() {
+            "attribute_item" => {
+                let attr = node
+                    .utf8_text(source_code.as_bytes())
+                    .map_err(|e| e.to_string())?;
+                test_attribute |= is_test_attribute(attr)
+                    || attr.split_whitespace().collect::<String>() == "#[cfg(test)]";
+                continue;
+            }
+            "line_comment" | "block_comment" => continue,
+            _ => {}
+        }
+        let annotated_test = std::mem::take(&mut test_attribute);
         let kind = match node.kind() {
             "function_item" | "function_signature_item" => Some("function"),
             "struct_item" => Some("struct"),
@@ -166,9 +176,8 @@ fn collect_symbols(
             String::new()
         };
 
-        let is_test = inside_test
-            || node_has_test_attribute(node, source_code)
-            || (node.kind() == "mod_item" && name == "tests");
+        let is_test =
+            inside_test || annotated_test || (node.kind() == "mod_item" && name == "tests");
 
         if let Some(kind) = kind {
             if !name.is_empty() {

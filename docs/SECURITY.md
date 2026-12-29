@@ -34,6 +34,8 @@ Recognizable credential assignments, token formats, and private-key blocks are r
 
 No model-controlled command or path is passed as an executable command. Workspace creation uses fixed Git operations, disables system/global Git configuration, isolates hooks, and skips Git LFS smudging. `read_diff` launches a fixed `git diff HEAD -- ...` invocation, clears the child environment except for required platform variables and `PATH`, disables system/global config, terminal prompts, pagers, external diff, text conversion, fsmonitor, and external attributes files, and bounds time/output.
 
+Workspace Git commands have per-command deadlines of 5 minutes for cloning, 60 seconds for remote revision lookup and 30 seconds for local checks. These allow extra time for network transfers and reserve part of each deadline for process cleanup. Each output stream is limited to 64 KiB. Timeouts and overflow fail the operation. A failed clone may leave a reserved directory for manual inspection, without the metadata required for resume.
+
 Git is still a native process operating on workspace metadata. Fixed arguments and environment controls reduce exposure; they do not turn Git into a sandbox. Do not introduce arbitrary Git subcommands, external diff drivers, filters, hooks, or executable repository tooling without a separate security design.
 
 ### Verified Git evidence (internal, opt-in)

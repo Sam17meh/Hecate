@@ -202,32 +202,10 @@ fn collect_test_calls(
 }
 
 fn is_test_function(attributes: &[Node], source: &str) -> bool {
-    for attribute_node in attributes {
-        let Ok(attribute) = attribute_node.utf8_text(source.as_bytes()) else {
-            continue;
-        };
-
-        let attribute = attribute.trim();
-
-        if attribute.contains("cfg(test)") {
-            continue;
-        }
-
-        let path = attribute
-            .strip_prefix("#[")
-            .and_then(|value| value.strip_suffix(']'))
-            .unwrap_or(attribute)
-            .split('(')
-            .next()
-            .unwrap_or("")
-            .trim();
-
-        if path == "test" || path.ends_with("::test") {
-            return true;
-        }
-    }
-
-    false
+    attributes.iter().any(|node| {
+        node.utf8_text(source.as_bytes())
+            .is_ok_and(super::symbols::is_test_attribute)
+    })
 }
 
 fn collect_call_expressions(

@@ -146,7 +146,7 @@ pub(crate) fn review_contribution(
 ) -> Result<(), String> {
     workspace.check_plan(plan)?;
     let mut diff = String::new();
-    let report = validate_approve_apply(
+    let mut report = validate_approve_apply(
         workspace,
         context,
         proposal,
@@ -238,6 +238,13 @@ pub(crate) fn review_contribution(
             crate::agent::patch_application::apply_approved_patch(approved)
         },
     )?;
+    // Report leftovers before Git or file verification can return early.
+    if report.status == ApplicationStatus::AppliedAndVerified
+        && let Some(warning) = recovery_warning(&report)
+    {
+        println!("{warning}");
+        report.recovery_artifacts.clear(); // Avoid repeating the notice in the detailed report.
+    }
     let changes = workspace.changes(receipt);
     if let Ok(lines) = &changes {
         presentation::line("Git status (excluding ignored files):");
@@ -387,6 +394,19 @@ fn print_review_context(
         .map_err(|error| format!("Could not display patch review: {error}"))
 }
 
+pub(crate) fn recovery_warning(report: &ApplicationReport) -> Option<String> {
+    if report.recovery_artifacts.is_empty() {
+        return None;
+    }
+    let mut text = String::from(
+        "Warning: inspect these preserved recovery files in the checkout (do not delete automatically):",
+    );
+    for path in &report.recovery_artifacts {
+        text.push_str(&format!("\n  {}", single_line(path)));
+    }
+    Some(text)
+}
+
 pub(crate) fn render_application_report(report: &ApplicationReport) -> Result<String, String> {
     let mut output = String::new();
     match report.status {
@@ -433,12 +453,9 @@ pub(crate) fn render_application_report(report: &ApplicationReport) -> Result<St
             output.push_str(&format!("    detail: {}\n", safe_text(detail)?));
         }
     }
-    if !report.recovery_artifacts.is_empty() {
-        output.push_str("Preserved recovery locations (do not delete automatically):\n");
-        for artifact in &report.recovery_artifacts {
-            output.push_str(&format!("  {}\n", safe_text(artifact)?));
-        }
-        output.push_str("Inspect the workspace and recovery files manually before any retry.\n");
+    if let Some(warning) = recovery_warning(report) {
+        output.push_str(&warning);
+        output.push('\n');
     }
     Ok(output)
 }
@@ -552,6 +569,7 @@ mod tests {
                 comments: 0,
                 expected_outcome: "Updated behavior".into(),
                 interpretation: "A possible issue".into(),
+                issue_body_sha256: Some(crate::planning::issue_body_digest("")),
                 locations: ["src/lib.rs", "src/new.rs"]
                     .into_iter()
                     .map(|file| crate::planning::PlannedLocation {

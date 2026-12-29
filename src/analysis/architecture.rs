@@ -57,8 +57,7 @@ pub fn build_architecture_map(
     let mut files = BTreeMap::<String, FileNode>::new();
 
     for path in &repository.source_files {
-        let normalized = path.replace('\\', "/");
-        let is_test_file = normalized.starts_with("tests/") || normalized.contains("/tests/");
+        let is_test_file = crate::inspection::is_test_path(path);
 
         files.insert(
             path.clone(),

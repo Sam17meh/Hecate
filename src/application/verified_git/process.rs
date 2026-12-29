@@ -1,12 +1,12 @@
 //! The protocol runs on the calling thread. A surviving pipe owner cannot
 //! force a blocking read, write, join or final EOF wait.
 use super::*;
-use std::process::{Child, ChildStdin, ChildStdout};
+use std::process::{Child, ChildStdin, ChildStdout, ExitStatus, Output};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-use windows::{Group, nonblocking};
+use windows::{Group, nonblocking, read_available};
 
 #[cfg(all(test, windows))]
 thread_local! {
@@ -66,10 +66,7 @@ impl Control<'_> {
 }
 impl Read for Pipe<'_, ChildStdout> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        #[cfg(windows)]
-        return self.1.poll_io(|| windows::read_available(&mut self.0, b));
-        #[cfg(unix)]
-        self.1.poll_io(|| self.0.read(b))
+        self.1.poll_io(|| read_available(&mut self.0, b))
     }
 }
 impl Write for Pipe<'_, ChildStdin> {
@@ -101,13 +98,7 @@ pub(super) fn run<T>(
     executable: &std::fs::File,
     read: impl FnOnce(&mut dyn Write, &mut dyn BufRead) -> Result<T>,
 ) -> Result<T> {
-    control.check()?;
-    let reserve = (control.deadline.saturating_duration_since(Instant::now()) / 4)
-        .min(Duration::from_secs(1));
-    let active = Control {
-        cancel: control.cancel,
-        deadline: control.deadline - reserve,
-    };
+    let active = control.active()?;
     let mut group = Group::prepare(cmd)?;
     same_executable(executable, cmd)?;
     active.check()?;
@@ -132,6 +123,111 @@ pub(super) fn run<T>(
         }
         Ok(value)
     })();
+    let (value, status) = finish(group, child, control, &active, result)?;
+    if status.success() {
+        Ok(value)
+    } else {
+        Err(Error::Unavailable)
+    }
+}
+
+impl Control<'_> {
+    fn active(&self) -> Result<Control<'_>> {
+        self.check()?;
+        let reserve = (self.deadline.saturating_duration_since(Instant::now()) / 4)
+            .min(Duration::from_secs(1));
+        Ok(Control {
+            cancel: self.cancel,
+            deadline: self.deadline - reserve,
+        })
+    }
+}
+
+// Workspace commands need separate diagnostics and must retain nonzero exit statuses.
+pub(crate) fn capture_workspace(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<Output> {
+    let control = Control {
+        cancel,
+        deadline: Instant::now() + timeout,
+    };
+    let active = control.active()?;
+    let mut group = Group::prepare(cmd)?;
+    active.check()?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let result = (|| {
+        let mut out = child.stdout.take().unwrap();
+        let mut err = child.stderr.take().unwrap();
+        #[cfg(unix)]
+        {
+            nonblocking(&out)?;
+            nonblocking(&err)?;
+        }
+        group.start(&child, &active)?;
+        loop {
+            active.check()?;
+            let before = stdout.len() + stderr.len();
+            // One chunk per stream per turn so a busy pipe cannot starve the other.
+            let out_done = drain_one(|buf| read_available(&mut out, buf), &mut stdout)?;
+            let err_done = drain_one(|buf| read_available(&mut err, buf), &mut stderr)?;
+            if out_done && err_done {
+                return Ok(());
+            }
+            if before == stdout.len() + stderr.len() {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    })();
+    let ((), status) = finish(group, child, &control, &active, result)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(unix)]
+fn read_available(pipe: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    pipe.read(buf)
+}
+
+fn drain_one(
+    read: impl FnOnce(&mut [u8]) -> io::Result<usize>,
+    bytes: &mut Vec<u8>,
+) -> Result<bool> {
+    let mut buf = [0; 8192];
+    match read(&mut buf) {
+        Ok(0) => return Ok(true),
+        Ok(n) if bytes.len() + n > 64 * 1024 => return Err(Error::Limit),
+        Ok(n) => bytes.extend_from_slice(&buf[..n]),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            ()
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(false)
+}
+
+fn finish<T>(
+    group: Group,
+    mut child: Child,
+    control: &Control,
+    active: &Control,
+    result: Result<T>,
+) -> Result<(T, ExitStatus)> {
     let value = match active.check().and(result) {
         Ok(value) => value,
         Err(e) => return Err(cleanup(group, &mut child, control.deadline, e)),
@@ -142,8 +238,7 @@ pub(super) fn run<T>(
         }
         match child.try_wait() {
             Ok(Some(status)) => match group.empty() {
-                Ok(true) if status.success() => return Ok(value),
-                Ok(true) => return Err(Error::Unavailable),
+                Ok(true) => return Ok((value, status)),
                 Ok(false) => (),
                 Err(e) => return Err(cleanup(group, &mut child, control.deadline, e)),
             },

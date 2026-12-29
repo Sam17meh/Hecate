@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 mod process;
 mod storage;
+pub(crate) use process::capture_workspace;
 use process::run;
 #[cfg(test)]
 mod tests;

@@ -939,6 +939,7 @@ mod tests {
                 comments: 0,
                 expected_outcome: "correct behavior".into(),
                 interpretation: "update source".into(),
+                issue_body_sha256: Some(crate::planning::issue_body_digest("")),
                 locations: vec![],
                 documents: vec![],
                 steps: vec![],

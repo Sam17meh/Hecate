@@ -27,9 +27,12 @@ pub(super) fn nonblocking(pipe: &impl AsRawHandle) -> Result<()> {
     Ok(())
 }
 
-// ChildStdout lacks FILE_WRITE_ATTRIBUTES. Only this reader owns the read end,
+// ChildStdout and ChildStderr lack FILE_WRITE_ATTRIBUTES. Only this reader owns the read end,
 // so bytes observed by PeekNamedPipe cannot be consumed by another reader.
-pub(super) fn read_available(pipe: &mut ChildStdout, buf: &mut [u8]) -> io::Result<usize> {
+pub(super) fn read_available(
+    pipe: &mut (impl Read + AsRawHandle),
+    buf: &mut [u8],
+) -> io::Result<usize> {
     use std::ptr::null_mut;
     use windows_sys::Win32::{Foundation::ERROR_BROKEN_PIPE, System::Pipes::PeekNamedPipe};
     let mut available = 0;

@@ -367,6 +367,114 @@ fn newer_timeline_lead_survives_stale_search_and_closed_list() {
 }
 
 #[test]
+fn resume_checks_the_full_description_beyond_the_excerpt() {
+    let long_report = || {
+        let mut report = readiness::credible_fixture();
+        report.opportunities[0]
+            .issue
+            .body
+            .push_str(&" context".repeat(110));
+        report.issues[0] = report.opportunities[0].issue.clone();
+        report
+    };
+    let mut report = long_report();
+    let commit = report.github_repository.commit.clone();
+    let saved = &PlanReview::generate(&report, 1).unwrap().into_plan();
+    assert!(reassess(saved, &commit, false, Ok((long_report(), open()))).is_ok());
+    report.opportunities[0]
+        .issue
+        .body
+        .push_str(" Keep the public API unchanged.");
+    report.issues[0] = report.opportunities[0].issue.clone();
+    let current = PlanReview::generate(&report, 1).unwrap();
+    assert_eq!(saved.interpretation, current.plan().interpretation);
+    assert_ne!(saved.issue_body_sha256, current.plan().issue_body_sha256);
+    assert!(!same_scope(saved, current.plan()));
+    assert!(
+        reassess(saved, &commit, false, Ok((report, open())))
+            .unwrap_err()
+            .contains("scope changed")
+    );
+    let mut legacy = saved.clone();
+    legacy.issue_body_sha256 = None;
+    assert!(!same_scope(&legacy, &legacy));
+}
+
+#[test]
+fn rust_test_declarations_cannot_authorize_preparation() {
+    let issue = readiness::credible_fixture().issues.remove(0);
+    let root = workspace::tests::test_root();
+    fs::create_dir_all(root.join("src")).unwrap();
+    for (path, source, allowed) in [
+        ("src/cache.rs", "#[test]\nfn refresh_cache() {}", false),
+        (
+            "src/cache.rs",
+            "#[tokio::test] async fn refresh_cache() {}",
+            false,
+        ),
+        (
+            "src/cache.rs",
+            "#[cfg(test)] mod checks { pub fn refresh_cache() {} }",
+            false,
+        ),
+        (
+            "src/cache.rs",
+            "#[test] fn check() {} pub fn refresh_cache() {}",
+            true,
+        ),
+        ("src/cache_test.rs", "pub fn refresh_cache() {}", false),
+    ] {
+        fs::write(root.join(path), source).unwrap();
+        let report = crate::intelligence::plan::tests::discover_issue(&root, issue.clone());
+        gate(&report, &open(), allowed);
+        let file = report
+            .analysis
+            .architecture
+            .files
+            .iter()
+            .find(|f| f.path == path)
+            .unwrap();
+        assert_eq!(file.is_test_file, path.ends_with("_test.rs"));
+        assert_eq!(
+            file.symbols
+                .iter()
+                .find(|s| s.name == "refresh_cache")
+                .unwrap()
+                .is_test,
+            !allowed
+        );
+        fs::remove_file(root.join(path)).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_path_conventions_cannot_authorize_preparation() {
+    let mut d = readiness::credible_fixture();
+    gate(&d, &open(), true);
+    for &path in crate::inspection::TEST_PATHS {
+        for e in &mut d.opportunities[0].structural_evidence {
+            e.file = Some(path.into());
+        }
+        let review = PlanReview::generate(&d, 1).unwrap();
+        assert!(
+            review
+                .plan()
+                .change_justifications
+                .iter()
+                .any(|r| r.path.as_deref() == Some(path))
+        );
+        assert!(
+            readiness::decide(&review, &d.issues[0], &open())
+                .path
+                .is_none(),
+            "{path}"
+        );
+        gate(&d, &open(), false);
+    }
+}
+
+#[test]
 fn stale_or_unavailable_reviews_cannot_authorize_resume() {
     let d = readiness::credible_fixture();
     let review = PlanReview::generate(&d, 1).unwrap();

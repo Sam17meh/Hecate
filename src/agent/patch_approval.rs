@@ -607,6 +607,7 @@ mod tests {
                 comments: 0,
                 expected_outcome: "update source".into(),
                 interpretation: "small change".into(),
+                issue_body_sha256: Some(crate::planning::issue_body_digest("")),
                 locations: vec![],
                 documents: vec![],
                 steps: vec!["update source".into()],

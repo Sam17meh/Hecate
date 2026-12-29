@@ -1497,6 +1497,7 @@ mod tests {
                 comments: 0,
                 expected_outcome: "A reliable refresh".into(),
                 interpretation: "Investigate cache behavior".into(),
+                issue_body_sha256: Some(crate::planning::issue_body_digest("")),
                 locations: vec![],
                 documents: vec![],
                 steps: vec!["Inspect".into()],

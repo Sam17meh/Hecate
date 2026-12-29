@@ -49,7 +49,10 @@ pub(crate) fn relevance(plan: &ContributionPlan, row: &planning::ChangeJustifica
             declaration_id:Some(_), basis, ambiguous_candidates,..}
         if ambiguous_candidates.is_empty() && basis.contains(&PlanStructuralBasis::ExactIdentifierReference)));
     if !declared
-        || planning::is_test_path(path)
+        || crate::inspection::is_test_path(path)
+        || row
+            .roles
+            .contains(&planning::ChangeCandidateRole::TestPathCandidate)
         || row.evidence_truncated
         || row
             .uncertainties

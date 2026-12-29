@@ -136,6 +136,8 @@ enum Fault {
     VerifyAt(usize),
     #[cfg(test)]
     RollbackAt(usize),
+    #[cfg(test)]
+    BackupCleanup,
 }
 
 fn apply_with_fault(approved: ApprovedPatch, fault: Fault) -> ApplicationReport {
@@ -358,7 +360,15 @@ fn apply_with_fault(approved: ApprovedPatch, fault: Fault) -> ApplicationReport 
     report.status = ApplicationStatus::AppliedAndVerified;
     for operation in &mut staged {
         if let Some(backup) = operation.backup.take() {
-            if let Err(error) = cleanup_artifact(&backup) {
+            #[cfg(test)]
+            let cleanup = if fault == Fault::BackupCleanup {
+                Err("simulated cleanup failure".to_string())
+            } else {
+                cleanup_artifact(&backup)
+            };
+            #[cfg(not(test))]
+            let cleanup = cleanup_artifact(&backup);
+            if let Err(error) = cleanup {
                 report.recovery_artifacts.push(backup.display.clone());
                 report.operations[operation.operation_report_index].detail = Some(format!(
                     "Applied and verified; backup cleanup failed and artifact was preserved: {error}"
@@ -588,7 +598,10 @@ fn create_artifact(
             format!("Could not exclusively create {purpose} artifact for `{target}`: {error}")
         })?
         .into_std();
-    let display = format!("{target} ({purpose}: {})", name.to_string_lossy());
+    let display = match target.rsplit_once('/') {
+        Some((parent, _)) => format!("{parent}/{}", name.to_string_lossy()),
+        None => name.to_string_lossy().into_owned(),
+    };
     let identity = workspace::file_object_identity(&file).map_err(|error| StageFailure {
         message: error,
         recovery_artifacts: vec![display.clone()],
@@ -1418,6 +1431,7 @@ mod tests {
                 comments: 0,
                 expected_outcome: "change".into(),
                 interpretation: "change".into(),
+                issue_body_sha256: Some(crate::planning::issue_body_digest("")),
                 locations: vec![],
                 documents: vec![],
                 steps: vec!["change".into()],
@@ -1508,6 +1522,26 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn verified_patch_reports_preserved_backups_after_cleanup_failure() {
+        let fixture = Fixture::new();
+        let (report, _) = fixture.approved(Fault::BackupCleanup);
+        assert_eq!(report.status, ApplicationStatus::AppliedAndVerified);
+        assert_eq!(report.recovery_artifacts.len(), 2);
+        let warning = crate::contribution_cli::recovery_warning(&report).unwrap();
+        assert!(
+            crate::contribution_cli::render_application_report(&report)
+                .unwrap()
+                .contains(&warning)
+        );
+        assert!(warning.contains("Warning"));
+        for path in &report.recovery_artifacts {
+            assert!(warning.contains(path));
+            assert!(path.starts_with("src/.hecate-backup-"));
+            assert!(fixture.prepared.checkout_path.join(path).is_file());
         }
     }
 

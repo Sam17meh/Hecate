@@ -317,6 +317,7 @@ mod tests {
                 comments: 2,
                 expected_outcome: "A behavior improvement".into(),
                 interpretation: "The issue requests a behavior improvement".into(),
+                issue_body_sha256: Some(crate::planning::issue_body_digest("")),
                 locations: vec![],
                 documents: vec![],
                 steps: vec!["Inspect the existing API".into()],

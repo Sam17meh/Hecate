@@ -84,6 +84,8 @@ pub(super) fn same_scope(
         && saved.issue_url == current.issue_url
         && saved.issue_number == current.issue_number
         && saved.issue_title == current.issue_title
+        && saved.issue_body_sha256.is_some()
+        && saved.issue_body_sha256 == current.issue_body_sha256
         && saved.interpretation == current.interpretation
         && saved.locations == current.locations
         && saved.change_justifications == current.change_justifications

@@ -8,6 +8,7 @@ use crate::discovery::{
     ContributionOpportunity, StructuralEvidence, StructuralEvidenceAssessment,
     StructuralEvidenceBasisKind,
 };
+use crate::inspection::is_test_path;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -44,6 +45,8 @@ pub struct ContributionPlan {
     pub comments: u64,
     pub expected_outcome: String,
     pub interpretation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_body_sha256: Option<String>,
     pub locations: Vec<PlannedLocation>,
     pub documents: Vec<PlannedDocument>,
     pub steps: Vec<String>,
@@ -1077,6 +1080,11 @@ pub(crate) fn plan_for_member(
 // Fresh plans lead with actions, followed by candidate notes in map order.
 pub(crate) const PLAN_ACTION_COUNT: usize = 3;
 
+pub(crate) fn issue_body_digest(body: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(body.as_bytes()))
+}
+
 fn build_plan(report: &DiscoveryReport, opportunity: &ContributionOpportunity) -> ContributionPlan {
     let issue = &opportunity.issue;
     let analysis = &report.analysis;
@@ -1231,6 +1239,7 @@ fn build_plan(report: &DiscoveryReport, opportunity: &ContributionOpportunity) -
         comments: issue.comments,
         expected_outcome,
         interpretation,
+        issue_body_sha256: Some(issue_body_digest(&issue.body)),
         locations,
         documents,
         steps,
@@ -1705,6 +1714,11 @@ fn build_change_justifications(
         );
     }
 
+    // A production file can contain test-only Rust declarations.
+    let test_ids: BTreeSet<_> = analysis.structural.declarations.iter()
+        .filter(|d| matches!(&d.details, crate::analysis::structural::LanguageSymbolDetails::Rust(r) if r.is_test))
+        .map(|d| &d.id)
+        .collect();
     for structural in &opportunity.structural_evidence {
         let capability = structural
             .language
@@ -1856,7 +1870,15 @@ fn build_change_justifications(
                 relationship_target_id: None,
                 line: None,
                 source_range: structural.source_range.map(plan_source_range),
-                roles: vec![role],
+                roles: if structural
+                    .declaration_id
+                    .as_ref()
+                    .is_some_and(|id| test_ids.contains(id))
+                {
+                    vec![role, ChangeCandidateRole::TestPathCandidate]
+                } else {
+                    vec![role]
+                },
                 evidence,
                 support: CandidateSupport::Insufficient,
                 uncertainties,
@@ -2712,7 +2734,6 @@ fn validation_guidance(
     }.into()];
 
     // Only candidate order determines the summary. Inventory records can be permuted.
-    let files = &analysis.repository.inventory.files;
     let rust_files = &analysis.architecture.files;
     const MAX_TEST_LEADS: usize = 3;
     let mut paths = BTreeSet::new();
@@ -2746,11 +2767,7 @@ fn validation_guidance(
                 .min_by_key(|s| (s.start_line, &s.name))
                 .map(|s| (index, path, s));
         }
-        let test_role = report.coverage.inventory_available
-            && files
-                .iter()
-                .any(|f| f.path == path && f.has_relative_test_hint());
-        if overlap.is_none() && !test_role && !is_test_path(path) {
+        if overlap.is_none() && !is_test_path(path) {
             continue;
         }
         if paths.insert(path) && paths.len() <= MAX_TEST_LEADS {
@@ -2991,13 +3008,6 @@ fn bounded_path(path: &str) -> (Option<String>, bool) {
     } else {
         (Some(path.to_owned()), false)
     }
-}
-
-pub(crate) fn is_test_path(path: &str) -> bool {
-    let normalized = path.replace('\\', "/");
-    normalized.starts_with("tests/")
-        || normalized.contains("/tests/")
-        || normalized.ends_with("_test.rs")
 }
 
 fn related_test_path(test: &str, source: &str) -> bool {
@@ -3279,6 +3289,23 @@ mod tests {
         assert!(checks.contains("only if you find assertions"));
         assert!(!checks.contains("Rust test context"));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn test_path_conventions_produce_test_leads() {
+        let (root, mut report) = cache_match_fixture();
+        for &path in crate::inspection::TEST_PATHS {
+            report.analysis.repository.source_files = vec![path.into(), "src/cache_prod.rs".into()];
+            let plan = plan_discovered_issue(&report, 42).unwrap();
+            let tests: Vec<_> = plan
+                .change_justifications
+                .iter()
+                .filter(|r| r.roles.contains(&ChangeCandidateRole::TestPathCandidate))
+                .filter_map(|r| r.path.as_deref())
+                .collect();
+            assert_eq!(tests, [path]);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -244,9 +244,10 @@ fn record_unverified_candidate(
     reason: ExclusionReason,
     inventory: &mut RepositoryInventory,
 ) {
-    let (role, evidence) = role_for(path, language);
+    let path = relative(root, path);
+    let (role, evidence) = role_for(&path, language);
     inventory.files.push(FileInventoryRecord {
-        path: relative(root, path),
+        path,
         language: as_unverified(language),
         role,
         evidence,
@@ -328,8 +329,9 @@ fn relative(root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn role_for(path: &Path, language: &LanguageDetection) -> (FileRole, Vec<DetectionEvidence>) {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+fn role_for(path: &str, language: &LanguageDetection) -> (FileRole, Vec<DetectionEvidence>) {
+    let file = Path::new(path);
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let lower = name.to_ascii_lowercase();
     if [
         ".designer.cs",
@@ -347,7 +349,7 @@ fn role_for(path: &Path, language: &LanguageDetection) -> (FileRole, Vec<Detecti
             vec![DetectionEvidence::Filename(name.to_string())],
         );
     }
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
     let evidence = if ext.is_empty() {
         Vec::new()
     } else {
@@ -412,7 +414,7 @@ fn role_for(path: &Path, language: &LanguageDetection) -> (FileRole, Vec<Detecti
             | LanguageDetection::Ambiguous(_)
             | LanguageDetection::Unverified(_)
     );
-    if is_language_file && has_test_path_hint(path, &lower) {
+    if is_language_file && is_test_path(path) {
         (FileRole::Test, evidence)
     } else if is_language_file {
         (FileRole::Source, evidence)
@@ -421,24 +423,26 @@ fn role_for(path: &Path, language: &LanguageDetection) -> (FileRole, Vec<Detecti
     }
 }
 
-impl FileInventoryRecord {
-    pub(crate) fn has_relative_test_hint(&self) -> bool {
-        // An ancestor of the checkout may itself be named "tests".
-        let path = Path::new(&self.path);
-        self.role == FileRole::Test
-            && self.exclusion.is_none()
-            && path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| has_test_path_hint(path, &name.to_ascii_lowercase()))
-    }
-}
+#[cfg(test)]
+pub(crate) const TEST_PATHS: &[&str] = &[
+    "tests/cache.rs",
+    "test/cache.rs",
+    "src/cache_test.rs",
+    "src/test_cache.rs",
+    "src/cache.test.ts",
+    "src/cache.spec.ts",
+    "__tests__/cache.js",
+    "src/cache_test.go",
+];
 
-fn has_test_path_hint(path: &Path, lower_name: &str) -> bool {
-    path.components().any(|c| {
+// Only inspect repository-relative paths. A checkout's parent may itself be named tests.
+pub(crate) fn is_test_path(path: &str) -> bool {
+    let mut parts = path.split(['/', '\\']);
+    let lower_name = parts.next_back().unwrap_or_default().to_ascii_lowercase();
+    parts.any(|c| {
         ["test", "tests", "__tests__"]
             .iter()
-            .any(|n| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(n))
+            .any(|n| c.eq_ignore_ascii_case(n))
     }) || lower_name.starts_with("test_")
         || lower_name.ends_with("_test.rs")
         || lower_name.ends_with("_test.go")
@@ -762,7 +766,8 @@ fn scan(
             }
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
             let language = language_for_extension(ext);
-            let (mut role, mut evidence) = role_for(&path, &language);
+            let relative_path = relative(root, &path);
+            let (mut role, mut evidence) = role_for(&relative_path, &language);
             ecosystem_evidence(root, &path, &mut inventory.ecosystems, content_budget);
             if !matches!(language, LanguageDetection::Unknown) {
                 let sample = match inspect_text_candidate(&path, content_budget) {
@@ -786,7 +791,7 @@ fn scan(
                         record_truncation(inventory, root, dir, TraversalLimit::FileCount);
                         *legacy_truncated = true;
                     } else {
-                        legacy.push(relative(root, &path));
+                        legacy.push(relative_path.clone());
                         *counts.entry(old.into()).or_default() += 1;
                         if legacy.len() >= limits.max_files {
                             record_truncation(inventory, root, dir, TraversalLimit::FileCount);
@@ -796,7 +801,7 @@ fn scan(
                 }
             }
             inventory.files.push(FileInventoryRecord {
-                path: relative(root, &path),
+                path: relative_path,
                 language,
                 role,
                 evidence,
@@ -937,6 +942,40 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_path_conventions_ignore_checkout_ancestors() {
+        let f = Fixture::new();
+        for path in TEST_PATHS
+            .iter()
+            .copied()
+            .chain(["src/cache.rs", "src/contest.rs"])
+        {
+            f.put(&format!("tests/project/{path}"), "");
+        }
+        let info = inspect_local(&f.0.join("tests/project")).unwrap();
+        for path in TEST_PATHS
+            .iter()
+            .copied()
+            .chain(["src/cache.rs", "src/contest.rs"])
+        {
+            let record = info
+                .inventory
+                .files
+                .iter()
+                .find(|r| r.path == path)
+                .unwrap();
+            assert_eq!(
+                record.role,
+                if TEST_PATHS.contains(&path) {
+                    FileRole::Test
+                } else {
+                    FileRole::Source
+                },
+                "{path}"
+            );
         }
     }
 

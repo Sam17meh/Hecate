@@ -113,7 +113,7 @@ fn validated_operations_are_deterministic_and_cannot_be_spliced() {
 }
 
 #[test]
-fn equal_plan_bytes_do_not_authorize_another_issue_snapshot_or_revision() {
+fn patch_evidence_rejects_another_issue_snapshot_or_revision() {
     let (mut discovery, root, prepared, validator) = fixture();
     let input = prepared.patch_input().unwrap();
     let patch = validator.validate(&proposal("first")).unwrap();
@@ -121,10 +121,10 @@ fn equal_plan_bytes_do_not_authorize_another_issue_snapshot_or_revision() {
     let bytes = std::fs::read(&prepared.plan_path).unwrap();
     let stored = PlanInput::from_stored(&bytes, Some(input.original_binding())).unwrap();
     assert!(capture(&stored, &patch).is_err());
-    // The interpretation compacts whitespace. The original issue digest preserves it.
+    // The interpretation compacts whitespace, but the saved plan now binds the full body.
     discovery.opportunities[0].issue.body.push(' ');
     let changed = PlanInput::generate(&discovery, 1).unwrap();
-    assert_eq!(
+    assert_ne!(
         changed.original_binding().digest,
         input.original_binding().digest
     );
