@@ -44,6 +44,31 @@ pub struct WorkspaceResult {
     patch_input: Option<PlanInput>,
 }
 
+/// A blocked resume carries diagnostics or bounded Git status entries, never workspace handles.
+#[derive(Debug)]
+pub(crate) enum ResumeBlock {
+    Identity(String),
+    RevisionChanged,
+    GitUnavailable(String),
+    LocalChanges(Vec<String>),
+}
+
+impl ResumeBlock {
+    fn message(self) -> String {
+        match self {
+            Self::Identity(message) | Self::GitUnavailable(message) => message,
+            Self::RevisionChanged => {
+                "Current branch or HEAD differs from preparation. Inspect the checkout manually."
+                    .into()
+            }
+            Self::LocalChanges(entries) => {
+                debug_assert!(!entries.is_empty());
+                "Git reports existing changes. Preserve your work and use a clean prepared checkout.".into()
+            }
+        }
+    }
+}
+
 impl WorkspaceResult {
     /// The contributor keeps this commitment independently of mutable workspace files.
     pub(crate) fn receipt(&self) -> Result<String, String> {
@@ -96,6 +121,22 @@ impl WorkspaceResult {
     }
 
     pub(crate) fn resume(path: &Path, receipt: &str) -> Result<(Self, ContributionPlan), String> {
+        Self::inspect_resume(path, receipt).map_err(ResumeBlock::message)
+    }
+
+    pub(crate) fn inspect_resume(
+        path: &Path,
+        receipt: &str,
+    ) -> Result<(Self, ContributionPlan), ResumeBlock> {
+        let (mut result, plan) =
+            Self::verify_preparation(path, receipt).map_err(ResumeBlock::Identity)?;
+        result.require_clean(receipt)?;
+        result.git_status = format!("## {}", result.branch);
+        Ok((result, plan))
+    }
+
+    // Keep the intermediate handles private until Git eligibility is established.
+    fn verify_preparation(path: &Path, receipt: &str) -> Result<(Self, ContributionPlan), String> {
         if receipt.len() != 64 || !receipt.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("Use the full preparation receipt saved outside the workspace. If unavailable, prepare in a fresh directory.".into());
         }
@@ -155,8 +196,6 @@ impl WorkspaceResult {
         )?;
         result.branch = verified.branch;
         result.commit = verified.checkout_commit;
-        result.check_clean(receipt)?;
-        result.git_status = format!("## {}", result.branch);
         Ok((result, plan))
     }
 
@@ -168,6 +207,10 @@ impl WorkspaceResult {
     }
 
     pub(crate) fn changes(&self, receipt: &str) -> Result<Vec<String>, String> {
+        self.inspect_git(receipt).map_err(ResumeBlock::message)
+    }
+
+    fn check_bindings(&self, receipt: &str) -> Result<(), String> {
         ensure_workspace_path_binding(
             self.path.parent().ok_or("Missing parent")?,
             &self.workspace_parent_capability,
@@ -194,19 +237,24 @@ impl WorkspaceResult {
                 "Workspace or Git configuration changed. Stop and inspect it manually.".into(),
             );
         }
+        Ok(())
+    }
+
+    fn inspect_git(&self, receipt: &str) -> Result<Vec<String>, ResumeBlock> {
+        self.check_bindings(receipt)
+            .map_err(ResumeBlock::Identity)?;
         let preview = WorkspacePreview {
             path: self.path.clone(),
             checkout_path: self.checkout_path.clone(),
             branch: self.branch.clone(),
         };
-        if checkout_text(&preview, ["symbolic-ref", "HEAD"])?
+        if checkout_text(&preview, ["symbolic-ref", "HEAD"]).map_err(ResumeBlock::GitUnavailable)?
             != format!("refs/heads/{}", self.branch)
-            || checkout_text(&preview, ["rev-parse", "HEAD"])? != self.commit
+            || checkout_text(&preview, ["rev-parse", "HEAD"])
+                .map_err(ResumeBlock::GitUnavailable)?
+                != self.commit
         {
-            return Err(
-                "Current branch or HEAD differs from preparation. Inspect the checkout manually."
-                    .into(),
-            );
+            return Err(ResumeBlock::RevisionChanged);
         }
         let status = checkout_text(
             &preview,
@@ -218,16 +266,24 @@ impl WorkspaceResult {
                 "--no-renames",
                 "--ignore-submodules=none",
             ],
-        )?;
+        )
+        .map_err(ResumeBlock::GitUnavailable)?;
         if status.contains('\u{fffd}') || status.len() > 64 * 1024 {
-            return Err("Git status too large or undecodable. Inspect changes manually.".into());
+            return Err(ResumeBlock::GitUnavailable(
+                "Git status too large or undecodable. Inspect changes manually.".into(),
+            ));
         }
         Ok(status.split_terminator('\0').map(str::to_owned).collect())
     }
 
     pub(crate) fn check_clean(&self, receipt: &str) -> Result<(), String> {
-        if !self.changes(receipt)?.is_empty() {
-            return Err("Git reports existing changes. Preserve your work and use a clean prepared checkout.".into());
+        self.require_clean(receipt).map_err(ResumeBlock::message)
+    }
+
+    fn require_clean(&self, receipt: &str) -> Result<(), ResumeBlock> {
+        let changes = self.inspect_git(receipt)?;
+        if !changes.is_empty() {
+            return Err(ResumeBlock::LocalChanges(changes));
         }
         Ok(())
     }
@@ -1722,6 +1778,12 @@ fn git_workspace_command<const N: usize>(
 }
 
 fn run_workspace_git(command: &mut Command, operation: &str) -> Result<Output, String> {
+    if operation == "status" {
+        // Avoid writing an optional index refresh while inspecting a checkout.
+        command.env("GIT_OPTIONAL_LOCKS", "0");
+    }
+    #[cfg(test)]
+    tests::GIT_CALLS.with(|calls| calls.set(calls.get() + 1));
     let seconds = match operation {
         "clone" => 300,
         "ls-remote" => 60,
@@ -1771,6 +1833,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::planning::ContributionPlan;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    thread_local! {
+        pub(super) static GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     pub(crate) fn test_root() -> PathBuf {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
@@ -2023,6 +2089,150 @@ pub(crate) mod tests {
         assert!(git(&root, &["add", "README.md"]).status.success());
         assert!(git(&root, &["commit", "-m", "initial"]).status.success());
         root
+    }
+
+    fn resume_fixture() -> (PathBuf, WorkspaceResult, String) {
+        let root = init_source_repository();
+        let mut repo = repository();
+        repo.commit = git_text(&root, ["rev-parse", "HEAD"]).unwrap();
+        let preview = preview_workspace(&repo, 123, &root.join("workspaces")).unwrap();
+        let ws =
+            create_workspace_from_source(&repo, &plan(), &preview, root.to_str().unwrap()).unwrap();
+        let receipt = ws.receipt().unwrap();
+        (root, ws, receipt)
+    }
+
+    #[test]
+    fn resume_identity_failures_never_start_git() {
+        let (root, ws, receipt) = resume_fixture();
+        let (other_root, other, foreign) = resume_fixture();
+        GIT_CALLS.with(|calls| calls.set(0));
+        for invalid in ["", "short", &"z".repeat(64), &foreign] {
+            assert!(matches!(
+                WorkspaceResult::inspect_resume(&ws.path, invalid),
+                Err(ResumeBlock::Identity(_))
+            ));
+        }
+        fs::write(&ws.plan_path, b"{}").unwrap();
+        assert!(matches!(
+            WorkspaceResult::inspect_resume(&ws.path, &receipt),
+            Err(ResumeBlock::Identity(_))
+        ));
+        GIT_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        drop((ws, other));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(other_root).unwrap();
+    }
+
+    #[test]
+    fn resume_only_releases_clean_workspaces_and_preserves_local_changes() {
+        let (root, ws, receipt) = resume_fixture();
+        let checkout = &ws.checkout_path;
+        let tracked = checkout.join("README.md");
+        let index = checkout.join(".git/index");
+        // A stale index timestamp normally lets status refresh the index.
+        OpenOptions::new()
+            .write(true)
+            .open(&tracked)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let original_index = fs::read(&index).unwrap();
+        let (clean, stored) = WorkspaceResult::resume(&ws.path, &receipt).unwrap();
+        assert_eq!(stored, plan());
+        assert_eq!(clean.commit, ws.commit);
+        assert_eq!(fs::read(&index).unwrap(), original_index);
+        drop(clean);
+
+        let dirty = |expected: &[&str]| {
+            let before = fs::read(&index).unwrap();
+            let Err(ResumeBlock::LocalChanges(entries)) =
+                WorkspaceResult::inspect_resume(&ws.path, &receipt)
+            else {
+                panic!("expected status entries only");
+            };
+            assert_eq!(entries, expected);
+            assert!(WorkspaceResult::resume(&ws.path, &receipt).is_err());
+            assert_eq!(fs::read(&index).unwrap(), before);
+        };
+        fs::write(&tracked, "local").unwrap();
+        dirty(&[" M README.md"]);
+        assert!(git(checkout, &["add", "README.md"]).status.success());
+        dirty(&["M  README.md"]);
+        assert_eq!(fs::read_to_string(&tracked).unwrap(), "local");
+        fs::remove_file(&tracked).unwrap();
+        dirty(&["MD README.md"]);
+        fs::write(checkout.join("my notes"), "keep").unwrap();
+        dirty(&["MD README.md", "?? my notes"]);
+        assert!(!tracked.exists());
+        assert_eq!(
+            fs::read_to_string(checkout.join("my notes")).unwrap(),
+            "keep"
+        );
+        drop(ws);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resume_rejects_changed_revision_and_branch_even_when_clean() {
+        let (root, ws, receipt) = resume_fixture();
+        let checkout = &ws.checkout_path;
+        for args in [
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "different revision",
+            ][..],
+            &["switch", "-c", "other", &ws.commit],
+        ] {
+            assert!(git(checkout, args).status.success());
+            assert!(matches!(
+                WorkspaceResult::inspect_resume(&ws.path, &receipt),
+                Err(ResumeBlock::RevisionChanged)
+            ));
+        }
+        drop(ws);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resume_status_overflow_and_failure_are_never_clean_or_dirty() {
+        let (root, ws, receipt) = resume_fixture();
+        let checkout = &ws.checkout_path;
+        // Populate the fixture index without creating thousands of files on disk.
+        let blob = git_text(checkout, ["rev-parse", "HEAD:README.md"]).unwrap();
+        let mut child = Command::new("git")
+            .current_dir(checkout)
+            .args(["update-index", "--index-info"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for i in 0..1100 {
+            writeln!(input, "100644 {blob}\tfile-{i:060}").unwrap();
+        }
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        let inspect = || {
+            GIT_CALLS.with(|calls| calls.set(0));
+            let Err(ResumeBlock::GitUnavailable(error)) =
+                WorkspaceResult::inspect_resume(&ws.path, &receipt)
+            else {
+                panic!("expected failed Git inspection");
+            };
+            GIT_CALLS.with(|calls| assert_eq!(calls.get(), 3));
+            error
+        };
+        assert!(inspect().contains("64 KiB"));
+        fs::write(checkout.join(".git/index"), "broken index").unwrap();
+        assert!(inspect().contains("verify checkout"));
+        drop(ws);
+        fs::remove_dir_all(root).unwrap();
     }
 
     pub(crate) fn patch_fixture(
