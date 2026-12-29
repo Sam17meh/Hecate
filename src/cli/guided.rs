@@ -23,9 +23,10 @@ pub(super) fn start(repository: &str, number: u64) -> Result<(), String> {
     information(&format!(
         "Checking issue #{number}, the code, pull requests, discussion and recent commits on GitHub..."
     ));
-    let (report, activity) = application::guided_issue(repository, number)
+    let (report, review, activity) = application::guided_issue(repository, number)
         .map_err(|e| format!("{e} Readiness is unknown. No workspace was created."))?;
-    let Some((review, detailed)) = investigate(&report, number, &activity, terminal::menu::choose)?
+    let Some((review, detailed)) =
+        investigate_review(&report, review, &activity, terminal::menu::choose)?
     else {
         return Ok(());
     };
@@ -106,11 +107,10 @@ fn reassess(
     saved: &planning::ContributionPlan,
     commit: &str,
     detailed: bool,
-    fresh: Result<(application::DiscoveryReport, Activity), String>,
+    fresh: Result<application::GuidedIssue, String>,
 ) -> Result<(), String> {
     let stale = "The saved decision may be stale. Check GitHub access and retry resume. Your workspace is preserved. No patch was applied.";
-    let (report, activity) = fresh.map_err(|e| format!("{e} {stale}"))?;
-    let review = PlanReview::generate(&report, saved.issue_number).map_err(|_| stale)?;
+    let (report, review, activity) = fresh.map_err(|e| format!("{e} {stale}"))?;
     let issue = &report.opportunities
         [planning::opportunity_index(&report, saved.issue_number).map_err(|_| stale)?]
     .issue;
@@ -136,16 +136,15 @@ fn reassess(
     Ok(())
 }
 
-fn investigate(
+fn investigate_review(
     report: &application::DiscoveryReport,
-    number: u64,
+    review: PlanReview,
     activity: &Activity,
     choose: impl FnOnce(&str, &[&str], usize) -> Result<Option<usize>, String>,
 ) -> Result<Option<(PlanReview, bool)>, String> {
-    let review = PlanReview::generate(report, number).map_err(|e| {
-        format!("{e}. Check the repository and issue number. Choose an open issue, or use hecate discover to find one. No workspace was created.")
-    })?;
-    let issue = &report.opportunities[planning::opportunity_index(report, number)?].issue;
+    let issue = &report.opportunities
+        [planning::opportunity_index(report, review.plan().issue_number)?]
+    .issue;
     let decision = readiness::decide(&review, issue, activity);
     section_title("2. Is this worth pursuing?");
     println!("{}", summary(&review, activity, &decision));
@@ -363,7 +362,9 @@ fn render_summary(
         text.push_str("A duplicate label suggests another issue may track this work.\n");
     }
     if d.path.is_none() {
-        let code = if !has_path(plan) {
+        let code = if d.multiple_paths {
+            "Several code locations fit. No single file was selected for history checks."
+        } else if !has_path(plan) {
             "No file could be identified for a safe proposal.\n"
         } else if plan
             .change_justifications
@@ -393,11 +394,11 @@ fn render_summary(
             "Project labels suggest the issue may be declined or in progress. Check its status.\n",
         );
     }
-    if let Some((comment, team)) = d.comments.last() {
+    if let Some((comment, team)) = d.hold.or_else(|| d.comments.last().copied()) {
         let _ = writeln!(
             text,
             "Review this {}comment before starting: {}",
-            if *team { "project team " } else { "" },
+            if team { "project team " } else { "" },
             detail_field(&comment.html_url)
         );
     }

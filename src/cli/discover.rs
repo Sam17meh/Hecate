@@ -219,7 +219,8 @@ fn browse(
     report: &DiscoveryReport,
     activity: impl Fn(
         &crate::github::GitHubRepository,
-        &crate::discovery::ContributionOpportunity,
+        &crate::github::GitHubIssue,
+        &crate::intelligence::plan::PlanReview,
     ) -> crate::github::activity::Activity,
     mut select: impl FnMut(&str, &str, &[&str], usize) -> Result<Option<usize>, String>,
 ) -> Result<(), String> {
@@ -286,8 +287,8 @@ fn browse(
                 }
                 "Review plan and prepare" => {
                     let issue = &entry.selected.member().issue;
-                    let snapshot = activity(&report.github_repository, entry.selected.member());
                     let review = entry.selected.review();
+                    let snapshot = activity(&report.github_repository, issue, review);
                     let decision = crate::intelligence::readiness::decide(review, issue, &snapshot);
                     println!("{}", super::guided::summary(review, &snapshot, &decision));
                     if decision.stop.is_some() {
@@ -324,7 +325,7 @@ mod tests {
     ) -> Result<(), String> {
         super::browse(
             report,
-            |_, _| crate::github::activity::Activity {
+            |_, _, _| crate::github::activity::Activity {
                 state: Some("open".into()),
                 ..Default::default()
             },

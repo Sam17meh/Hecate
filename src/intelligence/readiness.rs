@@ -6,7 +6,7 @@ use super::plan::{
 use crate::discovery::meaningful_tokens;
 use crate::github::{
     GitHubIssue,
-    activity::{Activity, Pull},
+    activity::{Activity, Comment, Pull, github_time, mentions_issue},
 };
 use crate::planning::{
     self, ChangeEvidence, ContributionPlan, IssueReferenceKind, PlanParseStatus,
@@ -149,9 +149,11 @@ pub(crate) struct Match<'a> {
 
 pub(crate) struct Decision<'a> {
     pub path: Option<&'a str>,
+    pub multiple_paths: bool,
     pub pulls: Vec<Match<'a>>,
     pub stop: Option<&'static str>,
-    pub comments: Vec<(&'a crate::github::activity::Comment, bool)>,
+    pub comments: Vec<(&'a Comment, bool)>,
+    pub hold: Option<(&'a Comment, bool)>,
     pub commits: Vec<&'a crate::github::activity::Commit>,
 }
 
@@ -279,12 +281,30 @@ fn classify<'a>(
 ) -> Option<Match<'a>> {
     let body = pr.body.as_deref().unwrap_or_default();
     let scope = path.is_some_and(|p| pr.files.iter().any(|file| file == p));
+    let mentioned = mentions_issue(issue, &pr.title) || mentions_issue(issue, body);
     let mut commit = None;
     let reason = if fixes(issue, &pr.title) || fixes(issue, body) {
         "explicitly addresses this issue"
     } else if let Some(c) = pr.commits.iter().find(|c| fixes(issue, &c.commit.message)) {
         commit = Some(c);
         "includes a commit explicitly addressing this issue"
+    } else if [&pr.title, body].iter().any(|text| {
+        let lower = text.to_ascii_lowercase();
+        ["does not ", "doesn't ", "will not ", "won't "]
+            .iter()
+            .any(|prefix| {
+                lower
+                    .split(prefix)
+                    .skip(1)
+                    .any(|part| fixes(issue, part.lines().next().unwrap_or_default()))
+            })
+    }) {
+        return Some(Match {
+            pull: pr,
+            work: Work::Reference,
+            commit,
+            reason: "the PR explicitly disclaims fixing this issue",
+        });
     } else if same_problem(issue, &pr.title) || same_problem(issue, body) {
         "appears to describe the same problem"
     } else if let Some(c) = pr
@@ -294,15 +314,17 @@ fn classify<'a>(
     {
         commit = Some(c);
         "includes a commit describing the same problem"
-    } else if scope && linked {
-        "linked from the issue and changes the identified implementation file"
-    } else if linked || problem_match(issue, &pr.title, true) {
+    } else if linked || mentioned || problem_match(issue, &pr.title, true) {
         return Some(Match {
             pull: pr,
             work: Work::Reference,
             commit,
-            reason: if linked {
+            reason: if linked && scope {
+                "cross-reference and shared file only, shared intent unconfirmed"
+            } else if linked {
                 "cross-reference only, shared intent unconfirmed"
+            } else if mentioned {
+                "issue mentioned, shared intent unconfirmed"
             } else {
                 "similar wording only, shared intent unconfirmed"
             },
@@ -313,7 +335,7 @@ fn classify<'a>(
     let work = match (pr.state.as_str(), pr.merged_at.is_null()) {
         ("open", true) => Work::Active,
         ("closed", true) => Work::Previous,
-        ("closed", false) if pr.merged_at.as_str().is_some_and(|s| !s.is_empty()) => Work::Merged,
+        ("closed", false) if pr.merged_at.as_str().and_then(github_time).is_some() => Work::Merged,
         _ => Work::Reference,
     };
     Some(Match {
@@ -324,17 +346,30 @@ fn classify<'a>(
     })
 }
 
+// Repeated declarations in one file still identify just one history target.
+pub(crate) fn implementation_path(plan: &ContributionPlan) -> Result<Option<&str>, &'static str> {
+    let mut paths = plan
+        .change_justifications
+        .iter()
+        .filter(|row| relevance(plan, row) == Relevance::Implementation)
+        .filter_map(|row| row.path.as_deref());
+    let first = paths.next();
+    if paths.any(|p| Some(p) != first) {
+        return Err(
+            "Several files may implement this behavior. Confirm the target before preparing a workspace.",
+        );
+    }
+    Ok(first)
+}
+
 pub(crate) fn decide<'a>(
     review: &'a PlanReview,
     issue: &GitHubIssue,
     activity: &'a Activity,
 ) -> Decision<'a> {
     let plan = review.plan();
-    let path = plan
-        .change_justifications
-        .iter()
-        .find(|row| relevance(plan, row) == Relevance::Implementation)
-        .and_then(|row| row.path.as_deref());
+    let target = implementation_path(plan);
+    let path = target.unwrap_or_default();
     let mut pulls: Vec<_> = activity
         .pulls
         .values()
@@ -351,14 +386,60 @@ pub(crate) fn decide<'a>(
             std::cmp::Reverse(&m.pull.updated_at),
         )
     });
-    let mut hold = false;
+    let mut holds: Vec<(&Comment, bool, bool)> = Vec::new();
     let mut comments = Vec::new();
-    for c in &activity.comments {
+    let mut ordered: Vec<_> = activity.comments.iter().collect();
+    ordered.sort_by_key(|c| &c.updated_at);
+    for c in ordered {
         let team = matches!(
             c.author_association.as_str(),
             "OWNER" | "MEMBER" | "COLLABORATOR"
         );
-        let body = c.body.to_ascii_lowercase();
+        let body = c
+            .body
+            .trim()
+            .to_ascii_lowercase()
+            .replace('’', "'")
+            .replace("i'm ", "i am ");
+        let statement = body.trim_end_matches(['.', '!']);
+        let statement = statement.strip_suffix(" issue").unwrap_or(statement);
+        let withdrawal = matches!(
+            statement,
+            "i am no longer working on this"
+                | "i am not working on this anymore"
+                | "i can no longer work on this"
+                | "i can't work on this anymore"
+                | "i am stepping back"
+                | "i withdraw my claim"
+                | "i am stepping back from this"
+                | "i am dropping this"
+                | "i won't be working on this"
+                | "i am stepping away from this"
+                | "i won't be able to work on this"
+                | "i am no longer working on this. someone else can take it"
+                | "i am not working on this"
+        );
+        let invitation = matches!(
+            statement,
+            "this is open for contributions"
+                | "this is open for contributions again"
+                | "this issue is open for contributions"
+                | "this issue is open for contributions again"
+                | "this is up for grabs"
+                | "this is up for grabs again"
+                | "up for grabs"
+                | "up for grabs again"
+                | "anyone can take this"
+                | "anyone can work on this"
+                | "feel free to work on this"
+                | "please go ahead and work on this"
+                | "this is available again"
+                | "this issue is available again"
+                | "this issue is up for grabs again"
+        );
+        let reopened = team && invitation;
+        let lifted = team && matches!(statement, "the hold is lifted" | "hold lifted");
+        let personal = body.starts_with("i am already working on this");
         let decision = team
             && [
                 "do not work on",
@@ -368,16 +449,41 @@ pub(crate) fn decide<'a>(
                 "won't fix",
                 "not accepting",
                 "do not submit",
-                "already working",
                 "already implemented",
                 "please don't",
             ]
             .iter()
-            .any(|s| body.contains(s));
-        hold |= decision
-            || body.contains("i am working on this")
-            || body.contains("i'm working on this");
+            .any(|s| body.contains(s))
+            || (team && !personal && body.contains("already working"));
+        let claim = personal || body.contains("i am working on this");
+        // A team member may claim the work and ask others to wait in one comment.
+        if decision {
+            holds.push((c, team, true));
+        }
+        if claim {
+            holds.push((c, team, false));
+        }
+        // A later edit to an old release is not proof that a newer hold was lifted.
+        if (withdrawal || reopened || lifted)
+            && let Some(actor) = c.user.as_ref().filter(|u| u.identified())
+            && let Some(release) = github_time(c.created_at.as_deref().unwrap_or(&c.updated_at))
+            && github_time(&c.updated_at).is_some_and(|t| t >= release)
+        {
+            holds.retain(|(prior, _, directive)| {
+                let same_actor = prior.user.as_ref().is_some_and(|u| u.same_account(actor));
+                let superseded =
+                    reopened || (lifted && *directive) || (withdrawal && !directive && same_actor);
+                !superseded
+                    // An older comment ID contradicts a later withdrawal inferred from edit time.
+                    || prior.issue_comment_id(issue).zip(c.issue_comment_id(issue))
+                        .is_none_or(|(old,new)| old >= new)
+                    || github_time(&prior.updated_at).is_none_or(|t| t >= release)
+            });
+        }
         if decision
+            || withdrawal
+            || invitation
+            || lifted
             || fixes(issue, &c.body)
             || body.contains("working on this")
             || body.contains("opened a pr")
@@ -399,6 +505,7 @@ pub(crate) fn decide<'a>(
             comments.push((c, team));
         }
     }
+    let hold = holds.last().map(|&(c, team, _)| (c, team));
     let commits: Vec<_> = activity
         .commits
         .iter()
@@ -420,9 +527,17 @@ pub(crate) fn decide<'a>(
         )
     } else if activity.state.as_deref() == Some("closed") {
         Some("The issue is closed. Check the discussion for the reason before pursuing it.")
+    } else if activity
+        .history_path
+        .as_deref()
+        .is_some_and(|checked| Some(checked) != path)
+    {
+        Some(
+            "File history was checked for a different location. Refresh the investigation before proceeding.",
+        )
     } else if activity.state.as_deref() != Some("open") || !activity.gaps.is_empty() {
         Some("Readiness is unknown. Retry the check before continuing.")
-    } else if hold
+    } else if hold.is_some()
         || !activity.assignees.is_empty()
         || !commits.is_empty()
         || issue.labels.iter().any(|l| {
@@ -435,6 +550,8 @@ pub(crate) fn decide<'a>(
         Some(
             "There may be existing work or a project decision. Check the discussion and confirm with the maintainers before proceeding.",
         )
+    } else if let Err(reason) = target {
+        Some(reason)
     } else if path.is_none() {
         Some("Pause here. Ask the reporter for a failing example and which function they used.")
     } else if plan.change_justifications_truncated
@@ -461,9 +578,11 @@ pub(crate) fn decide<'a>(
     };
     Decision {
         path,
+        multiple_paths: target.is_err(),
         pulls,
         stop,
         comments,
+        hold,
         commits,
     }
 }

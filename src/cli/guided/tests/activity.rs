@@ -233,6 +233,244 @@ fn incomplete_or_failed_checks_cannot_authorize_a_workspace() {
 }
 
 #[test]
+fn discussion_holds_require_a_later_authorized_release() {
+    let mut d = readiness::credible_fixture();
+    let comment = |id: u64, actor: &str, role: &str, body: &str| {
+        json!({
+            "event":"commented","html_url":format!("{}#issuecomment-{id}", d.issues[0].url),
+            "user":{"login":actor},"author_association":role,"body":body,
+            "updated_at":format!("2026-10-{id:02}T10:00:00Z")
+        })
+    };
+    let claim = comment(1, "Alice", "NONE", "I'm working on this.");
+    let withdraw = comment(2, "alice", "NONE", "I'm no longer working on this.");
+    let team_hold = comment(2, "alex", "MEMBER", "Please wait for the next release.");
+    let release = comment(
+        3,
+        "project",
+        "OWNER",
+        "This issue is open for contributions again!",
+    );
+    let mut edited = withdraw.clone();
+    edited["created_at"] = json!("2026-09-30T10:00:00Z");
+    let mut older_edit = claim.clone();
+    older_edit["updated_at"] = withdraw["updated_at"].clone();
+    older_edit["body"] = withdraw["body"].clone();
+    let mut newer_claim = claim.clone();
+    newer_claim["html_url"] = withdraw["html_url"].clone();
+    let mut tie = withdraw.clone();
+    tie["updated_at"] = claim["updated_at"].clone();
+    let mut unknown = withdraw.clone();
+    unknown["user"] = Value::Null;
+    let mut bad_time = withdraw.clone();
+    bad_time["updated_at"] = json!("unknown");
+    for (events, allowed) in [
+        (vec![claim.clone()], false),
+        (vec![withdraw.clone(), claim.clone()], true),
+        (
+            vec![
+                claim.clone(),
+                comment(2, "bob", "NONE", "I'm stepping back."),
+            ],
+            false,
+        ),
+        (
+            vec![
+                claim.clone(),
+                comment(2, "Alice", "NONE", "I might stop working on this"),
+            ],
+            false,
+        ),
+        (vec![claim.clone(), tie], false),
+        (vec![newer_claim, older_edit], false),
+        (vec![claim.clone(), edited], false),
+        (vec![claim.clone(), unknown], false),
+        (vec![claim.clone(), bad_time], false),
+        (vec![claim.clone(), release.clone()], true),
+        (
+            vec![claim.clone(), comment(2, "bob", "MEMBER", "Hold lifted")],
+            false,
+        ),
+        (
+            vec![
+                claim.clone(),
+                comment(2, "Alice", "NONE", "I am no longer working on this issue."),
+            ],
+            true,
+        ),
+        (
+            vec![
+                comment(1, "Alice", "MEMBER", "I'm already working on this"),
+                withdraw.clone(),
+            ],
+            true,
+        ),
+        (vec![team_hold.clone(), release.clone()], true),
+        (
+            vec![
+                team_hold.clone(),
+                comment(3, "alex", "MEMBER", "I'm stepping back"),
+            ],
+            false,
+        ),
+        (
+            vec![
+                claim.clone(),
+                comment(2, "bob", "NONE", "Anyone can work on this"),
+            ],
+            false,
+        ),
+        (
+            vec![
+                claim.clone(),
+                comment(2, "bob", "MEMBER", "Please add a test"),
+            ],
+            false,
+        ),
+        (
+            vec![
+                claim.clone(),
+                withdraw.clone(),
+                comment(3, "bob", "NONE", "I am working on this"),
+            ],
+            false,
+        ),
+        (
+            vec![release, comment(4, "Alice", "NONE", "I am working on this")],
+            false,
+        ),
+    ] {
+        d.opportunities[0].issue.comments = events.len() as u64;
+        let mut rows = vec![(200, json!([])); 4];
+        rows[0].1 = json!(events);
+        let a = collect(&d, rows);
+        assert!(a.gaps.is_empty(), "{:?}", a.gaps);
+        let review = PlanReview::generate(&d, 1).unwrap();
+        let decision = readiness::decide(&review, &d.opportunities[0].issue, &a);
+        assert_eq!(decision.hold.is_none(), allowed, "{events:?}");
+        assert_eq!(decision.comments.len(), events.len(), "{events:?}");
+        gate(&d, &a, allowed);
+    }
+    let mut incomplete = open();
+    incomplete.comments = serde_json::from_value(json!([claim, withdraw])).unwrap();
+    incomplete.gaps.insert("incomplete timeline");
+    gate(&d, &incomplete, false);
+}
+
+#[test]
+fn mixed_holds_and_reused_logins_cannot_release_an_active_claim() {
+    let d = readiness::credible_fixture();
+    let comment = |day, login: &str, id, body: &str| {
+        json!({
+            "html_url": format!("{}#issuecomment-{day}",d.issues[0].url),
+            "user":{"login":login, "id":id},"author_association":"MEMBER","body":body,
+            "updated_at":format!("2026-10-{day:02}T10:00:00Z")
+        })
+    };
+    let claim = comment(1, "alice", 1, "I am working on this");
+    let mut a = open();
+    for (first, later, allowed) in [
+        (
+            claim.clone(),
+            comment(2, "alice", 2, "I am stepping back"),
+            false,
+        ),
+        (
+            claim.clone(),
+            comment(2, "renamed", 1, "I am stepping back"),
+            true,
+        ),
+        (
+            comment(1, "alice", 1, "I am working on this. Please wait."),
+            comment(2, "dev", 2, "Hold lifted"),
+            false,
+        ),
+        (
+            comment(1, "alice", 1, "I am working on this. Please wait."),
+            comment(2, "alice", 1, "I am stepping back"),
+            false,
+        ),
+        (
+            comment(1, "ghost", 101, "I am working on this"),
+            comment(2, "ghost", 101, "I am stepping back"),
+            false,
+        ),
+    ] {
+        a.comments = serde_json::from_value(json!([first, later])).unwrap();
+        gate(&d, &a, allowed);
+    }
+}
+
+#[test]
+fn fallback_comments_must_be_distinct_and_belong_to_this_issue() {
+    let mut d = readiness::credible_fixture();
+    d.opportunities[0].issue.comments = 2;
+    let c = json!({"html_url":format!("{}#issuecomment-1", d.issues[0].url),
+        "body":"Thanks","author_association":"NONE","updated_at":"2026-10-01T00:00:00Z"});
+    for url in [
+        c["html_url"].clone(),
+        json!("https://github.com/example/project/issues/2#issuecomment-2"),
+    ] {
+        let mut other = c.clone();
+        other["html_url"] = url;
+        let mut rows = vec![(200, json!([])); 5];
+        rows[3].1 = json!([c, other]);
+        let a = collect(&d, rows);
+        assert!(a.missing.contains("comments") && !a.gaps.is_empty());
+        gate(&d, &a, false);
+    }
+}
+
+#[test]
+fn deletion_requires_current_comments_even_when_counts_match() {
+    let mut d = readiness::credible_fixture();
+    d.opportunities[0].issue.comments = 1;
+    let old = json!({"event":"commented","html_url":format!("{}#issuecomment-1",d.issues[0].url),
+        "body":"I'm working on this","author_association":"NONE","updated_at":"2026-10-01T00:00:00Z"});
+    let mut current = old.clone();
+    current["html_url"] = json!(format!("{}#issuecomment-2", d.issues[0].url));
+    current["body"] = json!("Thanks!");
+    for (rows, allowed) in [(json!([current]), true), (json!([]), false)] {
+        let mut replies = vec![(200, json!([])); 5];
+        replies[0].1 = json!([old,{"event":"comment_deleted"}]);
+        replies[3].1 = rows;
+        let a = collect(&d, replies);
+        assert_eq!(a.gaps.is_empty(), allowed);
+        gate(&d, &a, allowed);
+    }
+}
+
+#[test]
+fn malformed_merge_time_cannot_establish_resolution() {
+    let d = readiness::credible_fixture();
+    let mut p = pull("closed", "Fixes #1");
+    p["merged_at"] = json!("not a timestamp");
+    let mut rows = vec![(200, json!([])); 6];
+    rows[2].1 = json!([p]);
+    let a = collect(&d, rows);
+    assert!(!a.gaps.is_empty());
+    assert!(!description(&d, &a).contains("Merged pull request"));
+    gate(&d, &a, false);
+}
+
+#[test]
+fn explicit_disclaimer_prevents_a_title_only_resolution() {
+    let d = readiness::credible_fixture();
+    for state in ["open", "closed"] {
+        let mut p = pull(state, "This PR does not fix #1.");
+        p["title"] = json!("Fix stale cache entries during refresh");
+        if state == "closed" {
+            p["merged_at"] = json!("2026-09-01T00:00:00Z");
+        }
+        let a = with_pull(&d, p);
+        let review = PlanReview::generate(&d, 1).unwrap();
+        let decision = readiness::decide(&review, &d.issues[0], &a);
+        assert_eq!(decision.pulls[0].work, Work::Reference);
+        assert!(description(&d, &a).contains("Possible match"));
+    }
+}
+
+#[test]
 fn maintainer_hold_assignment_closed_issue_and_recent_commit_are_visible() {
     let mut d = readiness::credible_fixture();
     d.opportunities[0].issue.comments = 2;
@@ -240,6 +478,7 @@ fn maintainer_hold_assignment_closed_issue_and_recent_commit_are_visible() {
         "body":"Please wait for the next release","author_association":"MEMBER","user":{"login":"alex"},"updated_at":"2026-11-11T11:11:11Z"});
     let mut noise = comment.clone();
     noise["body"] = json!("Thank you!");
+    noise["html_url"] = json!("https://github.com/example/project/issues/1#issuecomment-22");
     let mut rows = vec![(200, json!([])); 5];
     rows[3].1 = json!([comment, noise]);
     let a = collect(&d, rows);
@@ -267,7 +506,7 @@ fn maintainer_hold_assignment_closed_issue_and_recent_commit_are_visible() {
 }
 
 #[test]
-fn commits_and_changed_files_can_corroborate_a_link_but_a_mention_alone_cannot() {
+fn commit_intent_establishes_competition_but_a_link_and_shared_file_do_not() {
     let d = readiness::credible_fixture();
     let mut rows = vec![(200, json!([])); 7];
     rows[1].1 = json!([pull("open", "See #1")]);
@@ -277,9 +516,27 @@ fn commits_and_changed_files_can_corroborate_a_link_but_a_mention_alone_cannot()
     gate(&d, &a, false);
     rows[3].1 = json!([]);
     rows[4].1 = json!([{"filename":"src/cache.rs"}]);
+    gate(&d, &collect(&d, rows.clone()), true);
+    let mut hint = pull("open", "See #1");
+    hint["pull_request"] = json!({});
+    rows[0].1 = json!([{"event":"cross-referenced","source":{"issue":hint}}]);
     let mut a = collect(&d, rows);
-    gate(&d, &a, true);
-    a.linked.insert(9);
+    assert!(a.linked.contains(&9) && a.gaps.is_empty());
+    let review = PlanReview::generate(&d, 1).unwrap();
+    for state in ["open", "closed"] {
+        let pr = a.pulls.get_mut(&9).unwrap();
+        pr.state = state.into();
+        if state == "closed" {
+            pr.merged_at = json!("2026-10-01T00:00:00Z");
+        }
+        let decision = readiness::decide(&review, &d.issues[0], &a);
+        assert_eq!(decision.pulls[0].work, Work::Reference);
+        assert!(decision.pulls[0].reason.contains("shared file"));
+        assert!(description(&d, &a).contains("purpose is unclear"));
+        gate(&d, &a, true);
+    }
+    a.pulls.get_mut(&9).unwrap().body = Some("Fixes #1".into());
+    assert!(description(&d, &a).contains("Merged pull request"));
     gate(&d, &a, false);
 }
 
@@ -366,6 +623,14 @@ fn newer_timeline_lead_survives_stale_search_and_closed_list() {
     gate(&d, &a, false);
 }
 
+fn fresh(
+    report: application::DiscoveryReport,
+    activity: Activity,
+) -> Result<application::GuidedIssue, String> {
+    let review = PlanReview::generate(&report, 1)?;
+    Ok((report, review, activity))
+}
+
 #[test]
 fn resume_checks_the_full_description_beyond_the_excerpt() {
     let long_report = || {
@@ -380,7 +645,7 @@ fn resume_checks_the_full_description_beyond_the_excerpt() {
     let mut report = long_report();
     let commit = report.github_repository.commit.clone();
     let saved = &PlanReview::generate(&report, 1).unwrap().into_plan();
-    assert!(reassess(saved, &commit, false, Ok((long_report(), open()))).is_ok());
+    assert!(reassess(saved, &commit, false, fresh(long_report(), open())).is_ok());
     report.opportunities[0]
         .issue
         .body
@@ -391,7 +656,7 @@ fn resume_checks_the_full_description_beyond_the_excerpt() {
     assert_ne!(saved.issue_body_sha256, current.plan().issue_body_sha256);
     assert!(!same_scope(saved, current.plan()));
     assert!(
-        reassess(saved, &commit, false, Ok((report, open())))
+        reassess(saved, &commit, false, fresh(report, open()))
             .unwrap_err()
             .contains("scope changed")
     );
@@ -480,7 +745,14 @@ fn stale_or_unavailable_reviews_cannot_authorize_resume() {
     let review = PlanReview::generate(&d, 1).unwrap();
     let saved = review.plan();
     let commit = &d.github_repository.commit;
-    let check = |a| reassess(saved, commit, false, Ok((readiness::credible_fixture(), a)));
+    let check = |a| {
+        reassess(
+            saved,
+            commit,
+            false,
+            fresh(readiness::credible_fixture(), a),
+        )
+    };
     assert!(
         reassess(saved, commit, false, Err("offline".into()))
             .unwrap_err()
@@ -497,13 +769,13 @@ fn stale_or_unavailable_reviews_cannot_authorize_resume() {
     let mut refreshed = readiness::credible_fixture();
     refreshed.opportunities[0].issue.updated_at = "2026-12-25".into();
     refreshed.opportunities[0].issue.comments = 1;
-    assert!(reassess(saved, commit, false, Ok((refreshed, open()))).is_ok());
+    assert!(reassess(saved, commit, false, fresh(refreshed, open())).is_ok());
     assert!(
         reassess(
             saved,
             "changed",
             false,
-            Ok((readiness::credible_fixture(), open()))
+            fresh(readiness::credible_fixture(), open())
         )
         .is_err()
     );
@@ -634,6 +906,9 @@ fn filename_path_and_ambiguous_declarations_are_investigation_only() {
         );
         gate(&d, &open(), false);
     }
+    let mut mismatched = open();
+    mismatched.history_path = Some("src/wrong.rs".into());
+    gate(&readiness::credible_fixture(), &mismatched, false);
     let mut d = discovery();
     d.opportunities[0].issue.body = "`refresh_cache` fails".into();
     gate(&d, &open(), false);

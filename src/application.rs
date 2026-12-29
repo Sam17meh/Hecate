@@ -173,10 +173,13 @@ pub fn discover_github_contributions(input: &str) -> Result<DiscoveryReport, Str
     Ok(discovery_report(github_repository, analysis, issues))
 }
 
-pub(crate) fn guided_issue(
-    input: &str,
-    number: u64,
-) -> Result<(DiscoveryReport, crate::github::activity::Activity), String> {
+pub(crate) type GuidedIssue = (
+    DiscoveryReport,
+    crate::intelligence::plan::PlanReview,
+    crate::github::activity::Activity,
+);
+
+pub(crate) fn guided_issue(input: &str, number: u64) -> Result<GuidedIssue, String> {
     let client = GitHubClient::new()?;
     guided_issue_with(&client, input, number)
 }
@@ -185,7 +188,7 @@ pub(crate) fn guided_issue_with(
     client: &GitHubClient,
     input: &str,
     number: u64,
-) -> Result<(DiscoveryReport, crate::github::activity::Activity), String> {
+) -> Result<GuidedIssue, String> {
     let repo = client
         .repository(input)
         .map_err(|e| format!("Could not verify the repository and revision. {e}"))?;
@@ -197,35 +200,43 @@ pub(crate) fn guided_issue_with(
         .map_err(|e| format!("Repository and issue checked. Could not retrieve the code. {e}"))?;
     let analysis = analyze_local_repository(&source)?;
     let report = discovery_report(repo, analysis, vec![issue]);
-    client.collect_activity(
+    let review = guided_review(&report, number)?;
+    collect_review_activity(
+        client,
         &report.github_repository,
         &report.issues[0],
-        report.opportunities.first().and_then(activity_path),
+        &review,
         &mut activity,
     );
-    Ok((report, activity))
+    Ok((report, review, activity))
 }
 
-fn activity_path(op: &ContributionOpportunity) -> Option<&str> {
-    use crate::discovery::StructuralEvidenceBasisKind::{
-        ExactIdentifierReference, ExactPathReference,
-    };
-    op.structural_evidence
-        .iter()
-        .find(|e| {
-            e.ambiguous_candidates.is_empty()
-                && e.basis
-                    .iter()
-                    .any(|b| matches!(b.kind, ExactIdentifierReference | ExactPathReference))
-        })
-        .and_then(|e| e.file.as_deref())
+pub(crate) fn guided_review(
+    report: &DiscoveryReport,
+    number: u64,
+) -> Result<crate::intelligence::plan::PlanReview, String> {
+    crate::intelligence::plan::PlanReview::generate(report, number).map_err(|e| {
+        format!("{e}. Check the repository and issue number. Choose an open issue, or use hecate discover to find one. No workspace was created.")
+    })
+}
+
+pub(crate) fn collect_review_activity(
+    client: &GitHubClient,
+    repo: &GitHubRepository,
+    issue: &GitHubIssue,
+    review: &crate::intelligence::plan::PlanReview,
+    activity: &mut crate::github::activity::Activity,
+) {
+    let path =
+        crate::intelligence::readiness::implementation_path(review.plan()).unwrap_or_default();
+    client.collect_activity(repo, issue, path, activity);
 }
 
 pub(crate) fn review_activity(
     repo: &GitHubRepository,
-    op: &ContributionOpportunity,
+    issue: &GitHubIssue,
+    review: &crate::intelligence::plan::PlanReview,
 ) -> crate::github::activity::Activity {
-    let issue = &op.issue;
     let Ok(client) = GitHubClient::new() else {
         return crate::github::activity::Activity::unavailable();
     };
@@ -237,12 +248,14 @@ pub(crate) fn review_activity(
             return activity;
         }
     };
-    if &current != issue {
+    if &current == issue {
+        collect_review_activity(&client, repo, &current, review, &mut activity);
+    } else {
         activity
             .gaps
             .insert("issue changed since discovery, refresh before preparing");
+        client.collect_activity(repo, &current, None, &mut activity);
     }
-    client.collect_activity(repo, &current, activity_path(op), &mut activity);
     activity
 }
 

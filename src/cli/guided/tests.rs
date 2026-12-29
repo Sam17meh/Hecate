@@ -4,6 +4,16 @@ use agent::{MockProvider, ModelResponse, ProviderError, ProviderErrorKind};
 use std::fs;
 mod activity;
 
+fn investigate(
+    report: &application::DiscoveryReport,
+    number: u64,
+    activity: &Activity,
+    choose: impl FnOnce(&str, &[&str], usize) -> Result<Option<usize>, String>,
+) -> Result<Option<(PlanReview, bool)>, String> {
+    let review = application::guided_review(report, number)?;
+    investigate_review(report, review, activity, choose)
+}
+
 fn open() -> Activity {
     Activity {
         state: Some("open".into()),

@@ -12,7 +12,16 @@ pub(crate) fn mock_client(responses: Vec<(u16, Value)>) -> GitHubClient {
     GitHubClient::with_config(base, PathBuf::new()).unwrap()
 }
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+
+// GitHub supplies UTC timestamps. Only canonical values can establish ordering or a merge.
+pub(crate) fn github_time(value: &str) -> Option<&str> {
+    (value.len() == 20
+        && value.ends_with('Z')
+        && value.as_bytes()[10] == b'T'
+        && value.parse::<toml::value::Datetime>().is_ok())
+    .then_some(value)
+}
 
 #[derive(Deserialize)]
 struct Details {
@@ -32,6 +41,25 @@ struct Milestone {
 #[derive(Clone, Deserialize)]
 pub(crate) struct User {
     pub login: String,
+    pub id: Option<u64>,
+}
+
+impl User {
+    pub fn identified(&self) -> bool {
+        !self.login.trim().is_empty()
+            && !self.login.eq_ignore_ascii_case("ghost")
+            && self.id != Some(0)
+    }
+
+    pub fn same_account(&self, other: &Self) -> bool {
+        self.identified()
+            && other.identified()
+            && match (self.id, other.id) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => self.login.eq_ignore_ascii_case(&other.login),
+                _ => false,
+            }
+    }
 }
 
 #[derive(Deserialize)]
@@ -53,10 +81,21 @@ pub(crate) struct Pull {
 #[derive(Deserialize)]
 pub(crate) struct Comment {
     pub html_url: String,
+    pub created_at: Option<String>,
     pub user: Option<User>,
     pub author_association: String,
     pub body: String,
     pub updated_at: String,
+}
+
+impl Comment {
+    pub fn issue_comment_id(&self, issue: &GitHubIssue) -> Option<u64> {
+        let (url, id) = self.html_url.rsplit_once("#issuecomment-")?;
+        if !url.eq_ignore_ascii_case(&issue.url) || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        id.parse().ok().filter(|&n| n > 0)
+    }
 }
 
 #[derive(Deserialize)]
@@ -144,15 +183,31 @@ impl Activity {
     }
 }
 
-fn mentions_issue(issue: &GitHubIssue, text: &str) -> bool {
-    [format!("#{}", issue.number).as_str(), issue.url.as_str()]
-        .into_iter()
-        .any(|reference| {
-            !reference.is_empty()
-                && text.match_indices(reference).any(|(start, _)| {
-                    !text[start + reference.len()..].starts_with(|c: char| c.is_ascii_digit())
-                })
-        })
+pub(crate) fn mentions_issue(issue: &GitHubIssue, text: &str) -> bool {
+    let short = format!("#{}", issue.number);
+    let repo = issue
+        .url
+        .trim_start_matches("https://github.com/")
+        .split("/issues/")
+        .next()
+        .unwrap_or("");
+    let qualified = format!("{repo}{short}");
+    let lower = text.to_ascii_lowercase();
+    [
+        short,
+        qualified.to_ascii_lowercase(),
+        issue.url.to_ascii_lowercase(),
+    ]
+    .iter()
+    .any(|reference| {
+        !reference.is_empty()
+            && lower.match_indices(reference).any(|(i, _)| {
+                !lower[..i].ends_with(|c: char| {
+                    c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.')
+                }) && !lower[i + reference.len()..]
+                    .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            })
+    })
 }
 
 struct Requests<'a> {
@@ -310,7 +365,10 @@ impl Requests<'_> {
                                     >= 2
                         })
                 {
-                    a.remember(hit.clone());
+                    a.remember(Related {
+                        body,
+                        ..hit.clone()
+                    });
                 }
                 if a.search_hits.insert(hit.number, hit).is_some() {
                     a.gaps
@@ -497,21 +555,18 @@ impl GitHubClient {
         }
         let id = issue.number;
         let timeline = q.pages::<Value>(&format!("issues/{id}/timeline?"), 2, &mut a.gaps);
+        let valid_comment = |c: &Comment, seen: &mut BTreeSet<u64>| {
+            !c.updated_at.is_empty() && c.issue_comment_id(issue).is_some_and(|id| seen.insert(id))
+        };
         let mut seen_comments = BTreeSet::new();
         let mut complete_comments = a.gaps.is_empty();
         for event in timeline {
             match event["event"].as_str() {
                 Some("commented") => match serde_json::from_value::<Comment>(event) {
-                    Ok(c)
-                        if c.html_url
-                            .starts_with(&format!("{}#issuecomment-", issue.url))
-                            && !c.updated_at.is_empty()
-                            && seen_comments.insert(c.html_url.clone()) =>
-                    {
-                        a.comments.push(c)
-                    }
+                    Ok(c) if valid_comment(&c, &mut seen_comments) => a.comments.push(c),
                     _ => complete_comments = false,
                 },
+                Some("comment_deleted") => complete_comments = false,
                 Some("cross-referenced" | "connected") => {
                     let Ok(other) =
                         serde_json::from_value::<Related>(event["source"]["issue"].clone())
@@ -578,33 +633,17 @@ impl GitHubClient {
         if a.gaps.len() != before_search {
             q.missing.insert("title search");
         }
-        a.unresolved.retain(|n, hint| {
-            if a.pulls.get(n).is_some_and(|p| {
-                p.updated_at >= hint.updated_at
-                    && (p.state == hint.state || p.updated_at > hint.updated_at)
-            }) {
-                return false;
-            }
-            match q.fetch::<Pull>(&format!("pulls/{n}")) {
-                Ok(pr)
-                    if pr.number == *n
-                        && pr.updated_at >= hint.updated_at
-                        && pr.html_url.eq_ignore_ascii_case(&hint.html_url) =>
-                {
-                    a.pulls.insert(*n, pr);
-                    false
-                }
-                result => {
-                    a.pulls.remove(n);
-                    a.gaps
-                        .insert(result.err().unwrap_or("inconsistent pull request detail"));
-                    a.gaps.insert("referenced pull request unavailable");
-                    true
-                }
-            }
-        });
         if !complete_comments || a.comments.len() as u64 != issue.comments {
             a.comments = q.pages(&format!("issues/{id}/comments?"), 2, &mut a.gaps);
+            seen_comments.clear();
+            if !a
+                .comments
+                .iter()
+                .all(|c| valid_comment(c, &mut seen_comments))
+            {
+                q.missing.insert("comments");
+                a.gaps.insert("duplicate or unverifiable issue comments");
+            }
         } else {
             q.checked.insert("comments");
         }
@@ -612,58 +651,120 @@ impl GitHubClient {
             q.missing.insert("comments");
             a.gaps.insert("issue comment count changed");
         }
-        let mut candidates = Vec::new();
-        let terms = crate::discovery::meaningful_tokens(&issue.title);
-        a.pulls.retain(|_, pr| {
+
+        // Rank both missing detail lookups and enrichment. A long list of search
+        // hints must not spend the request budget ahead of direct references.
+        let terms = crate::discovery::problem_terms(&issue.title);
+        let rank = |n: u64, title: &str, body: Option<&str>, state: &str, updated: &str| {
+            let direct =
+                mentions_issue(issue, title) || body.is_some_and(|s| mentions_issue(issue, s));
+            let overlap = crate::discovery::meaningful_tokens(title)
+                .intersection(&terms)
+                .count();
+            (
+                direct,
+                a.linked.contains(&n),
+                overlap,
+                state == "open",
+                updated.to_owned(),
+                n,
+            )
+        };
+        a.unresolved.retain(|n, hint| {
+            if a.pulls.get(n).is_some_and(|p| {
+                p.updated_at >= hint.updated_at
+                    && (p.state == hint.state || p.updated_at > hint.updated_at)
+            }) {
+                return false;
+            }
+            // An outdated list entry must not outrank the current hint or be
+            // classified as current if the detail lookup fails.
+            a.pulls.remove(n);
+            true
+        });
+        let listed = a.pulls.values().map(|p| {
+            rank(
+                p.number,
+                &p.title,
+                p.body.as_deref(),
+                &p.state,
+                &p.updated_at,
+            )
+        });
+        let missing = a.unresolved.values().map(|p| {
+            rank(
+                p.number,
+                &p.title,
+                p.body.as_deref(),
+                &p.state,
+                &p.updated_at,
+            )
+        });
+        let mut queue: BinaryHeap<_> = listed.chain(missing).collect();
+        while let Some((direct, linked, overlap, _, _, n)) = queue.pop() {
+            if let Some(hint) = a.unresolved.remove(&n) {
+                match q.fetch::<Pull>(&format!("pulls/{n}")) {
+                    Ok(pr)
+                        if pr.number == n
+                            && pr.updated_at >= hint.updated_at
+                            && pr.html_url.eq_ignore_ascii_case(&hint.html_url) =>
+                    {
+                        // Recheck the current detail before spending an enrichment slot.
+                        queue.push(rank(
+                            n,
+                            &pr.title,
+                            pr.body.as_deref(),
+                            &pr.state,
+                            &pr.updated_at,
+                        ));
+                        a.pulls.insert(n, pr);
+                        continue;
+                    }
+                    result => {
+                        a.unresolved.insert(n, hint);
+                        a.gaps
+                            .insert(result.err().unwrap_or("inconsistent pull request detail"));
+                        a.gaps.insert("referenced pull request unavailable");
+                        continue;
+                    }
+                }
+            }
+            let pr = a.pulls.get_mut(&n).unwrap();
             if !pr
                 .html_url
-                .eq_ignore_ascii_case(&format!("{}/pull/{}", repo.url, pr.number))
+                .eq_ignore_ascii_case(&format!("{}/pull/{}", repo.url, n))
                 || !matches!(pr.state.as_str(), "open" | "closed")
                 || pr.updated_at.trim().is_empty()
                 || pr.title.trim().is_empty()
-                || pr.number == 0
+                || n == 0
                 || !(pr.merged_at.is_null()
                     || (pr.state == "closed"
-                        && pr.merged_at.as_str().is_some_and(|s| !s.is_empty())))
+                        && pr.merged_at.as_str().and_then(github_time).is_some()))
             {
                 a.gaps.insert("inconsistent pull request metadata");
-                return false;
-            }
-            let overlap = crate::discovery::meaningful_tokens(&pr.title)
-                .intersection(&terms)
-                .count();
-            if overlap == 0
-                && !a.linked.contains(&pr.number)
-                && !pr.body.as_deref().is_some_and(|s| mentions_issue(issue, s))
-            {
-                return true;
-            }
-            candidates.push((
-                a.linked.contains(&pr.number),
-                overlap,
-                pr.state == "open",
-                pr.updated_at.clone(),
-                pr.number,
-            ));
-            true
-        });
-        candidates.sort_unstable();
-        for (_, _, _, _, n) in candidates.into_iter().rev().take(3) {
-            let pr = a.pulls.get_mut(&n).unwrap();
-            a.enriched.insert(n);
-            pr.commits = q.pages(&format!("pulls/{n}/commits?"), 1, &mut a.gaps);
-            // Only a link or an identified path can make file overlap informative.
-            if path.is_none()
-                && !a.linked.contains(&n)
-                && !pr.body.as_deref().is_some_and(|s| mentions_issue(issue, s))
-            {
+                a.pulls.remove(&n);
                 continue;
             }
-            pr.files = q
-                .pages::<Changed>(&format!("pulls/{n}/files?"), 1, &mut a.gaps)
-                .into_iter()
-                .map(|f| f.filename)
-                .collect();
+            if a.enriched.len() >= 3 {
+                if direct || linked {
+                    a.gaps
+                        .insert("not all directly referenced pull requests received commit checks");
+                    q.missing.insert("PR commits");
+                }
+                continue;
+            }
+            if !direct && !linked && overlap == 0 {
+                continue;
+            }
+            a.enriched.insert(n);
+            pr.commits = q.pages(&format!("pulls/{n}/commits?"), 1, &mut a.gaps);
+            if path.is_some() || linked || direct {
+                pr.files = q
+                    .pages::<Changed>(&format!("pulls/{n}/files?"), 1, &mut a.gaps)
+                    .into_iter()
+                    .map(|f| f.filename)
+                    .collect();
+            }
         }
         match q.fetch::<Vec<Commit>>(&format!("commits?sha={}&per_page=30", repo.commit)) {
             Ok(rows) => a.commits = rows.into_iter().take(30).collect(),

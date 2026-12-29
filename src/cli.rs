@@ -1237,8 +1237,7 @@ fn prepare_workspace_with_proposal(
     terminal::presentation::information(
         "Checking issue activity and looking for code connected to the report...",
     );
-    let (discovery, activity) = application::guided_issue(repository_input, issue_number)?;
-    let review = crate::intelligence::plan::PlanReview::generate(&discovery, issue_number)?;
+    let (discovery, review, activity) = application::guided_issue(repository_input, issue_number)?;
     let decision = crate::intelligence::readiness::decide(&review, &discovery.issues[0], &activity);
     println!("{}", guided::summary(&review, &activity, &decision));
     if decision.stop.is_some() {
