@@ -1,6 +1,19 @@
 use std::process::Command;
 
 #[test]
+fn explicit_resume_still_requires_an_interactive_terminal() {
+    let output = Command::new(env!("CARGO_BIN_EXE_hecate"))
+        .args(["resume", "workspaces/issue 7"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Resume requires interactive input and output terminals")
+    );
+}
+
+#[test]
 fn no_arguments_without_interactive_streams_keep_clap_help_behavior() {
     let output = Command::new(env!("CARGO_BIN_EXE_hecate"))
         .output()

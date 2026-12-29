@@ -16,13 +16,14 @@ const LOGO: &[&str] = &[
     " |  _  | | |___  | |___   / ___ \\    | |   | |___",
     " |_| |_| |_____|  \\____| /_/   \\_\\   |_|   |_____|",
 ];
-const MENU_ITEMS: [(&str, &str); 8] = [
+const MENU_ITEMS: [(&str, &str); 9] = [
     ("Start", "GitHub URL and issue number"),
     ("Inspect", "Explore a repository"),
     ("Discover", "Find contribution opportunities"),
     ("Plan", "Review an issue and plan a change"),
     ("Prepare", "Preview an isolated workspace"),
     ("Contribute", "Propose and review a patch"),
+    ("Resume", "Continue or inspect previous work"),
     ("Help", "Commands and documentation"),
     ("Exit", "Leave HECATE"),
 ];
@@ -36,6 +37,7 @@ enum MenuAction {
     Plan,
     Prepare,
     Contribute,
+    Resume,
     Help,
     Exit,
 }
@@ -251,8 +253,9 @@ fn action_for_selection(index: usize) -> Option<MenuAction> {
         3 => Some(MenuAction::Plan),
         4 => Some(MenuAction::Prepare),
         5 => Some(MenuAction::Contribute),
-        6 => Some(MenuAction::Help),
-        7 => Some(MenuAction::Exit),
+        6 => Some(MenuAction::Resume),
+        7 => Some(MenuAction::Help),
+        8 => Some(MenuAction::Exit),
         _ => None,
     }
 }
@@ -325,6 +328,7 @@ fn collect_command(
                 workspace_dir,
             }
         }
+        MenuAction::Resume => return collect_resume(input, output),
         MenuAction::Contribute => {
             let repository = match required_value(
                 input,
@@ -332,19 +336,7 @@ fn collect_command(
                 "Public GitHub repository or type resume for a prepared workspace",
             )? {
                 PromptResult::Value(value) if value.eq_ignore_ascii_case("resume") => {
-                    return Ok(
-                        match required_value(
-                            input,
-                            output,
-                            "Issue workspace containing .hecate and repository",
-                        )? {
-                            PromptResult::Value(path) => CollectedCommand::Ready(Command::Resume {
-                                workspace: path.into(),
-                            }),
-                            PromptResult::Cancelled => CollectedCommand::Cancelled,
-                            PromptResult::EndOfInput => CollectedCommand::EndOfInput,
-                        },
-                    );
+                    return collect_resume(input, output);
                 }
                 PromptResult::Value(value) => value,
                 PromptResult::Cancelled => return Ok(CollectedCommand::Cancelled),
@@ -390,6 +382,29 @@ fn collect_command(
         MenuAction::Help | MenuAction::Exit => return Ok(CollectedCommand::Cancelled),
     };
     Ok(CollectedCommand::Ready(command))
+}
+
+fn collect_resume(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> io::Result<CollectedCommand> {
+    writeln!(
+        output,
+        "Have your original preparation receipt ready. You'll enter it next."
+    )?;
+    writeln!(
+        output,
+        "Choose the folder containing both .hecate and repository."
+    )?;
+    Ok(
+        match required_value(input, output, "Workspace folder path")? {
+            PromptResult::Value(path) => CollectedCommand::Ready(Command::Resume {
+                workspace: path.into(),
+            }),
+            PromptResult::Cancelled => CollectedCommand::Cancelled,
+            PromptResult::EndOfInput => CollectedCommand::EndOfInput,
+        },
+    )
 }
 
 fn required_value(
@@ -566,7 +581,7 @@ mod tests {
                         .all(|s| measure_text_width(s) < usize::from(columns))
                 );
                 let rows = table(&MENU_ITEMS, design.width - 2);
-                assert_eq!(rows.len(), 8);
+                assert_eq!(rows.len(), 9);
                 for (row, (label, detail)) in rows.iter().zip(MENU_ITEMS) {
                     assert!(row.starts_with(label));
                     assert_eq!(row.contains(detail), columns >= 59);
@@ -621,9 +636,58 @@ mod tests {
         assert_eq!(action_for_selection(3), Some(MenuAction::Plan));
         assert_eq!(action_for_selection(4), Some(MenuAction::Prepare));
         assert_eq!(action_for_selection(5), Some(MenuAction::Contribute));
-        assert_eq!(action_for_selection(6), Some(MenuAction::Help));
-        assert_eq!(action_for_selection(7), Some(MenuAction::Exit));
-        assert_eq!(action_for_selection(8), None);
+        assert_eq!(action_for_selection(6), Some(MenuAction::Resume));
+        assert_eq!(action_for_selection(7), Some(MenuAction::Help));
+        assert_eq!(action_for_selection(8), Some(MenuAction::Exit));
+        assert_eq!(action_for_selection(9), None);
+    }
+
+    #[test]
+    fn resume_collects_only_the_workspace_path_for_existing_verification() {
+        let index = super::MENU_ITEMS
+            .iter()
+            .position(|(label, _)| *label == "Resume")
+            .unwrap();
+        let mut input = Cursor::new(b"C:\\my work\\issue-7\r\nreceipt\r\n");
+        let mut output = Vec::new();
+        assert_eq!(
+            collect_command(
+                action_for_selection(index).unwrap(),
+                &mut input,
+                &mut output
+            )
+            .unwrap(),
+            CollectedCommand::Ready(Command::Resume {
+                workspace: r"C:\my work\issue-7".into()
+            })
+        );
+        let prompt = String::from_utf8(output).unwrap();
+        assert!(
+            prompt.contains("original preparation receipt")
+                && prompt.contains("Workspace folder path")
+        );
+        assert_eq!(
+            read_prompt_line(&mut input).unwrap(),
+            PromptLine::Value("receipt".into())
+        );
+    }
+
+    #[test]
+    fn cancelling_resume_returns_to_menu_without_dispatch() {
+        for answer in ["\n", "\x1b\n"] {
+            let mut selections = [MenuAction::Resume, MenuAction::Exit].into_iter();
+            run_loop(
+                || Ok(selections.next()),
+                |action| {
+                    Ok(collect_command(action, &mut Cursor::new(answer), &mut Vec::new()).unwrap())
+                },
+                |_| panic!("cancelled resume reached dispatch"),
+                || panic!("unexpected help"),
+                |_| panic!("unexpected error"),
+            )
+            .unwrap();
+            assert_eq!(selections.len(), 0);
+        }
     }
 
     #[test]
