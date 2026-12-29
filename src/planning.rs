@@ -12,7 +12,7 @@ use crate::inspection::is_test_path;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const MAX_DOCUMENTS: usize = 8;
 const MAX_DOCUMENT_BYTES: u64 = 128 * 1024;
@@ -2858,75 +2858,99 @@ fn validation_commands(analysis: &RepositoryAnalysis, checks: &mut Vec<String>) 
 }
 
 fn relevant_documents(root: &Path, title: &str, body: &str) -> Vec<PlannedDocument> {
-    let mut candidates = vec![
-        PathBuf::from("README.md"),
-        PathBuf::from("CONTRIBUTING.md"),
-        PathBuf::from("CONTRIBUTING"),
-        PathBuf::from("docs/README.md"),
-        PathBuf::from("Docs/README.md"),
-    ];
-    for directory in ["docs", "Docs"] {
-        collect_markdown(root, &PathBuf::from(directory), 0, &mut candidates);
-    }
-    candidates.sort();
-    candidates.dedup();
+    use std::cmp::Reverse;
+    use std::io::Read;
     let issue_terms = terms(&format!("{title} {body}"));
-    let mut documents: Vec<_> = candidates
-        .into_iter()
-        .filter_map(|relative| {
-            let path = root.join(&relative);
-            let metadata = fs::metadata(&path).ok()?;
-            if !metadata.is_file() || metadata.len() > MAX_DOCUMENT_BYTES {
-                return None;
-            }
-            let content = fs::read_to_string(path).ok()?;
-            let content_terms = terms(&content);
-            let overlap = issue_terms.intersection(&content_terms).count();
-            let excerpt = if overlap == 0 {
-                if relative == Path::new("README.md") || relative == Path::new("CONTRIBUTING.md") {
-                    compact_text(&content, 240)
-                } else {
-                    return None;
-                }
-            } else {
-                best_excerpt(&content, &issue_terms)
-            };
-            Some((
-                overlap,
-                PlannedDocument {
-                    path: relative.to_string_lossy().replace('\\', "/"),
-                    excerpt,
-                },
-            ))
-        })
-        .collect();
-    documents.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.path.cmp(&right.1.path)));
+    let mut documents = BTreeMap::new();
+    // Rank before eviction. Only retain the best excerpts, even for large docs trees.
+    let mut consider = |relative: &Path| {
+        let path = root.join(relative);
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            return;
+        };
+        if !metadata.is_file()
+            || crate::workspace::is_reparse_file(&metadata)
+            || metadata.len() > MAX_DOCUMENT_BYTES
+        {
+            return;
+        }
+        let mut content = String::new();
+        let Ok(file) = fs::File::open(path) else {
+            return;
+        };
+        if file
+            .take(MAX_DOCUMENT_BYTES + 1)
+            .read_to_string(&mut content)
+            .is_err()
+            || content.len() as u64 > MAX_DOCUMENT_BYTES
+        {
+            return;
+        }
+        let overlap = issue_terms.intersection(&terms(&content)).count();
+        if overlap == 0
+            && relative != Path::new("README.md")
+            && relative != Path::new("CONTRIBUTING.md")
+        {
+            return;
+        }
+        let key = (
+            Reverse(overlap),
+            relative.to_string_lossy().replace('\\', "/"),
+        );
+        if documents.len() == MAX_DOCUMENTS
+            && documents
+                .last_key_value()
+                .is_some_and(|(worst, _)| &key >= worst)
+        {
+            return;
+        }
+        let excerpt = if overlap == 0 {
+            compact_text(&content, 240)
+        } else {
+            best_excerpt(&content, &issue_terms)
+        };
+        documents.insert(key, excerpt);
+        if documents.len() > MAX_DOCUMENTS {
+            documents.pop_last();
+        }
+    };
+    for file in ["README.md", "CONTRIBUTING.md", "CONTRIBUTING"] {
+        consider(Path::new(file));
+    }
+    let mut seen = BTreeSet::new();
+    for directory in ["docs", "Docs"] {
+        if let Ok(path) = root.join(directory).canonicalize()
+            && seen.insert(path)
+        {
+            collect_markdown(root, Path::new(directory), 0, &mut consider);
+        }
+    }
     documents
         .into_iter()
-        .take(MAX_DOCUMENTS)
-        .map(|(_, document)| document)
+        .map(|((_, path), excerpt)| PlannedDocument { path, excerpt })
         .collect()
 }
 
-fn collect_markdown(root: &Path, directory: &Path, depth: usize, paths: &mut Vec<PathBuf>) {
-    if depth > 2 || paths.len() >= MAX_DOCUMENTS * 3 {
+fn collect_markdown(root: &Path, directory: &Path, depth: usize, consider: &mut impl FnMut(&Path)) {
+    let dir = root.join(directory);
+    if depth > 2
+        || !fs::symlink_metadata(&dir)
+            .is_ok_and(|m| m.is_dir() && !crate::workspace::is_reparse_file(&m))
+    {
         return;
     }
-    let Ok(entries) = fs::read_dir(root.join(directory)) else {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = directory.join(entry.file_name());
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            collect_markdown(root, &path, depth + 1, paths);
+            collect_markdown(root, &path, depth + 1, consider);
         } else if path
             .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
         {
-            paths.push(path);
-        }
-        if paths.len() >= MAX_DOCUMENTS * 3 {
-            break;
+            consider(&path);
         }
     }
 }
@@ -3338,6 +3362,38 @@ mod tests {
         assert_eq!(seen, 5);
         assert!(!plan.change_justifications_truncated);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn documentation_candidates_rank_content_before_path_cutoff() {
+        let (root, _) = fixture(false, vec![]);
+        for i in 0..MAX_DOCUMENTS * 4 {
+            fs::write(root.join(format!("docs/{i:02}.md")), "refresh").unwrap();
+        }
+        fs::write(root.join("docs/z.md"), "refresh timeout expiration").unwrap();
+        let selected = relevant_documents(&root, "refresh timeout expiration", "");
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(selected.len(), MAX_DOCUMENTS);
+        assert_eq!(selected[0].path, "docs/z.md");
+    }
+
+    #[test]
+    fn documentation_candidates_are_ordered_before_the_cutoff() {
+        let (root, _) = fixture(false, vec![]);
+        for i in (0..MAX_DOCUMENTS * 4).rev() {
+            fs::write(root.join(format!("docs/{i:02}.md")), "deterministic").unwrap();
+        }
+        let expected: Vec<_> = (0..MAX_DOCUMENTS)
+            .map(|i| format!("docs/{i:02}.md"))
+            .collect();
+        for _ in 0..2 {
+            let selected = relevant_documents(&root, "deterministic", "");
+            assert_eq!(
+                selected.iter().map(|d| d.path.clone()).collect::<Vec<_>>(),
+                expected
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -609,6 +609,7 @@ pub(super) fn details(a: &Activity, d: &Decision<'_>) {
             )
         );
     }
+    let mut shown = Vec::new();
     for m in d.pulls.iter().take(20) {
         let p = m.pull;
         if let Some(r) = &report {
@@ -635,7 +636,14 @@ pub(super) fn details(a: &Activity, d: &Decision<'_>) {
             safe_line!("Merged: {date}");
         }
         if let Some(commit) = m.commit {
-            commit_detail(commit);
+            if commit.record_once(&mut shown) {
+                commit_detail(commit);
+            } else {
+                safe_line!(
+                    "Also references the commit shown above at {}",
+                    detail_field(&commit.html_url)
+                );
+            }
         }
         if a.search_hits.contains_key(&p.number) {
             safe_line!("Found by repository title search.");
@@ -658,12 +666,18 @@ pub(super) fn details(a: &Activity, d: &Decision<'_>) {
         );
     }
     for c in &d.commits {
-        commit_detail(c);
+        if c.record_once(&mut shown) {
+            commit_detail(c);
+        }
     }
     if let Some(path) = &a.history_path {
         safe_line!("Recent history for {path}. File overlap alone does not establish a fix.");
         for c in &a.area_commits {
-            commit_detail(c);
+            if c.record_once(&mut shown) {
+                commit_detail(c);
+            } else {
+                safe_line!("Also in this file's history: {}", detail_field(&c.html_url));
+            }
         }
     }
     for r in a.related.iter().take(10) {

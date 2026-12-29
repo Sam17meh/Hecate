@@ -18,9 +18,9 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) const MAX_PATCH_FILES: usize = 20;
-const MAX_FILE_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_FILE_BYTES: usize = 1024 * 1024;
 const MAX_EDIT_BYTES: usize = 64 * 1024;
-const MAX_TOTAL_PATCH_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_TOTAL_PATCH_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
 
 /// Trusted result constructed only after every proposal operation validates successfully.
@@ -1411,6 +1411,63 @@ mod tests {
             ORIGINAL.as_bytes()
         );
         assert!(!fixture.checkout.join("src/new.rs").exists());
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn application_rechecks_original_file_limit_independently() {
+        let fixture = Fixture::new();
+        let mut patch = fixture
+            .validator()
+            .validate(&PatchProposal::new(vec![replacement(
+                "src/lib.rs",
+                ORIGINAL,
+                vec![replace_one("needle", "new")],
+            )]))
+            .unwrap();
+        fixture.cleanup();
+        for n in MAX_FILE_BYTES - 1..=MAX_FILE_BYTES + 1 {
+            patch.changes[0].original_content = Some("x".repeat(n));
+            assert_eq!(
+                crate::agent::patch_application::validate_limits(&patch).is_ok(),
+                n <= MAX_FILE_BYTES
+            );
+        }
+    }
+
+    #[test]
+    fn validation_and_application_agree_at_patch_boundaries() {
+        let fixture = Fixture::new();
+        let validator = fixture.validator();
+        let create = |i, size| FilePatch {
+            path: format!("src/new{i}.rs"),
+            operation: PatchOperation::Create {
+                content: "x".repeat(size),
+            },
+        };
+        let original = format!("a{}", "x".repeat(MAX_FILE_BYTES - 2));
+        fs::write(fixture.checkout.join("src/large.rs"), &original).unwrap();
+        // The original and replacement together leave exactly two bytes for a create.
+        assert_eq!(2 * original.len() + 2, MAX_TOTAL_PATCH_BYTES);
+        for n in 1..=3 {
+            let replacement = replacement("src/large.rs", &original, vec![replace_one("a", "b")]);
+            for files in [
+                vec![create(0, MAX_FILE_BYTES - 2 + n)],
+                (0..MAX_PATCH_FILES - 2 + n).map(|i| create(i, 1)).collect(),
+                vec![replacement, create(0, n)],
+            ] {
+                let result = validator.validate(&PatchProposal::new(files));
+                if n == 3 {
+                    assert!(matches!(
+                        result,
+                        Err(PatchValidationError::LimitExceeded(_))
+                    ));
+                } else {
+                    crate::agent::patch_application::validate_limits(&result.unwrap()).unwrap();
+                }
+            }
+        }
+        drop(validator);
         fixture.cleanup();
     }
 

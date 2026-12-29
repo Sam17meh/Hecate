@@ -7,7 +7,9 @@
 
 use crate::agent::patch::{ValidatedFileChange, ValidatedPatch};
 use crate::agent::patch_approval::{ApprovedPatch, verify_record_binding};
-use crate::agent::patch_validation::PatchValidator;
+use crate::agent::patch_validation::{
+    MAX_FILE_BYTES, MAX_PATCH_FILES, MAX_TOTAL_PATCH_BYTES, PatchValidator,
+};
 use crate::agent::repository_tools;
 use crate::workspace;
 #[cfg(unix)]
@@ -19,9 +21,6 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const MAX_FILES: usize = 20;
-const MAX_FILE_BYTES: usize = 1024 * 1024;
-const MAX_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 static NEXT_ARTIFACT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -409,14 +408,18 @@ fn inject_target_change_for_test(operation: &StagedOperation) -> Result<(), Stri
         .map_err(|error| error.to_string())
 }
 
-fn validate_limits(patch: &ValidatedPatch) -> Result<(), String> {
-    if patch.changes().is_empty() || patch.changes().len() > MAX_FILES {
+pub(super) fn validate_limits(patch: &ValidatedPatch) -> Result<(), String> {
+    if patch.changes().is_empty() || patch.changes().len() > MAX_PATCH_FILES {
         return Err("Approved patch has an invalid file count".into());
     }
     let mut total = 0usize;
     for change in patch.changes() {
         let bytes = change.resulting_content().len();
-        if bytes > MAX_FILE_BYTES {
+        if bytes > MAX_FILE_BYTES
+            || change
+                .original_content()
+                .is_some_and(|text| text.len() > MAX_FILE_BYTES)
+        {
             return Err(format!(
                 "`{}` exceeds the per-file application limit",
                 change.path()
@@ -426,7 +429,7 @@ fn validate_limits(patch: &ValidatedPatch) -> Result<(), String> {
         if let Some(original) = change.original_content() {
             total = total.saturating_add(original.len());
         }
-        if total > MAX_TOTAL_BYTES {
+        if total > MAX_TOTAL_PATCH_BYTES {
             return Err("Approved patch exceeds the aggregate application limit".into());
         }
     }

@@ -441,6 +441,55 @@ fn deletion_requires_current_comments_even_when_counts_match() {
 }
 
 #[test]
+fn commit_identity_handles_url_variants_and_contradictions() {
+    let id = "a".repeat(40);
+    let url = |s: &str| format!("https://GitHub.com/example/project/commit/{s}/?diff=1#files");
+    let commits: Vec<github::activity::Commit> = serde_json::from_value(json!([
+        {"sha":id,"html_url":url(&id),"commit":{"message":"first"}},
+        {"sha":id,"html_url":url(&"b".repeat(40)),"commit":{"message":"contradiction"}},
+        {"html_url":url(&id),"commit":{"message":"same"}},
+        {"sha":id,"html_url":url("bbbbbbb"),"commit":{"message":"conflicting prefix"}},
+        {"sha":"a".repeat(64),"html_url":url(&"a".repeat(64)),"commit":{"message":"long id"}},
+        {"sha":"a".repeat(64),"html_url":url(&id),"commit":{"message":"conflicting full ids"}}
+    ]))
+    .unwrap();
+    let mut seen = Vec::new();
+    let keep: Vec<_> = commits.iter().map(|c| c.record_once(&mut seen)).collect();
+    assert_eq!(keep, [true, true, false, true, true, true]);
+}
+
+#[test]
+fn commit_identity_deduplicates_history_without_merging_equal_messages() {
+    let d = readiness::credible_fixture();
+    let row = |id: &str| json!({"html_url":format!("https://github.com/example/project/commit/{id}"),"commit":{"message":"Fixes #1"}});
+    let first = "a".repeat(40);
+    let mut duplicate = row(&first);
+    duplicate["sha"] = json!(first.to_ascii_uppercase());
+    let mut inconsistent = row(&first);
+    inconsistent["sha"] = json!("f".repeat(40));
+    let mut a = open();
+    a.commits = serde_json::from_value(json!([row(&first), row("abc")])).unwrap();
+    a.area_commits = serde_json::from_value(json!([
+        duplicate,
+        row(&"b".repeat(40)),
+        row("abc"),
+        inconsistent
+    ]))
+    .unwrap();
+    let review = PlanReview::generate(&d, 1).unwrap();
+    let decision = readiness::decide(&review, &d.issues[0], &a);
+    assert_eq!(decision.commits.len(), 5);
+    assert!(std::ptr::eq(decision.commits[0], &a.commits[0]));
+    assert!(std::ptr::eq(decision.commits[2], &a.area_commits[1]));
+    let mut shown = Vec::new();
+    assert!(a.area_commits[0].record_once(&mut shown));
+    for commit in decision.commits.iter().copied().chain(&a.area_commits) {
+        commit.record_once(&mut shown);
+    }
+    assert_eq!(shown.len(), 5);
+}
+
+#[test]
 fn malformed_merge_time_cannot_establish_resolution() {
     let d = readiness::credible_fixture();
     let mut p = pull("closed", "Fixes #1");

@@ -1,6 +1,6 @@
 pub(crate) mod activity;
 mod limits;
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{ACCEPT, USER_AGENT};
 use serde::Deserialize;
@@ -261,17 +261,20 @@ impl GitHubClient {
                 safe_cache_part(&repository.name)
             ))
             .join(&repository.commit);
-        let marker = cache.join(".hecate-checkout");
-        if marker.is_file() {
+        let commit = &repository.commit;
+        if commit.is_empty() || !commit.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err("Invalid repository cache revision".into());
+        }
+        // Older versions extracted in place. Never merge into or remove an unfinished checkout.
+        let cache = if cache.try_exists().map_err(|e| e.to_string())? && !complete(&cache, commit) {
+            cache.with_extension("ready")
+        } else {
+            cache
+        };
+        if complete(&cache, commit) {
             report_skipped_links(&cache);
             return repository_root(&cache);
         }
-        fs::create_dir_all(&cache).map_err(|error| {
-            format!(
-                "Could not create repository cache at {}: {error}",
-                cache.display()
-            )
-        })?;
         let archive_url = format!(
             "{}/repos/{}/{}/tarball/{}",
             self.api_base.trim_end_matches('/'),
@@ -280,18 +283,9 @@ impl GitHubClient {
             repository.commit
         );
         let response = self.request(&archive_url)?;
-        let skipped_links = unpack_github_archive(response, &cache)?;
-        if skipped_links > 0 {
-            fs::write(
-                cache.join(".hecate-skipped-links"),
-                skipped_links.to_string(),
-            )
-            .map_err(|error| format!("Could not record skipped archive links: {error}"))?;
-        }
-        fs::write(&marker, &repository.commit)
-            .map_err(|error| format!("Could not mark repository cache complete: {error}"))?;
-        report_skipped_links(&cache);
-        repository_root(&cache)
+        publish_checkout(&cache, commit, |stage| {
+            unpack_github_archive(response, stage)
+        })
     }
 
     pub fn open_issues(&self, repository: &GitHubRepository) -> Result<Vec<GitHubIssue>, String> {
@@ -404,6 +398,62 @@ fn safe_cache_part(value: &str) -> String {
         .collect()
 }
 
+fn complete(cache: &Path, commit: &str) -> bool {
+    if !fs::symlink_metadata(cache)
+        .is_ok_and(|m| m.is_dir() && !crate::workspace::is_reparse_file(&m))
+    {
+        return false;
+    }
+    let marker = cache.join(".hecate-checkout");
+    fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file() && m.len() == commit.len() as u64)
+        && fs::read_to_string(marker).is_ok_and(|s| s == commit)
+}
+
+fn publish_checkout(
+    cache: &Path,
+    commit: &str,
+    extract: impl FnOnce(&Path) -> Result<usize, String>,
+) -> Result<PathBuf, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    fs::create_dir_all(cache.parent().unwrap())
+        .map_err(|e| format!("Could not create repository cache: {e}"))?;
+    let stage = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = cache.with_file_name(format!(".partial-{}-{id}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Could not stage repository cache: {e}")),
+        }
+    };
+    let result = (|| {
+        let skipped = extract(&stage)?;
+        repository_root(&stage)?;
+        if skipped > 0 {
+            fs::write(stage.join(".hecate-skipped-links"), skipped.to_string())
+                .map_err(|e| format!("Could not record skipped archive links: {e}"))?;
+        }
+        fs::write(stage.join(".hecate-checkout"), commit)
+            .map_err(|e| format!("Could not mark repository cache complete: {e}"))?;
+        // A published directory is nonempty, so a competing rename cannot replace it.
+        fs::rename(&stage, cache).map_err(|e| format!("Could not publish repository cache: {e}"))
+    })();
+    if let Err(error) = result {
+        if let Err(e) = fs::remove_dir_all(&stage) {
+            return Err(format!(
+                "{error}. Could not clean up {}: {e}",
+                stage.display()
+            ));
+        }
+        if !complete(cache, commit) {
+            return Err(error);
+        }
+    }
+    report_skipped_links(cache);
+    repository_root(cache)
+}
+
 fn unpack_github_archive(response: Response, destination: &Path) -> Result<usize, String> {
     if response
         .content_length()
@@ -411,8 +461,11 @@ fn unpack_github_archive(response: Response, destination: &Path) -> Result<usize
     {
         return Err("GitHub source archive exceeds the 200 MiB download limit".to_string());
     }
-    let decoder = GzDecoder::new(response.take(MAX_SOURCE_ARCHIVE_BYTES + 1));
+    let compressed = std::io::BufReader::new(response.take(MAX_SOURCE_ARCHIVE_BYTES + 1));
+    // Bound tar headers, link records and padding as well as extracted file contents.
+    let decoder = GzDecoder::new(compressed).take(MAX_EXTRACTED_SOURCE_BYTES + 64 * 1024 * 1024);
     let mut archive = tar::Archive::new(decoder);
+    archive.set_overwrite(false);
     let entries = archive
         .entries()
         .map_err(|error| format!("Could not read GitHub source archive: {error}"))?;
@@ -421,33 +474,68 @@ fn unpack_github_archive(response: Response, destination: &Path) -> Result<usize
     for entry in entries {
         let mut entry = entry.map_err(|error| format!("Invalid GitHub source archive: {error}"))?;
         let entry_type = entry.header().entry_type();
+        // Git archives can include a global PAX record containing the commit ID.
+        if entry_type.is_pax_global_extensions() {
+            continue;
+        }
         // Repository links are optional for static analysis and may require elevated
         // privileges on Windows. Never create archive-controlled links on disk.
         if entry_type.is_symlink() || entry_type.is_hard_link() {
             skipped_links += 1;
             continue;
         }
+        let path = entry
+            .path()
+            .map_err(|e| format!("Invalid archive path: {e}"))?;
+        if !(entry_type.is_file() || entry_type.is_dir())
+            || !path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            || (entry_type.is_file() && path.components().count() < 2)
+        {
+            return Err("Unsafe archive entry or file outside repository root".into());
+        }
         extracted_bytes = extracted_bytes.saturating_add(entry.size());
         if extracted_bytes > MAX_EXTRACTED_SOURCE_BYTES {
             return Err("GitHub source archive exceeds the 1 GiB extracted size limit".to_string());
         }
-        let archive_path = entry
-            .path()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|_| "<invalid archive path>".to_string());
-        entry.unpack_in(destination).map_err(|error| {
+        let archive_path = path.display().to_string();
+        if !entry.unpack_in(destination).map_err(|error| {
             format!("Could not extract GitHub archive entry `{archive_path}`: {error:?}")
-        })?;
+        })? {
+            return Err("GitHub archive contains an unsafe path".into());
+        }
     }
-    let roots: Vec<_> = fs::read_dir(destination)
-        .map_err(|error| format!("Could not inspect extracted source: {error}"))?
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
-        .collect();
-    if roots.len() == 1 {
-        return Ok(skipped_links);
+    // tar consumes the first zero block. Require its partner, only zero padding,
+    // a valid gzip trailer, and EOF on the underlying HTTP body.
+    let mut decoder = archive.into_inner();
+    let mut block = [0; 512];
+    let mut padding = 0;
+    loop {
+        let n = decoder
+            .read(&mut block)
+            .map_err(|e| format!("Incomplete GitHub source archive: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if block[..n].iter().any(|&b| b != 0) {
+            return Err("Unexpected data after tar archive".into());
+        }
+        padding += n;
     }
-    Err("GitHub source archive did not contain one repository root".to_string())
+    if decoder.limit() == 0 || padding < 512 || padding % 512 != 0 {
+        return Err("Missing tar end blocks or oversized archive".into());
+    }
+    let mut compressed = decoder.into_inner().into_inner();
+    if compressed
+        .read(&mut [0])
+        .map_err(|e| format!("Incomplete archive download: {e}"))?
+        != 0
+        || compressed.get_ref().limit() == 0
+    {
+        return Err("Unexpected trailing data or oversized GitHub archive".into());
+    }
+    Ok(skipped_links)
 }
 
 fn report_skipped_links(cache: &Path) {
@@ -463,16 +551,19 @@ fn report_skipped_links(cache: &Path) {
 }
 
 fn repository_root(cache: &Path) -> Result<PathBuf, String> {
-    let roots: Vec<_> = fs::read_dir(cache)
-        .map_err(|error| format!("Could not inspect repository cache: {error}"))?
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
-        .collect();
-    if roots.len() == 1 {
-        Ok(roots[0].path())
-    } else {
-        Err("Cached source does not contain one repository root".to_string())
+    let inspect = |e: std::io::Error| format!("Could not inspect repository cache: {e}");
+    let mut root = None;
+    for entry in fs::read_dir(cache).map_err(inspect)? {
+        let entry = entry.map_err(inspect)?;
+        let metadata = fs::symlink_metadata(entry.path()).map_err(inspect)?;
+        if crate::workspace::is_reparse_file(&metadata) {
+            return Err("Unexpected link in repository cache".into());
+        }
+        if metadata.is_dir() && root.replace(entry.path()).is_some() {
+            return Err("Cached source contains multiple repository roots".into());
+        }
     }
+    root.ok_or_else(|| "Cached source does not contain one repository root".to_string())
 }
 
 #[cfg(test)]
@@ -752,6 +843,142 @@ mod tests {
             archive.finish().unwrap();
         }
         encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn interrupted_and_truncated_checkouts_never_publish_partial_files() {
+        let root = std::env::temp_dir().join(format!("hecate-retry-{}", std::process::id()));
+        let cache = root.join("repositories/owner-repo/sha");
+        let mut broken = fixture_archive();
+        broken.pop();
+        let client = GitHubClient::with_config(
+            mock_byte_server(vec![(200, broken), (200, fixture_archive())]),
+            root.clone(),
+        )
+        .unwrap();
+        let repo = GitHubRepository {
+            owner: "owner".into(),
+            name: "repo".into(),
+            commit: "sha".into(),
+            default_branch: "main".into(),
+            url: String::new(),
+        };
+        assert!(client.source_checkout(&repo).is_err());
+        assert!(!cache.exists());
+        assert_eq!(fs::read_dir(cache.parent().unwrap()).unwrap().count(), 0);
+        let interrupted = cache.join("repo-sha");
+        fs::create_dir_all(&interrupted).unwrap();
+        fs::write(interrupted.join("partial"), "unfinished").unwrap();
+        let path = client.source_checkout(&repo).unwrap();
+        assert!(!path.join("partial").exists());
+        assert!(interrupted.join("partial").exists());
+        assert_eq!(client.source_checkout(&repo).unwrap(), path);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_ambiguous_archives_before_cache_publication() {
+        let root = std::env::temp_dir().join(format!("hecate-invalid-{}", std::process::id()));
+        let mut joined = fixture_archive();
+        joined.extend(fixture_archive());
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(&fixture_archive()[..])
+            .read_to_end(&mut raw)
+            .unwrap();
+        let gzip = |data: &[u8]| {
+            let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+            gz.write_all(data).unwrap();
+            gz.finish().unwrap()
+        };
+        let mut traversal = raw.clone();
+        let mut unsafe_header = tar::Header::from_byte_slice(&raw[..512]).clone();
+        unsafe_header.as_mut_bytes()[..100].fill(0);
+        unsafe_header.as_mut_bytes()[..10].copy_from_slice(b"../outside");
+        unsafe_header.set_cksum();
+        traversal[..512].copy_from_slice(unsafe_header.as_bytes());
+        let mut hidden = raw.clone();
+        hidden.extend_from_slice(&raw);
+        let mut duplicate = raw[..1024].to_vec();
+        duplicate.extend_from_slice(&raw);
+        let mut loose = tar::Builder::new(Vec::new());
+        for path in ["repo/src/main.rs", ".hecate-checkout"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            header.set_cksum();
+            loose.append_data(&mut header, path, &b"x"[..]).unwrap();
+        }
+        let mut accepted = Vec::new();
+        for (name, bytes) in [
+            ("traversal", gzip(&traversal)),
+            ("concatenated", joined),
+            ("hidden", gzip(&hidden)),
+            ("unterminated", gzip(&raw[..1024])),
+            ("duplicate", gzip(&duplicate)),
+            ("loose", gzip(&loose.into_inner().unwrap())),
+        ] {
+            let client =
+                GitHubClient::with_config(mock_byte_server(vec![(200, bytes)]), root.clone())
+                    .unwrap();
+            let repo = GitHubRepository {
+                owner: "owner".into(),
+                name: "repo".into(),
+                commit: name.into(),
+                default_branch: "main".into(),
+                url: String::new(),
+            };
+            if client.source_checkout(&repo).is_ok()
+                || root.join("repositories/owner-repo/outside").exists()
+                || root.join("repositories/owner-repo").join(name).exists()
+            {
+                accepted.push(name);
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+        assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    #[test]
+    fn invalid_archive_layout_preserves_unrelated_staging_directories() {
+        let root = std::env::temp_dir().join(format!("hecate-layout-{}", std::process::id()));
+        let active = root.join(".partial-other");
+        fs::create_dir_all(&active).unwrap();
+        let cache = root.join("sha");
+        let result = publish_checkout(&cache, "sha", |stage| {
+            fs::create_dir(stage.join("repo")).unwrap();
+            fs::create_dir(stage.join("other")).unwrap();
+            Ok(0)
+        });
+        assert!(result.unwrap_err().contains("multiple repository roots"));
+        assert!(!cache.exists());
+        assert!(active.is_dir());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_cache_writers_share_one_complete_checkout() {
+        let root = std::env::temp_dir().join(format!("hecate-concurrent-{}", std::process::id()));
+        let cache = root.join("sha");
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let write = |name: &str| {
+                publish_checkout(&cache, "sha", |stage| {
+                    fs::create_dir(stage.join("repo")).unwrap();
+                    fs::write(stage.join("repo").join(name), name).unwrap();
+                    barrier.wait();
+                    Ok(0)
+                })
+                .unwrap()
+            };
+            let first = s.spawn(move || write("a"));
+            let second = write("b");
+            assert_eq!(first.join().unwrap(), second);
+            assert_eq!(fs::read_dir(second).unwrap().count(), 1);
+        });
+        assert!(complete(&cache, "sha"));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

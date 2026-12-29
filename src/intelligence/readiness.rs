@@ -506,12 +506,15 @@ pub(crate) fn decide<'a>(
         }
     }
     let hold = holds.last().map(|&(c, team, _)| (c, team));
-    let commits: Vec<_> = activity
+    let mut commits = Vec::new();
+    for commit in activity
         .commits
         .iter()
         .chain(&activity.area_commits)
         .filter(|c| fixes(issue, &c.commit.message) || same_problem(issue, &c.commit.message))
-        .collect();
+    {
+        commit.record_once(&mut commits);
+    }
     let stop = if plan.issue_number != issue.number
         || plan.issue_url != issue.url
         || plan.updated_at != issue.updated_at

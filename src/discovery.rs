@@ -104,17 +104,14 @@ pub fn discover_opportunities(
     imports: &ImportResolutionAnalysis,
     architecture: &ArchitectureMap,
 ) -> Vec<ContributionOpportunity> {
+    if issues.is_empty() {
+        return Vec::new();
+    }
+    let inputs = DiscoveryInputs::new(repository, modules, &symbols.symbols, imports, architecture);
     let mut opportunities: Vec<_> = issues
         .iter()
         .map(|issue| {
-            let matches = map_issue(
-                issue,
-                repository,
-                modules,
-                &symbols.symbols,
-                imports,
-                architecture,
-            );
+            let matches = map_issue(issue, &inputs);
             let ranking = rank_opportunity(issue, &matches);
             ContributionOpportunity {
                 issue: issue.clone(),
@@ -745,14 +742,80 @@ fn trim_issue_path(token: &str) -> &str {
     })
 }
 
-fn map_issue(
-    issue: &GitHubIssue,
-    repository: &RepositoryInfo,
-    modules: &ModuleIndex,
-    symbols: &[Symbol],
-    imports: &ImportResolutionAnalysis,
-    architecture: &ArchitectureMap,
-) -> Vec<CodeMatch> {
+#[cfg(test)]
+thread_local! { static INPUT_BUILDS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)}; }
+
+// Borrowed only for this discovery batch. Issue-specific matches never enter the index.
+struct DiscoveryInputs<'a> {
+    files: Vec<(&'a String, String, String, BTreeSet<String>)>,
+    symbols: Vec<(&'a Symbol, String, BTreeSet<String>, bool)>,
+    neighbors: BTreeMap<&'a str, BTreeSet<&'a str>>,
+}
+
+impl<'a> DiscoveryInputs<'a> {
+    fn new(
+        repository: &'a RepositoryInfo,
+        modules: &'a ModuleIndex,
+        symbols: &'a [Symbol],
+        imports: &'a ImportResolutionAnalysis,
+        architecture: &'a ArchitectureMap,
+    ) -> Self {
+        #[cfg(test)]
+        INPUT_BUILDS.set(INPUT_BUILDS.get() + 1);
+        let files = repository
+            .source_files
+            .iter()
+            .map(|file| {
+                let normalized = file.replace('\\', "/");
+                let tokens = meaningful_tokens(normalized.rsplit('/').next().unwrap());
+                (file, normalized.to_lowercase(), normalized, tokens)
+            })
+            .collect();
+        let file_set: BTreeSet<_> = repository.source_files.iter().collect();
+        let mut counts = BTreeMap::<String, usize>::new();
+        for symbol in symbols {
+            *counts.entry(symbol.name.to_lowercase()).or_default() += 1;
+        }
+        let symbols = symbols
+            .iter()
+            .filter(|s| file_set.contains(&s.file))
+            .map(|symbol| {
+                let name = symbol.name.to_lowercase();
+                let tokens = meaningful_tokens(&symbol.name);
+                let specific =
+                    !is_generic_identifier(&name) && !tokens.is_empty() && counts[&name] <= 3;
+                (symbol, name, tokens, specific)
+            })
+            .collect();
+        let mut neighbors: BTreeMap<&str, BTreeSet<&str>> = modules
+            .modules
+            .iter()
+            .map(|m| (m.file.as_str(), BTreeSet::new()))
+            .collect();
+        for edge in &imports.imports {
+            if let Some(target) = &edge.target_file
+                && let Some(paths) = neighbors.get_mut(edge.source.as_str())
+            {
+                paths.insert(target);
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for node in &architecture.files {
+            if let Some(paths) = neighbors.get_mut(node.path.as_str())
+                && seen.insert(&node.path)
+            {
+                paths.extend(node.dependencies.iter().map(String::as_str));
+            }
+        }
+        Self {
+            files,
+            symbols,
+            neighbors,
+        }
+    }
+}
+
+fn map_issue(issue: &GitHubIssue, inputs: &DiscoveryInputs<'_>) -> Vec<CodeMatch> {
     let text = format!("{}\n{}", issue.title, issue.body).to_lowercase();
     let issue_tokens = meaningful_tokens(&text);
     let mut issue_identifiers = identifier_terms(&issue.title.to_lowercase());
@@ -761,20 +824,10 @@ fn map_issue(
     }
     let mut by_file = BTreeMap::<String, CodeMatch>::new();
     let mut path_evidence = BTreeMap::<String, Vec<String>>::new();
-    let file_set: BTreeSet<_> = repository.source_files.iter().collect();
-    let mut symbol_name_counts = BTreeMap::<String, usize>::new();
-    for symbol in symbols {
-        *symbol_name_counts
-            .entry(symbol.name.to_lowercase())
-            .or_default() += 1;
-    }
-
-    for file in &repository.source_files {
-        let normalized = file.replace('\\', "/");
-        let basename = normalized.rsplit('/').next().unwrap_or(&normalized);
-        let file_mentions = text.contains(&normalized.to_lowercase());
-        let basename_tokens = meaningful_tokens(basename);
-        let file_overlap = token_overlap(&issue_tokens, &basename_tokens);
+    for &(file, ref lower, ref normalized, ref basename_tokens) in &inputs.files {
+        let basename = normalized.rsplit('/').next().unwrap();
+        let file_mentions = text.contains(lower);
+        let file_overlap = token_overlap(&issue_tokens, basename_tokens);
         let mut evidence = Vec::new();
         let mut relevance = 0u8;
         if file_mentions {
@@ -803,21 +856,9 @@ fn map_issue(
         }
     }
 
-    for symbol in symbols
-        .iter()
-        .filter(|symbol| file_set.contains(&symbol.file))
-    {
-        let normalized = symbol.name.to_lowercase();
-        let tokens = meaningful_tokens(&symbol.name);
-        let exact = issue_identifiers.contains(&normalized)
-            && !is_generic_identifier(&normalized)
-            && !tokens.is_empty()
-            && symbol_name_counts
-                .get(&normalized)
-                .copied()
-                .unwrap_or_default()
-                <= 3;
-        let overlap = token_overlap(&issue_tokens, &tokens);
+    for (symbol, normalized, tokens, specific) in &inputs.symbols {
+        let exact = *specific && issue_identifiers.contains(normalized);
+        let overlap = token_overlap(&issue_tokens, tokens);
         if !exact && overlap < 2 {
             continue;
         }
@@ -857,32 +898,14 @@ fn map_issue(
     }
 
     // Connected files are useful leads, but weaker than direct textual evidence.
-    let direct: Vec<_> = by_file
+    let neighbors: BTreeSet<_> = by_file
         .values()
         .filter(|m| m.relevance >= 48)
-        .map(|m| m.file.clone())
+        .filter_map(|m| inputs.neighbors.get(m.file.as_str()))
+        .flatten()
+        .copied()
+        .map(str::to_owned)
         .collect();
-    let mut neighbors = BTreeSet::new();
-    for module in &modules.modules {
-        if direct.contains(&module.file) {
-            for edge in &imports.imports {
-                if edge.source == module.file {
-                    if let Some(target) = &edge.target_file {
-                        neighbors.insert(target.clone());
-                    }
-                }
-            }
-            if let Some(node) = architecture
-                .files
-                .iter()
-                .find(|node| node.path == module.file)
-            {
-                for dependency in &node.dependencies {
-                    neighbors.insert(dependency.clone());
-                }
-            }
-        }
-    }
     for neighbor in neighbors {
         if by_file.contains_key(&neighbor) {
             continue;
@@ -1621,6 +1644,7 @@ mod tests {
 
     #[test]
     fn maps_exact_symbol_and_ranks_direct_match_above_unmapped_issue() {
+        INPUT_BUILDS.set(0);
         let repository = RepositoryInfo {
             root: PathBuf::new(),
             is_git_repository: true,
@@ -1666,6 +1690,32 @@ mod tests {
             &ImportResolutionAnalysis::default(),
             &architecture,
         );
+        assert_eq!(INPUT_BUILDS.get(), 1);
+        assert!(results[1].matches.is_empty());
+        let mut other = repository.clone();
+        other.source_files.clear();
+        let next = discover_opportunities(
+            &issues,
+            &other,
+            &ModuleIndex::default(),
+            &symbols,
+            &ImportResolutionAnalysis::default(),
+            &architecture,
+        );
+        assert!(next.iter().all(|o| o.matches.is_empty()));
+        assert_eq!(INPUT_BUILDS.get(), 2);
+        // A batch must give each issue the same evidence and score as a fresh run.
+        for result in &results {
+            let single = discover_opportunities(
+                std::slice::from_ref(&result.issue),
+                &repository,
+                &ModuleIndex::default(),
+                &symbols,
+                &ImportResolutionAnalysis::default(),
+                &architecture,
+            );
+            assert_eq!(single.as_slice(), std::slice::from_ref(result));
+        }
         assert_eq!(results[0].issue.number, 1);
         assert_eq!(
             results[0].matches[0].symbol.as_deref(),

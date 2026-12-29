@@ -100,10 +100,66 @@ impl Comment {
 
 #[derive(Deserialize)]
 pub(crate) struct Commit {
+    sha: Option<String>,
     pub html_url: String,
     pub author: Option<User>,
     pub commit: Message,
 }
+impl Commit {
+    fn identity(&self) -> Option<&str> {
+        let full = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let base = "https://github.com/";
+        let url = self
+            .html_url
+            .split(['?', '#'])
+            .next()?
+            .trim_end_matches('/');
+        let reference = url.split_at_checked(base.len()).and_then(|(origin, path)| {
+            let mut parts = path.split('/');
+            let (owner, repo, kind, id) =
+                (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+            (origin.eq_ignore_ascii_case(base)
+                && !owner.is_empty()
+                && !repo.is_empty()
+                && kind == "commit"
+                && !id.is_empty()
+                && parts.next().is_none())
+            .then_some(id)
+        });
+        match self.sha.as_deref() {
+            Some(id)
+                if full(id)
+                    && reference.is_none_or(|s| {
+                        id.eq_ignore_ascii_case(s)
+                            || (s.len() < 40
+                                && id
+                                    .get(..s.len())
+                                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(s)))
+                    }) =>
+            {
+                Some(id)
+            }
+            None => reference.filter(|s| full(s)),
+            _ => None,
+        }
+    }
+
+    // Each activity sample is bounded. Missing IDs only match the very same observation.
+    pub fn record_once<'a>(&'a self, seen: &mut Vec<&'a Self>) -> bool {
+        let id = self.identity();
+        if seen.iter().any(|&c| {
+            std::ptr::eq(c, self)
+                || id
+                    .zip(c.identity())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        }) {
+            return false;
+        }
+        seen.push(self);
+        true
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Message {
     pub message: String,
