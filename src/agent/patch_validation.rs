@@ -751,64 +751,19 @@ fn estimate_size(file: &FilePatch) -> usize {
     size
 }
 
+mod preview;
+
 fn make_preview(changes: &[ValidatedFileChange]) -> Result<String, PatchValidationError> {
-    let mut preview = String::new();
+    let mut output = String::new();
     for change in changes {
-        let path = escape_terminal_text(&change.path)?;
-        if change.is_new_file() {
-            append_preview(&mut preview, "--- /dev/null\n")?;
-            append_preview(&mut preview, &format!("+++ b/{path}\n"))?;
-            let line_count = diff_line_count(&change.resulting_content);
-            if line_count > 0 {
-                append_preview(&mut preview, &format!("@@ -0,0 +1,{line_count} @@\n"))?;
-            }
-            append_diff_lines(&mut preview, '+', &change.resulting_content)?;
-        } else {
-            let original = change.original_content().unwrap_or_default();
-            append_preview(&mut preview, &format!("--- a/{path}\n+++ b/{path}\n"))?;
-            let original_lines = diff_line_count(original);
-            let resulting_lines = diff_line_count(&change.resulting_content);
-            append_preview(
-                &mut preview,
-                &format!(
-                    "@@ -{},{} +{},{} @@\n",
-                    if original_lines == 0 { 0 } else { 1 },
-                    original_lines,
-                    if resulting_lines == 0 { 0 } else { 1 },
-                    resulting_lines,
-                ),
-            )?;
-            append_diff_lines(&mut preview, '-', original)?;
-            append_diff_lines(&mut preview, '+', &change.resulting_content)?;
-        }
+        preview::file(
+            &mut output,
+            change.path(),
+            change.original_content(),
+            Some(change.resulting_content()),
+        )?;
     }
-    Ok(preview)
-}
-
-fn diff_line_count(content: &str) -> usize {
-    content.split_inclusive('\n').count()
-}
-
-fn append_diff_lines(
-    output: &mut String,
-    marker: char,
-    content: &str,
-) -> Result<(), PatchValidationError> {
-    for line in content.split_inclusive('\n') {
-        append_preview(output, &marker.to_string())?;
-        let has_newline = line.ends_with('\n');
-        let body = if has_newline {
-            &line[..line.len() - 1]
-        } else {
-            line
-        };
-        append_escaped_body(output, body)?;
-        append_preview(output, "\n")?;
-        if !has_newline {
-            append_preview(output, "\\ No newline at end of file\n")?;
-        }
-    }
-    Ok(())
+    Ok(output)
 }
 
 pub(crate) fn escape_terminal_text(value: &str) -> Result<String, PatchValidationError> {

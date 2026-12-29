@@ -134,6 +134,84 @@ pub(crate) fn new_cli_session_id() -> Result<String, String> {
     Ok(format!("cli-{}-{timestamp}", std::process::id()))
 }
 
+pub(crate) fn plan_paths(
+    plan: &crate::planning::ContributionPlan,
+) -> std::collections::BTreeSet<&str> {
+    plan.locations
+        .iter()
+        .map(|l| l.file.as_str())
+        .chain(
+            plan.change_justifications
+                .iter()
+                .filter_map(|c| c.path.as_deref()),
+        )
+        .collect()
+}
+
+// A scope exception lives only inside this validated patch's approval callback.
+fn review_scope(
+    plan: &crate::planning::ContributionPlan,
+    patch: &ValidatedPatch,
+    mut ask: impl FnMut(&str) -> Result<String, String>,
+) -> Result<(), ApprovalError> {
+    let planned = plan_paths(plan);
+    let mut tests = Vec::new();
+    for change in patch.changes() {
+        let path = change.path();
+        if planned.contains(path) {
+            continue;
+        }
+        let file = Path::new(path);
+        let eligible = change.is_new_file()
+            && !planned.is_empty()
+            && path
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/.-_".contains(&b))
+            && !path.split('/').any(|s| s.starts_with('.'))
+            && crate::inspection::is_test_path(path)
+            && matches!(
+                file.extension().and_then(|e| e.to_str()),
+                Some(
+                    "rs" | "py" | "js" | "jsx" | "ts" | "tsx" | "go" | "java" | "cs" | "cpp" | "c"
+                )
+            )
+            && (path.starts_with("tests/")
+                || path.starts_with("test/")
+                || planned
+                    .iter()
+                    .any(|p| Path::new(p).parent() == file.parent()));
+        if !eligible {
+            return Err(ApprovalError::Precondition(format!(
+                "Outside the reviewed plan: {}. This path was not reviewed for this issue. Remove it or prepare a plan that includes it. Only new test source files can be considered separately.",
+                single_line(path)
+            )));
+        }
+        tests.push(path);
+    }
+    for path in tests {
+        presentation::item(
+            Mark::Warning,
+            &format!(
+                "New file outside the saved plan: {path}. Include it only if a test here is necessary for issue #{}. This applies to this proposal only. The saved plan stays unchanged and you must still review and approve the diff.",
+                plan.issue_number
+            ),
+        );
+        let expected = format!("include {path}");
+        let answer = ask(&format!("Type `{expected}` to include this test"))
+            .map_err(ApprovalError::Input)?;
+        if answer
+            .strip_suffix("\r\n")
+            .or_else(|| answer.strip_suffix('\n'))
+            != Some(expected.as_str())
+        {
+            return Err(ApprovalError::Precondition(format!(
+                "Scope unchanged. The new file {path} was not accepted."
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn review_contribution(
     workspace: &WorkspaceResult,
     plan: &crate::planning::ContributionPlan,
@@ -142,6 +220,8 @@ pub(crate) fn review_contribution(
     session: &str,
     receipt: &str,
     detailed: bool,
+    scope_answer: impl FnMut(&str) -> Result<String, String>,
+    mut current: impl FnMut() -> Result<(), String>,
     approve: impl FnOnce(ValidatedPatch, &PatchValidator, &str) -> Result<ApprovedPatch, ApprovalError>,
 ) -> Result<(), String> {
     workspace.check_plan(plan)?;
@@ -155,23 +235,10 @@ pub(crate) fn review_contribution(
         detailed,
         &mut std::io::stdout(),
         |patch, validator, id| {
-            for change in patch.changes() {
-                let path = change.path();
-                if !plan.locations.iter().any(|l| l.file == path)
-                    && !plan
-                        .change_justifications
-                        .iter()
-                        .any(|c| c.path.as_deref() == Some(path))
-                {
-                    return Err(ApprovalError::Precondition(format!(
-                        "Outside the reviewed plan: {}. Restrict the proposal to recorded paths.",
-                        single_line(path)
-                    )));
-                }
-            }
+            review_scope(plan, &patch, scope_answer)?;
             presentation::item(
                 Mark::Success,
-                "All proposed files passed the path checks and appear in the plan. This does not prove the change solves the issue. No tests ran.",
+                "The proposed paths passed validation and scope review. Check the actual edits below. No tests ran.",
             );
             if let Some(report) = Report::stdout() {
                 let rows: Vec<_> = patch
@@ -219,15 +286,18 @@ pub(crate) fn review_contribution(
             }
             presentation::item(
                 Mark::Next,
-                "Read the diff below. Lines starting with - are removed and + are added. The hash identifies this exact set of changes. Press Enter to reject if unsure.",
+                "Read the diff below. - removes a line, + adds one and a space marks context. Backslashes and control characters are escaped. The hash identifies this exact set of changes. Press Enter to reject if unsure.",
             );
             workspace
                 .check_clean(receipt)
                 .map_err(ApprovalError::Precondition)?;
+            current().map_err(ApprovalError::Precondition)?;
             let approved = approve(patch, validator, id)?;
             workspace
                 .check_clean(receipt)
                 .map_err(ApprovalError::Precondition)?;
+            // The prompt and the final Git checks can both outlive the assessment.
+            current().map_err(ApprovalError::Precondition)?;
             Ok(approved)
         },
         |approved| {
@@ -285,6 +355,30 @@ pub(crate) fn review_contribution(
     if detailed {
         println!("Verified file diff against pre-application contents:\n{diff}");
     }
+    let verified = verify_git_outcome(&report, changes)?;
+    if detailed {
+        report_application(&report)?;
+    }
+    presentation::section_title("Local changes applied");
+    presentation::item(Mark::Success, verified);
+    presentation::item(
+        Mark::Warning,
+        "Still unverified: whether the issue is resolved, the project tests pass or the change meets maintainer expectations. HECATE ran no project tests.",
+    );
+    presentation::item(
+        Mark::Next,
+        "Review the checkout and the reporter's example. In a trusted environment, reproduce the issue and run the project's recommended checks. Nothing was committed or published.",
+    );
+    Ok(())
+}
+
+fn verify_git_outcome(
+    report: &ApplicationReport,
+    changes: Result<Vec<String>, String>,
+) -> Result<&'static str, String> {
+    if report.status != ApplicationStatus::AppliedAndVerified || report.operations.is_empty() {
+        return Err("File verification did not complete. Inspect the checkout.".into());
+    }
     let changes = changes
         .map_err(|e| format!("Files were written. Workspace verification incomplete: {e}"))?;
     if changes.len() != report.operations.len()
@@ -300,23 +394,15 @@ pub(crate) fn review_contribution(
                     .any(|s| s.strip_prefix(prefix) == Some(&op.path))
         })
     {
-        print!("{}", render_application_report(&report)?);
         return Err("Workspace check incomplete. Unexpected or missing Git changes after writing. Inspect all files before continuing.".into());
     }
-    if detailed {
-        report_application(&report)?;
-    } else {
-        presentation::item(
-            Mark::Success,
-            "Patch applied and every resulting file was verified.",
-        );
-    }
-    presentation::line("No other changes reported by Git.");
-    Ok(())
+
+    Ok(
+        "Verified: the approved contents were written and read back exactly. The workspace identity and expected Git changes matched. Git reported no other changes outside ignored files.",
+    )
 }
 
-/// Keep the order of trust transitions explicit and testable. The callbacks are narrow seams for
-/// terminal approval and application; the production path supplies HECATE's existing APIs.
+/// Validation, interactive approval and application stay in this order.
 pub(crate) fn validate_approve_apply<Approve, Apply>(
     prepared: &WorkspaceResult,
     context: &ContributionContext,
@@ -411,7 +497,7 @@ pub(crate) fn render_application_report(report: &ApplicationReport) -> Result<St
     let mut output = String::new();
     match report.status {
         ApplicationStatus::AppliedAndVerified => {
-            output.push_str("Patch applied and every resulting file was verified.\n");
+            output.push_str("Written file contents match the approval.\n");
         }
         ApplicationStatus::FailedBeforeModification => {
             output.push_str("Application failed before any patch target was modified.\n");
@@ -716,6 +802,8 @@ mod tests {
             "resume-test",
             &receipt,
             false,
+            |_| panic!("unexpected scope request"),
+            || Ok(()),
             |patch, validator, session| {
                 let hash = patch.patch_sha256().to_string();
                 let mut output = Vec::new();
@@ -744,6 +832,150 @@ mod tests {
     }
 
     #[test]
+    fn test_scope_requires_exact_consent_then_independent_patch_approval() {
+        let f = Fixture::new();
+        let receipt = f.prepared.receipt().unwrap();
+        let (ws, plan) = WorkspaceResult::resume(&f.prepared.path, &receipt).unwrap();
+        let mut proposal = f.proposal();
+        proposal.files[1].path = "src/cache_test.rs".into();
+        let target = ws.checkout_path.join("src/cache_test.rs");
+        for answer in [
+            "",
+            "yes\n",
+            "include src/different_test.rs\n",
+            "include src/cache_test.rs",
+            " include src/cache_test.rs\n",
+            "include src/cache_test.rs \r\n",
+        ] {
+            let result = review_contribution(
+                &ws,
+                &plan,
+                &f.context,
+                &proposal,
+                "scope",
+                &receipt,
+                false,
+                |_| Ok(answer.into()),
+                || Ok(()),
+                |_, _, _| panic!("scope refusal reached approval"),
+            );
+            assert!(result.unwrap_err().contains("Scope unchanged"));
+            assert!(!target.exists());
+        }
+        let include = |prompt: &str| {
+            assert!(prompt.contains("include src/cache_test.rs"));
+            Ok("include src/cache_test.rs\r\n".into())
+        };
+        let rejected = review_contribution(
+            &ws,
+            &plan,
+            &f.context,
+            &proposal,
+            "scope",
+            &receipt,
+            false,
+            include,
+            || Ok(()),
+            |_, _, _| Err(ApprovalError::Rejected),
+        );
+        assert!(rejected.is_err() && !target.exists());
+        let mut unsafe_path = proposal.clone();
+        unsafe_path.files[1].path = "../outside_test.rs".into();
+        assert!(
+            review_contribution(
+                &ws,
+                &plan,
+                &f.context,
+                &unsafe_path,
+                "scope",
+                &receipt,
+                false,
+                |_| panic!("unsafe scope"),
+                || Ok(()),
+                |_, _, _| panic!("approval")
+            )
+            .is_err()
+        );
+        review_contribution(
+            &ws,
+            &plan,
+            &f.context,
+            &proposal,
+            "scope",
+            &receipt,
+            false,
+            include,
+            || Ok(()),
+            |patch, validator, id| {
+                let hash = patch.patch_sha256().to_owned();
+                let preview = patch.summary().preview.clone();
+                let mut output = vec![];
+                let result = approve_with_io(
+                    patch,
+                    validator,
+                    id,
+                    true,
+                    true,
+                    Cursor::new(format!("approve {hash}\n")),
+                    &mut output,
+                );
+                let shown = String::from_utf8(output).unwrap();
+                assert!(
+                    shown.contains(&preview)
+                        && shown.contains(&hash)
+                        && preview.contains("+++ b/src/cache_test.rs")
+                );
+                result
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(target).unwrap(), "new file\n");
+        assert_eq!(crate::workspace::load_plan(&ws.plan_path).unwrap(), plan);
+    }
+
+    #[test]
+    fn expired_readiness_after_hash_confirmation_prevents_writes() {
+        let f = Fixture::new();
+        let receipt = f.prepared.receipt().unwrap();
+        let (ws, plan) = WorkspaceResult::resume(&f.prepared.path, &receipt).unwrap();
+        let expired = std::cell::Cell::new(false);
+        let result = review_contribution(
+            &ws,
+            &plan,
+            &f.context,
+            &f.proposal(),
+            "expiry",
+            &receipt,
+            false,
+            |_| panic!("unexpected scope request"),
+            || {
+                if expired.get() {
+                    Err("readiness expired".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |patch, validator, id| {
+                let answer = format!("approve {}\n", patch.patch_sha256());
+                let approved = approve_with_io(
+                    patch,
+                    validator,
+                    id,
+                    true,
+                    true,
+                    Cursor::new(answer),
+                    &mut Vec::new(),
+                )?;
+                expired.set(true);
+                Ok(approved)
+            },
+        );
+        assert!(expired.get());
+        assert!(!ws.checkout_path.join("src/new.rs").exists());
+        assert!(result.unwrap_err().contains("readiness expired"));
+    }
+
+    #[test]
     fn resumed_review_refuses_extra_paths_rejection_and_change_during_confirmation() {
         let f = Fixture::new();
         let receipt = f.prepared.receipt().unwrap();
@@ -759,6 +991,8 @@ mod tests {
                 "scope",
                 &receipt,
                 false,
+                |_| panic!("unexpected scope request"),
+                || Ok(()),
                 |_, _, _| panic!("approval reached")
             )
             .unwrap_err()
@@ -773,6 +1007,8 @@ mod tests {
                 "resume-test",
                 &receipt,
                 false,
+                |_| panic!("unexpected scope request"),
+                || Ok(()),
                 |patch, validator, session| {
                     let response = if answer == "valid" {
                         format!("approve {}\n", patch.patch_sha256())
@@ -898,6 +1134,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(apply_count.get(), 1);
+        let expected = vec![" M src/lib.rs".to_owned(), "?? src/new.rs".to_owned()];
+        let success = verify_git_outcome(&report, Ok(expected.clone())).unwrap();
+        assert!(success.contains("workspace identity") && success.contains("read back exactly"));
+        assert!(
+            verify_git_outcome(&report, Err("unavailable".into()))
+                .unwrap_err()
+                .contains("incomplete")
+        );
+        assert!(
+            verify_git_outcome(&report, Ok(vec![]))
+                .unwrap_err()
+                .contains("missing")
+        );
+        let mut mismatched = report.clone();
+        mismatched.operations[0].actual_sha256 = None;
+        assert!(verify_git_outcome(&mismatched, Ok(expected)).is_err());
         assert!(
             String::from_utf8(output)
                 .unwrap()

@@ -962,3 +962,85 @@ fn filename_path_and_ambiguous_declarations_are_investigation_only() {
     d.opportunities[0].issue.body = "`refresh_cache` fails".into();
     gate(&d, &open(), false);
 }
+
+#[test]
+fn brief_plan_uses_only_supported_issue_and_test_evidence() {
+    let d = readiness::credible_fixture();
+    let review = PlanReview::generate(&d, 1).unwrap();
+    let mut plan = review.plan().clone();
+    let summary = brief_plan(&plan).join(" ");
+    for expected in [
+        "Cache refresh returns stale entries",
+        "refresh_cache",
+        "src/cache.rs",
+        "not confirmed the cause",
+        "example",
+    ] {
+        assert!(summary.contains(expected), "{summary}");
+    }
+    let mut test = plan.change_justifications[0].clone();
+    test.path = Some("tests/cache.rs".into());
+    test.evidence.clear();
+    plan.change_justifications.push(test);
+    let summary = brief_plan(&plan).join(" ");
+    assert!(summary.contains("tests/cache.rs") && summary.contains("unknown"));
+    plan.change_justifications.clear();
+    let weak = brief_plan(&plan).join(" ");
+    assert!(weak.contains("failing example") && !weak.contains("src/cache.rs"));
+}
+
+#[test]
+fn freshness_is_shared_across_new_and_resumed_actions() {
+    use std::time::{Duration, Instant};
+    let old = Instant::now() - Duration::from_secs(301);
+    for (mut at, requests) in [
+        (Some(Instant::now()), 0),
+        (None, 1),
+        (Some(old), 1),
+        (Some(Instant::now() - Duration::from_secs(300)), 1),
+    ] {
+        let mut calls = 0;
+        for _ in 0..3 {
+            ensure_fresh(&mut at, || {
+                calls += 1;
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(calls, requests);
+        at = Some(old);
+        assert!(ensure_fresh(&mut at, || Err("offline".into())).is_err());
+        assert!(at.is_none());
+        ensure_fresh(&mut at, || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, requests + 1);
+    }
+}
+
+#[test]
+fn stale_or_missing_live_check_blocks_new_competition_and_partial_refresh() {
+    let d = readiness::credible_fixture();
+    let review = PlanReview::generate(&d, 1).unwrap();
+    for start in [
+        None,
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(301)),
+    ] {
+        let mut partial = open();
+        partial.gaps.insert("incomplete timeline");
+        for a in [partial, with_pull(&d, pull("open", "Fixes #1"))] {
+            let mut at = start;
+            let result = ensure_fresh(&mut at, || {
+                reassess(
+                    review.plan(),
+                    &d.github_repository.commit,
+                    false,
+                    fresh(readiness::credible_fixture(), a),
+                )
+            });
+            assert!(result.is_err() && at.is_none());
+        }
+    }
+}

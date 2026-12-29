@@ -20,7 +20,7 @@ Lexical matches stay hints. Direct references, imports and relationships can be 
 
 ### GitHub request budget
 
-Each guided investigation uses a fresh client. Successful JSON reads are reused by exact URL within that client, with a 64-entry, 56 MiB memory ceiling. The ceiling accommodates three initial JSON responses of up to 8 MiB and the 32 MiB activity budget. Reading a cached response still respects the caller's byte limit. Archive reuse is keyed by repository and commit. A resumed generation and a resumed approval each get fresh GitHub data. Neither reuses an earlier readiness decision.
+Each guided investigation uses a fresh client. Successful JSON reads are reused by exact URL within that client, with a 64-entry, 56 MiB memory ceiling. The ceiling accommodates three initial JSON responses of up to 8 MiB and the 32 MiB activity budget. Reading a cached response still respects the caller's byte limit. Archive reuse is keyed by repository and commit. New and resumed contributions share one five-minute freshness window measured from the start of a successful investigation using a monotonic clock. No freshness state is persisted. Generation, approval and the return from the approval prompt require a current assessment. Expiry triggers a new investigation with its own existing request limits. Failures do not renew the window.
 
 | Stage | REST requests |
 |---|---:|

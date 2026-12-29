@@ -63,7 +63,13 @@ fn escaped_character(character: char, layout: Layout, escape_rtl_scripts: bool) 
             Some(format!("\\u{{{:x}}}", character as u32))
         }
         character if character.is_control() => Some(format!("\\u{{{:x}}}", character as u32)),
-        character if escape_rtl_scripts && is_rtl_script(character) => {
+        // Patch review must expose invisible insertions, including combining marks.
+        character
+            if escape_rtl_scripts
+                && (is_rtl_script(character)
+                    || (!character.is_ascii()
+                        && character.escape_debug().next() == Some('\\'))) =>
+        {
             Some(format!("\\u{{{:x}}}", character as u32))
         }
         _ => None,

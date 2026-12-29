@@ -25,8 +25,11 @@ task. Propose a focused implementation only when repository evidence supports on
 that a heuristic is a confirmed defect. Do not request or imply approval, application, commands,
 tests, commits, pushes, or pull requests.
 
-Use only exact files in plan locations or change_justifications paths. These are leads, not
-permission to edit. Respect reporter constraints. If no recorded path fits, abstain.
+Restrict edits to exact paths in plan locations or change_justifications. Treat these as leads.
+Respect reporter constraints. If no recorded path fits, abstain.
+Only if needed for that change, you may also propose a new regression test source file
+in an existing tests/ or test/ directory or beside a planned file with a test name
+such as cache_test.rs. This requires separate contributor consent.
 When you have a concrete proposal, your final assistant response MUST be exactly one JSON object
 matching PatchProposal schema version 1, with no Markdown fences or surrounding prose:
 {"schema_version":1,"files":[{"path":"relative/path.rs","operation":{"operation":"replace","expected_original_sha256":"64 lowercase hex digits","edits":[{"old_text":"exact existing text","new_text":"replacement text"}]}}]}

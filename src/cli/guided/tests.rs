@@ -242,6 +242,7 @@ fn guided_plan_to_mock_proposal_rejection_resume_and_verified_local_edit() {
         plan,
         workspace,
         resumed: false,
+        checked_at: None,
     };
     let context = prepared.context();
     let generate = |provider| {
@@ -279,6 +280,8 @@ fn guided_plan_to_mock_proposal_rejection_resume_and_verified_local_edit() {
         "guided",
         &receipt,
         false,
+        |_| panic!("unexpected scope request"),
+        || Ok(()),
         |_, _, _| panic!("invalid patch reached approval"),
     )
     .unwrap_err();
@@ -291,6 +294,8 @@ fn guided_plan_to_mock_proposal_rejection_resume_and_verified_local_edit() {
         "guided",
         &receipt,
         false,
+        |_| panic!("unexpected scope request"),
+        || Ok(()),
         |_, _, _| Err(agent::patch_approval::ApprovalError::Rejected),
     )
     .unwrap_err();
@@ -306,6 +311,8 @@ fn guided_plan_to_mock_proposal_rejection_resume_and_verified_local_edit() {
         "guided",
         &receipt,
         false,
+        |_| panic!("unexpected scope request"),
+        || Ok(()),
         |patch, validator, id| {
             assert!(!target.exists());
             let answer = format!("approve {}\n", patch.patch_sha256());

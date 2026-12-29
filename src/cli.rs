@@ -416,6 +416,7 @@ mod evidence_reporting_tests {
                 } else {
                     Preparation::Only
                 },
+                std::time::Instant::now(),
             )
             .unwrap();
             assert!(result.is_none());
@@ -1223,6 +1224,7 @@ fn prepare_workspace(
 }
 
 struct PreparedContribution {
+    checked_at: Option<std::time::Instant>,
     resumed: bool,
     plan: planning::ContributionPlan,
     workspace: workspace::WorkspaceResult,
@@ -1237,13 +1239,20 @@ fn prepare_workspace_with_proposal(
     terminal::presentation::information(
         "Checking issue activity and looking for code connected to the report...",
     );
+    let checked_at = std::time::Instant::now();
     let (discovery, review, activity) = application::guided_issue(repository_input, issue_number)?;
     let decision = crate::intelligence::readiness::decide(&review, &discovery.issues[0], &activity);
     println!("{}", guided::summary(&review, &activity, &decision));
     if decision.stop.is_some() {
         return Err("Preparation stopped. No workspace was created or patch requested. Use Start to inspect the evidence.".into());
     }
-    prepare_discovered_workspace(discovery.github_repository, review, workspace_root, mode)
+    prepare_discovered_workspace(
+        discovery.github_repository,
+        review,
+        workspace_root,
+        mode,
+        checked_at,
+    )
 }
 
 fn prepare_discovered_workspace(
@@ -1251,6 +1260,7 @@ fn prepare_discovered_workspace(
     review: crate::intelligence::plan::PlanReview,
     workspace_root: Option<&Path>,
     mode: Preparation,
+    checked_at: std::time::Instant,
 ) -> Result<Option<PreparedContribution>, String> {
     let (plan, patch_input) = if mode == Preparation::Only {
         print_review_with_summary(&review, advisory::prepare(&review));
@@ -1263,6 +1273,7 @@ fn prepare_discovered_workspace(
         plan,
         workspace,
         resumed: false,
+        checked_at: Some(checked_at),
     }))
 }
 
@@ -1461,16 +1472,17 @@ fn provider_configuration() -> Result<agent::OpenAiCompatibleConfig, String> {
 }
 
 fn prompt_line(label: &str) -> Result<String, String> {
+    Ok(prompt_response(label)?.trim().to_owned())
+}
+
+fn prompt_response(label: &str) -> Result<String, String> {
     use std::io::Write;
     print!("{label} (blank cancels): ");
     std::io::stdout()
         .flush()
         .map_err(|_| "Cannot display prompt")?;
     let bytes = contribution_cli::read_bounded_line(&mut std::io::stdin().lock(), 8192)?;
-    Ok(String::from_utf8(bytes)
-        .map_err(|_| "Use UTF-8 text")?
-        .trim()
-        .to_owned())
+    String::from_utf8(bytes).map_err(|_| "Use UTF-8 text".into())
 }
 
 fn resume(path: &Path) -> Result<(), String> {
@@ -1479,7 +1491,7 @@ fn resume(path: &Path) -> Result<(), String> {
 
 fn resume_checked(
     path: &Path,
-    expected: Option<(&planning::ContributionPlan, &str)>,
+    expected: Option<(&planning::ContributionPlan, &str, std::time::Instant)>,
     detailed: bool,
 ) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
@@ -1496,7 +1508,7 @@ fn resume_checked(
     let (workspace, plan) = workspace::WorkspaceResult::resume(path, &receipt).map_err(|e| {
         format!("Could not verify this workspace. No patch was applied. Check the folder and your original receipt. Preserve any local work and prepare a fresh copy if needed. {e}")
     })?;
-    if expected.is_some_and(|(current, commit)| {
+    if expected.is_some_and(|(current, commit, _)| {
         !guided::same_scope(&plan, current) || workspace.commit != commit
     }) {
         return Err("The saved plan or revision differs from the one just checked. No patch was applied. Keep this workspace and choose a different HECATE_WORKSPACE_DIR for the current issue.".into());
@@ -1505,6 +1517,7 @@ fn resume_checked(
         workspace,
         plan,
         resumed: true,
+        checked_at: expected.map(|(_, _, at)| at),
     };
     let plan = &prepared.plan;
     let ws = &prepared.workspace;
@@ -1518,7 +1531,7 @@ fn resume_checked(
     safe_line!("Workspace: {}", ws.path.display());
     safe_line!("Branch: {} • Base: {}", ws.branch, ws.commit);
     safe_line!(
-        "Clean checkout. You can inspect it offline. HECATE will check GitHub again before generation or patch approval."
+        "Clean checkout. You can inspect it offline. Generation and patch approval require a current GitHub check."
     );
     if detailed {
         print_plan_overview(plan);
@@ -1527,10 +1540,20 @@ fn resume_checked(
         }
     }
     safe_line!("Full reviewed plan: {}", ws.plan_path.display());
-    safe_line!(
-        "Only recorded plan paths are eligible. Check reporter constraints before approving."
-    );
+    safe_line!("Check reporter constraints before approving.");
     proposal_menu(&prepared, &receipt, detailed)
+}
+
+fn show_scope(plan: &planning::ContributionPlan) {
+    terminal::presentation::information(
+        "The investigation identified these possible targets. Only recorded paths can be edited. Every change still needs validation and approval.",
+    );
+    for path in contribution_cli::plan_paths(plan) {
+        safe_line!("  - {path}");
+    }
+    terminal::presentation::information(
+        "A new test source file in an existing tests/ or test/ folder or beside a planned file needs separate permission for this proposal. Other unlisted paths are rejected.",
+    );
 }
 
 fn proposal_menu(
@@ -1540,6 +1563,9 @@ fn proposal_menu(
 ) -> Result<(), String> {
     let ws = &prepared.workspace;
     let can_propose = guided::has_path(&prepared.plan);
+    if can_propose {
+        show_scope(&prepared.plan);
+    }
     terminal::presentation::section_title("Choose how to propose changes");
     safe_line!(
         "Generate asks a model to suggest edits. You can also inspect files, supply a saved proposal or stop and resume later."
@@ -1696,6 +1722,7 @@ fn contribute(
         return Ok(());
     };
     let receipt = prepared.workspace.receipt()?;
+    show_scope(&prepared.plan);
     finish_contribution(&prepared, proposal, provider_config, &receipt, true)
 }
 
@@ -1756,13 +1783,20 @@ fn finish_contribution(
         })?;
     let context = prepared.context();
     let session_id = contribution_cli::new_cli_session_id()?;
+    let mut checked = prepared.checked_at;
+    let mut current = || {
+        guided::ensure_fresh(&mut checked, || {
+            guided::refresh(prepared, detailed)?;
+            // The network round trip may itself have outlasted the workspace checks.
+            prepared.workspace.check_clean(receipt)?;
+            prepared.workspace.check_plan(&prepared.plan)
+        })
+    };
     let proposal = if let Some(proposal) = proposal {
         proposal
     } else {
         let config = provider_config.ok_or_else(|| "A proposal source is required".to_string())?;
-        if prepared.resumed {
-            guided::refresh(prepared, detailed)?;
-        }
+        current()?;
         let provider = agent::OpenAiCompatibleProvider::new(config).map_err(|error| {
             format!(
                 "No patch was applied. Check docs/PROVIDERS.md and resume with your receipt. Could not initialize configured model provider: {}",
@@ -1804,12 +1838,9 @@ fn finish_contribution(
         &session_id,
         receipt,
         detailed,
-        |patch, validator, id| {
-            if prepared.resumed {
-                guided::refresh(prepared, detailed).map_err(agent::patch_approval::ApprovalError::Precondition)?;
-            }
-            agent::patch_approval::approve_interactively(patch, validator, id)
-        },
+        prompt_response,
+        current,
+        agent::patch_approval::approve_interactively,
     )
     .map_err(|error| {
         format!(
@@ -1817,9 +1848,6 @@ fn finish_contribution(
             prepared.workspace.path.display()
         )
     })?;
-    safe_line!(
-        "The approved files match the preview. Behavior remains unverified. Review the checkout, then reproduce the issue and run appropriate checks yourself in a trusted environment. Nothing was committed or published."
-    );
     print_validation(&prepared.plan);
     Ok(())
 }

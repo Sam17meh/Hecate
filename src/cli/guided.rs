@@ -23,6 +23,7 @@ pub(super) fn start(repository: &str, number: u64) -> Result<(), String> {
     information(&format!(
         "Checking issue #{number}, the code, pull requests, discussion and recent commits on GitHub..."
     ));
+    let checked_at = std::time::Instant::now();
     let (report, review, activity) = application::guided_issue(repository, number)
         .map_err(|e| format!("{e} Readiness is unknown. No workspace was created."))?;
     let Some((review, detailed)) =
@@ -55,7 +56,7 @@ pub(super) fn start(repository: &str, number: u64) -> Result<(), String> {
             1,
         )? == Some(0)
         {
-            return super::resume_checked(&path, Some((&plan, &repo.commit)), detailed);
+            return super::resume_checked(&path, Some((&plan, &repo.commit, checked_at)), detailed);
         }
         information("Stopped. No workspace was created or changed.");
         return Ok(());
@@ -70,6 +71,7 @@ pub(super) fn start(repository: &str, number: u64) -> Result<(), String> {
         workspace,
         plan,
         resumed: false,
+        checked_at: Some(checked_at),
     };
     let receipt = prepared.workspace.receipt().map_err(|e| {
         format!("Workspace created but the receipt is unavailable. No patch was applied. Preserve the folder. {e}")
@@ -92,8 +94,27 @@ pub(super) fn same_scope(
         && saved.change_justifications == current.change_justifications
 }
 
+// Only successful checks in this process count. Never trust a saved timestamp.
+pub(super) fn ensure_fresh(
+    checked: &mut Option<std::time::Instant>,
+    check: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(300);
+    if checked.is_some_and(|start| start.elapsed() < MAX_AGE) {
+        return Ok(());
+    }
+    *checked = None;
+    let start = std::time::Instant::now();
+    check()?;
+    if start.elapsed() >= MAX_AGE {
+        return Err("The GitHub check took too long to establish current readiness. Retry when access improves.".into());
+    }
+    *checked = Some(start);
+    Ok(())
+}
+
 pub(super) fn refresh(prepared: &PreparedContribution, detailed: bool) -> Result<(), String> {
-    information("Checking GitHub again for changes since preparation...");
+    information("Checking the current issue, revision and competing work on GitHub...");
     let plan = &prepared.plan;
     reassess(
         plan,
@@ -130,9 +151,7 @@ fn reassess(
     if report.github_repository.commit != commit || !same_scope(saved, review.plan()) {
         return Err("The project revision or issue scope changed. Keep this workspace and use Start with a different HECATE_WORKSPACE_DIR to review a fresh copy. No patch was applied.".into());
     }
-    information(
-        "The fresh check supports continuing with the saved scope. Review the changes before approving.",
-    );
+    information("The current issue and revision still support the saved scope.");
     Ok(())
 }
 
@@ -151,7 +170,9 @@ fn investigate_review(
     let allowed = decision.stop.is_none();
     if allowed {
         section_title("3. Review the plan");
-        brief_plan(review.plan());
+        for line in brief_plan(review.plan()) {
+            information(&line);
+        }
     }
     let options = if allowed {
         [
@@ -200,17 +221,66 @@ pub(super) fn has_path(plan: &planning::ContributionPlan) -> bool {
     !plan.locations.is_empty() || plan.change_justifications.iter().any(|c| c.path.is_some())
 }
 
-pub(super) fn brief_plan(plan: &planning::ContributionPlan) {
-    safe_line!(
-        "Check the full report for constraints. Reproduce the problem before proposing a small change."
-    );
-    safe_line!("Issue: {}", plan.issue_url);
-    if plan.comments > 0 {
-        safe_line!("Read the latest comments for changes to the request.");
+fn brief_plan(plan: &planning::ContributionPlan) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Reported problem: {}",
+        detail_field(&plan.issue_title)
+    )];
+    let path = match readiness::implementation_path(plan) {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            lines.push("No confirmed link between the reported behavior and a code declaration. Ask for a failing example and the function used.".into());
+            return lines;
+        }
+        Err(reason) => {
+            lines.push(reason.into());
+            return lines;
+        }
+    };
+    let row = plan
+        .change_justifications
+        .iter()
+        .find(|row| {
+            row.path.as_deref() == Some(path)
+                && readiness::relevance(plan, row) == Relevance::Implementation
+        })
+        .unwrap();
+    let name = row
+        .evidence
+        .iter()
+        .find_map(|e| match e {
+            planning::ChangeEvidence::IssueReference {
+                reference: planning::IssueReferenceKind::ExactIdentifier,
+                detail,
+            } => Some(detail_field(detail)),
+            _ => None,
+        })
+        .unwrap_or_else(|| "the reported identifier".into());
+    let location = row
+        .source_range
+        .as_ref()
+        .map(|r| r.start_line)
+        .or(row.line)
+        .map_or_else(
+            || detail_field(path),
+            |line| format!("{}:{line}", detail_field(path)),
+        );
+    lines.push(format!("Inspect {name} in {location}. The report names code declared here. Trace its behavior against the report. We have not confirmed the cause."));
+    if let Some(test) = plan
+        .change_justifications
+        .iter()
+        .filter_map(|r| r.path.as_deref())
+        .find(|p| crate::inspection::is_test_path(p))
+    {
+        lines.push(format!(
+            "Check {} for a related test. Coverage of this case is unknown.",
+            detail_field(test)
+        ));
+    } else {
+        lines.push("No related test file was identified. Look for a test that exercises the reported behavior.".into());
     }
-    safe_line!(
-        "Compare the same example before and after the edit. HECATE checks files, but cannot verify behavior."
-    );
+    lines.push(format!("Check the full report{} for a reproducible example. If it is missing, ask the reporter. Compare the same case before and after any change. {}",if plan.comments>0{" and comments"}else{""},detail_field(&plan.issue_url)));
+    lines
 }
 
 pub(super) fn summary(review: &PlanReview, activity: &Activity, d: &Decision<'_>) -> String {
