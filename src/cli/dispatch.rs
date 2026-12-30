@@ -81,6 +81,12 @@ impl CommandExecutor for CliExecutor {
         if Path::new(&repository).is_dir() {
             crate::application::analyze_local_repository(Path::new(&repository))
                 .map(|analysis| super::print_analysis(&analysis, None))
+        } else if !repository.contains(['/', '\\', '@', ':', '?', '#']) && repository.len() <= 255 {
+            // A bare directory name cannot be a repository URL or owner/repo.
+            Err(format!(
+                "No local directory named `{}`. Check the path or use owner/repo.",
+                crate::terminal::escape::single_line(&repository)
+            ))
         } else {
             crate::application::inspect_github_repository(&repository)
                 .map(|(github, analysis)| super::print_analysis(&analysis, Some(&github)))

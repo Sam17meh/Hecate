@@ -179,18 +179,23 @@ pub(crate) type GuidedIssue = (
     crate::github::activity::Activity,
 );
 
-pub(crate) fn guided_issue(input: &str, number: u64) -> Result<GuidedIssue, String> {
+pub(crate) fn guided_issue(
+    input: &str,
+    number: u64,
+    expected_id: Option<u64>,
+) -> Result<GuidedIssue, String> {
     let client = GitHubClient::new()?;
-    guided_issue_with(&client, input, number)
+    guided_issue_with(&client, input, number, expected_id)
 }
 
 pub(crate) fn guided_issue_with(
     client: &GitHubClient,
     input: &str,
     number: u64,
+    expected_id: Option<u64>,
 ) -> Result<GuidedIssue, String> {
     let repo = client
-        .repository(input)
+        .repository_with_id(input, expected_id)
         .map_err(|e| format!("Could not verify the repository and revision. {e}"))?;
     let (issue, mut activity) = client
         .activity_issue(&repo, number)
@@ -240,6 +245,11 @@ pub(crate) fn review_activity(
     let Ok(client) = GitHubClient::new() else {
         return crate::github::activity::Activity::unavailable();
     };
+    if let Err(error) = client.check_public(repo) {
+        let mut activity = crate::github::activity::Activity::unavailable();
+        activity.recovery = Some(error.to_string());
+        return activity;
+    }
     let (current, mut activity) = match client.activity_issue(repo, issue.number) {
         Ok(pair) => pair,
         Err(error) => {

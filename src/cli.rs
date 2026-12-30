@@ -870,6 +870,7 @@ mod evidence_reporting_tests {
         );
         let coverage = build_evidence_coverage(&index);
         let repo = crate::github::GitHubRepository {
+            id: None,
             owner: "owner".into(),
             name: "repo".into(),
             default_branch: "main".into(),
@@ -922,6 +923,7 @@ mod evidence_reporting_tests {
         };
 
         let repo = crate::github::GitHubRepository {
+            id: None,
             owner: "owner".into(),
             name: "repo".into(),
             default_branch: "main".into(),
@@ -1015,6 +1017,7 @@ mod evidence_reporting_tests {
             (1..=10).collect::<Vec<_>>()
         );
         let repo = crate::github::GitHubRepository {
+            id: None,
             owner: "o".into(),
             name: "r".into(),
             default_branch: "main".into(),
@@ -1248,6 +1251,7 @@ fn prepare_workspace(
 }
 
 struct PreparedContribution {
+    repository_id: Option<u64>,
     receipt: String,
     checked_at: Option<std::time::Instant>,
     resumed: bool,
@@ -1265,7 +1269,8 @@ fn prepare_workspace_with_proposal(
         "Checking issue activity and looking for code connected to the report...",
     );
     let checked_at = std::time::Instant::now();
-    let (discovery, review, activity) = application::guided_issue(repository_input, issue_number)?;
+    let (discovery, review, activity) =
+        application::guided_issue(repository_input, issue_number, None)?;
     let decision = crate::intelligence::readiness::decide(&review, &discovery.issues[0], &activity);
     println!("{}", guided::summary(&review, &activity, &decision));
     if decision.stop.is_some() {
@@ -1295,6 +1300,7 @@ fn prepare_discovered_workspace(
     };
     let result = prepare_reviewed_workspace(&repository, &plan, patch_input, workspace_root, mode)?;
     Ok(result.map(|(workspace, receipt)| PreparedContribution {
+        repository_id: repository.id,
         receipt,
         plan,
         workspace,
@@ -1529,7 +1535,11 @@ fn resume(path: &Path, root: Option<&Path>) -> Result<(), String> {
 fn resume_checked(
     path: &Path,
     root: &Path,
-    expected: Option<(&planning::ContributionPlan, &str, std::time::Instant)>,
+    expected: Option<(
+        &planning::ContributionPlan,
+        &github::GitHubRepository,
+        std::time::Instant,
+    )>,
     detailed: bool,
 ) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
@@ -1543,11 +1553,12 @@ fn resume_checked(
         terminal::presentation::information("Resume cancelled. No patch was applied.");
         return Ok(());
     };
-    if expected.is_some_and(|(current, commit, _)| {
-        !guided::same_scope(&prepared.plan, current) || prepared.workspace.commit != commit
+    if expected.is_some_and(|(current, repo, _)| {
+        !guided::same_scope(&prepared.plan, current) || prepared.workspace.commit != repo.commit
     }) {
         return Err("The saved plan or revision differs from the one just checked. No patch was applied. Keep this workspace and choose a different HECATE_WORKSPACE_DIR for the current issue.".into());
     }
+    prepared.repository_id = expected.and_then(|(_, repo, _)| repo.id);
     prepared.checked_at = expected.map(|(_, _, at)| at);
     let plan = &prepared.plan;
     let ws = &prepared.workspace;

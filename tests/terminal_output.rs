@@ -30,6 +30,24 @@ fn cli_errors_render_terminal_controls_as_visible_text() {
 }
 
 #[test]
+fn inspection_never_echoes_url_credentials_or_queries() {
+    let output = Command::new(env!("CARGO_BIN_EXE_hecate"))
+        .args([
+            "inspect",
+            "https://user:synthetic-password@github.com/org/repo?synthetic-query",
+        ])
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid repository target"));
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains("synthetic-"));
+    }
+}
+
+#[test]
 fn inspection_reports_detection_and_analysis_capabilities_separately() {
     let root = temp_root("capability-matrix");
     fs::create_dir_all(&root).unwrap();

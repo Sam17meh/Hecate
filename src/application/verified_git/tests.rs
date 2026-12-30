@@ -369,6 +369,7 @@ impl Fixture {
             bare,
             git,
             repo: GitHubRepository {
+                id: None,
                 owner: "owner".into(),
                 name: "repo".into(),
                 url: "https://github.com/owner/repo".into(),

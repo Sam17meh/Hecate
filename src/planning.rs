@@ -3104,6 +3104,7 @@ mod tests {
             updated_at: "today".into(),
         };
         let repository = GitHubRepository {
+            id: None,
             owner: "acme".into(),
             name: "project".into(),
             default_branch: "main".into(),

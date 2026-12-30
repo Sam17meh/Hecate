@@ -1,0 +1,582 @@
+use super::*;
+use serde_json::{Value, json};
+use std::io::{ErrorKind, Write};
+use std::net::TcpListener;
+use std::sync::mpsc;
+use std::time::Instant;
+use tests::{fixture_archive, public_repo, serve};
+
+type Reply = (u16, String, Vec<u8>);
+
+fn json_reply(body: Value) -> Reply {
+    (200, String::new(), body.to_string().into_bytes())
+}
+
+fn server(rows: Vec<Reply>) -> (String, mpsc::Receiver<(String, Option<String>)>) {
+    let (tx, rx) = mpsc::channel();
+    let base = serve(rows, move |request| {
+        let auth = request
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value.trim().to_owned());
+        tx.send((request.split_whitespace().nth(1).unwrap().to_owned(), auth))
+            .unwrap();
+    });
+    (base, rx)
+}
+
+fn authenticated(base: String) -> GitHubClient {
+    GitHubClient::build(
+        base,
+        PathBuf::new(),
+        Authentication::resolve(Some("synthetic-credential".into()), Some("other".into())).unwrap(),
+    )
+    .unwrap()
+}
+
+const CHILD: &str = "hecate-auth-child";
+#[test]
+fn mock_is_anonymous_despite_inherited_credentials() {
+    if std::env::args_os().any(|arg| arg == CHILD) {
+        if std::env::var_os("GITHUB_TOKEN").as_deref() != Some(std::ffi::OsStr::new("fake-primary"))
+            || std::env::var_os("GH_TOKEN").as_deref()
+                != Some(std::ffi::OsStr::new("fake-secondary"))
+        {
+            panic!("invalid synthetic authentication context");
+        }
+        let auth = Authentication::environment().unwrap();
+        assert!(matches!(&auth, Authentication::Bearer(h) if h == "Bearer fake-primary"));
+        let (base, rx) = server(vec![
+            json_reply(json!(1)),
+            json_reply(json!(2)),
+            json_reply(json!(3)),
+            json_reply(json!(4)),
+            json_reply(json!(5)),
+        ]);
+        let mock = GitHubClient::with_config(base.clone(), PathBuf::new()).unwrap();
+        mock.json::<u64>(&base).unwrap();
+        assert!(rx.recv().unwrap().1.is_none());
+        let client = GitHubClient::build(base.clone(), PathBuf::new(), auth).unwrap();
+        for path in ["one", "two"] {
+            client.json::<u64>(&format!("{base}/{path}")).unwrap();
+            assert!(rx.recv().unwrap().1.as_deref() == Some("Bearer fake-primary"));
+        }
+        let explicit = authenticated(base.clone());
+        for path in ["three", "four"] {
+            explicit.json::<u64>(&format!("{base}/{path}")).unwrap();
+            assert_eq!(
+                rx.recv().unwrap().1.as_deref(),
+                Some("Bearer synthetic-credential")
+            );
+        }
+        println!("anonymous and authenticated calls checked");
+        return;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            CHILD,
+            "--nocapture",
+        ])
+        .env("GITHUB_TOKEN", "fake-primary")
+        .env("GH_TOKEN", "fake-secondary")
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stdout)
+            .contains("anonymous and authenticated calls checked")
+    );
+}
+
+#[test]
+fn independently_invoked_auth_child_rejects_missing_or_unexpected_credentials() {
+    for (primary, secondary) in [
+        (None, None),
+        (Some("fake-primary"), None),
+        (None, Some("fake-secondary")),
+        (Some("unexpected-primary"), Some("fake-secondary")),
+        (Some("fake-primary"), Some("unexpected-secondary")),
+    ] {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "github::transport_tests::mock_is_anonymous_despite_inherited_credentials",
+            "--skip",
+            CHILD,
+            "--nocapture",
+        ]);
+        for (key, value) in [("GITHUB_TOKEN", primary), ("GH_TOKEN", secondary)] {
+            command.env_remove(key);
+            if let Some(value) = value {
+                command.env(key, value);
+            }
+        }
+        let result = command.output().unwrap();
+        assert!(!result.status.success());
+        let output = String::from_utf8_lossy(&result.stdout).to_string()
+            + &String::from_utf8_lossy(&result.stderr);
+        assert!(output.contains("invalid synthetic authentication context"));
+        for secret in [primary, secondary].into_iter().flatten() {
+            assert!(!output.contains(secret));
+        }
+    }
+}
+
+#[test]
+fn status_and_decode_errors_are_typed_and_secret_free() {
+    use Error::*;
+    for (code, expected) in [
+        (401, AuthenticationRejected),
+        (403, PermissionDenied),
+        (404, NotFound),
+        (500, Http(500)),
+        (200, InvalidResponse),
+        (206, Incomplete),
+    ] {
+        let (base, rx) = server(vec![(
+            code,
+            String::new(),
+            br#"{"message":"synthetic-credential"}"#.to_vec(),
+        )]);
+        let client = authenticated(base.clone());
+        let error = client.json::<u64>(&base).unwrap_err();
+        assert_eq!(error, expected);
+        assert!(!format!("{client:?} {error:?} {error}").contains("synthetic-credential"));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [("/".to_string(), Some("Bearer synthetic-credential".into()))]
+        );
+    }
+    assert!(matches!(
+        Authentication::resolve(Some("fake\nheader".into()), Some("other".into())),
+        Err(InvalidCredential)
+    ));
+}
+
+#[test]
+fn malformed_targets_never_echo_input_or_reach_http() {
+    for input in [
+        "https://user:secret@github.com/o/r",
+        "https://@github.com/o/r",
+        "https://github.com:8443/o/r",
+        "https://github.com/o/r?secret",
+        "https://github.com/o/r#secret",
+        "https://github.com/o/../r/x",
+        "https://github.com/o/%2e%2e/r",
+        "https://github.com//o/r",
+        "o/r/extra",
+        "./r",
+        "o/...",
+        "o/.git",
+        "o/..git",
+        "o/r\\s",
+        "o//r",
+        "http://github.com/o/r",
+    ] {
+        assert_eq!(
+            GitHubClient::parse_target(input),
+            Err(Error::InvalidRepository)
+        );
+        assert!(
+            !GitHubClient::parse_repository(input)
+                .unwrap_err()
+                .contains("secret")
+        );
+    }
+    for input in [
+        "o/r",
+        "o/r.git",
+        "https://github.com/o/r/",
+        "https://GITHUB.com:443/o/r.git/",
+    ] {
+        assert_eq!(
+            GitHubClient::parse_target(input).unwrap(),
+            ("o".into(), "r".into())
+        );
+    }
+    assert!(GitHubClient::parse_target("org-name/.github").is_ok());
+}
+
+#[test]
+fn visibility_precedes_commit_archive_and_cached_source() {
+    let cache = crate::workspace::tests::test_root();
+    let revision = "a".repeat(40);
+    let repo = GitHubRepository {
+        id: None,
+        owner: "owner".into(),
+        name: "repo".into(),
+        url: "https://github.com/owner/repo".into(),
+        default_branch: "main".into(),
+        commit: revision.clone(),
+    };
+    let published = cache.join("repositories/owner-repo").join(revision);
+    let source = published.join("repo/src");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("file"), b"preserve").unwrap();
+    fs::write(published.join(".hecate-checkout"), &repo.commit).unwrap();
+    assert!(complete(&published, &repo.commit));
+    for (private, visibility) in [
+        (Some(true), Some("private")),
+        (Some(true), Some("public")),
+        (Some(false), Some("private")),
+        (Some(false), Some("internal")),
+        (None, Some("public")),
+        (Some(false), None),
+        (None, None),
+    ] {
+        let mut body = public_repo("owner", "repo");
+        body.as_object_mut().unwrap().remove("private");
+        body.as_object_mut().unwrap().remove("visibility");
+        if let Some(p) = private {
+            body["private"] = json!(p);
+        }
+        if let Some(v) = visibility {
+            body["visibility"] = json!(v);
+        }
+        let (base, rx) = server(vec![json_reply(body)]);
+        let mut client = authenticated(base);
+        client.cache_dir = cache.clone();
+        assert_eq!(
+            client.repository("owner/repo"),
+            Err(Error::UnsupportedVisibility)
+        );
+        assert_eq!(
+            client.source_checkout(&repo).unwrap_err(),
+            Error::UnsupportedVisibility.to_string()
+        );
+        let mut uncached = repo.clone();
+        uncached.commit = "b".repeat(40);
+        assert_eq!(
+            client.source_checkout(&uncached).unwrap_err(),
+            Error::UnsupportedVisibility.to_string()
+        );
+        assert_eq!(rx.try_iter().count(), 1);
+        assert_eq!(fs::read(source.join("file")).unwrap(), b"preserve");
+    }
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn canonical_identity_and_branch_encoding_are_checked() {
+    let mut minimal = public_repo("owner", "repo");
+    for optional in ["id", "full_name"] {
+        minimal.as_object_mut().unwrap().remove(optional);
+    }
+    let (base, _rx) = server(vec![
+        json_reply(minimal),
+        json_reply(json!({"sha":"a".repeat(40)})),
+    ]);
+    GitHubClient::with_config(base, PathBuf::new())
+        .unwrap()
+        .repository("owner/repo")
+        .unwrap();
+    for (key, value) in [
+        ("name", json!("other")),
+        ("owner", json!({"login":"other"})),
+        ("full_name", json!("other/repo")),
+        ("html_url", json!("https://example.org/owner/repo")),
+        ("id", json!(0)),
+    ] {
+        let mut metadata = public_repo("owner", "repo");
+        metadata[key] = value;
+        let (base, rx) = server(vec![json_reply(metadata)]);
+        let client = GitHubClient::with_config(base, PathBuf::new()).unwrap();
+        assert_eq!(
+            client.repository("owner/repo"),
+            Err(Error::IdentityMismatch)
+        );
+        assert_eq!(rx.try_iter().count(), 1);
+    }
+    let mut body = public_repo("Owner", "Repo");
+    body["default_branch"] = json!("dev/next#test");
+    let mut changed = body.clone();
+    changed["id"] = json!(99);
+    let (base, rx) = server(vec![
+        json_reply(body),
+        json_reply(json!({"sha":"b".repeat(40)})),
+        json_reply(changed),
+    ]);
+    let client = GitHubClient::with_config(base, PathBuf::new()).unwrap();
+    let repo = client.repository("owner/repo").unwrap();
+    assert_eq!(repo.name, "Repo");
+    assert_eq!(rx.recv().unwrap().0, "/repos/owner/repo");
+    assert_eq!(
+        rx.recv().unwrap().0,
+        "/repos/owner/repo/commits/dev%2Fnext%23test"
+    );
+    client.responses.borrow_mut().clear();
+    assert_eq!(client.check_public(&repo), Err(Error::IdentityMismatch));
+}
+
+fn redirect(target: &str) -> Reply {
+    (302, format!("Location: {target}\r\n"), Vec::new())
+}
+
+#[test]
+fn fresh_clients_enforce_original_identity_but_do_not_invent_legacy_ids() {
+    let (base, _rx) = server(vec![
+        json_reply(public_repo("owner", "repo")),
+        json_reply(json!({"sha":"a".repeat(40)})),
+    ]);
+    let original = authenticated(base).repository("owner/repo").unwrap();
+    assert_eq!(original.id, Some(42));
+    for id in [json!(99), Value::Null] {
+        let mut replacement = public_repo("owner", "repo");
+        replacement["id"] = id;
+        let (base, requests) = server(vec![json_reply(replacement)]);
+        let fresh = authenticated(base);
+        assert_eq!(fresh.check_public(&original), Err(Error::IdentityMismatch));
+        let err = crate::application::guided_issue_with(&fresh, &original.url, 1, original.id)
+            .err()
+            .unwrap();
+        assert!(err.contains(&Error::IdentityMismatch.to_string()));
+        let mut legacy = original.clone();
+        legacy.id = None;
+        fresh.check_public(&legacy).unwrap();
+        assert_eq!(legacy.id, None);
+        assert_eq!(requests.try_iter().count(), 1);
+    }
+}
+
+#[test]
+fn mock_headers_require_the_complete_bounded_terminator() {
+    let bytes = b"GET / HTTP/1.1\r\nAuthorization: Bearer fixture\r\n\r\n";
+    let mut fragments = bytes.chunks(1);
+    let header = tests::capture_headers(|buf, _| fragments.next().unwrap().read(buf)).unwrap();
+    assert_eq!(header.as_bytes(), bytes);
+    let mut partial = &bytes[..bytes.len() - 1];
+    assert_eq!(
+        tests::capture_headers(|buf, _| partial.read(buf))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        tests::capture_headers(|buf, _| {
+            buf.fill(b'x');
+            Ok(buf.len())
+        })
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidData
+    );
+}
+
+fn local_response(
+    reply: impl FnOnce(std::net::TcpStream) + Send + 'static,
+) -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let mut stream = tests::accept_mock(&listener);
+        tests::request_headers(&mut stream);
+        reply(stream);
+    });
+    (base, handle)
+}
+
+#[test]
+fn waiting_for_headers_uses_the_request_deadline() {
+    let (release, wait) = mpsc::channel();
+    let (base, handle) = local_response(move |_socket| {
+        let _ = wait.recv_timeout(Duration::from_secs(2));
+    });
+    let result = authenticated(base.clone()).send_until(
+        &base,
+        false,
+        Instant::now() + Duration::from_millis(400),
+    );
+    let _ = release.send(());
+    handle.join().unwrap();
+    assert_eq!(result.unwrap_err(), Error::Timeout);
+}
+
+#[test]
+fn ongoing_body_progress_cannot_extend_json_or_archive_deadlines() {
+    for (archive, redirected) in [(false, false), (true, false), (true, true)] {
+        let data = if archive {
+            fixture_archive()
+        } else {
+            vec![b' '; 100]
+        };
+        let (stop, wait) = mpsc::channel();
+        let (body, handle) = local_response(move |mut stream| {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                data.len()
+            )
+            .unwrap();
+            for byte in data.into_iter().take(80) {
+                if stream.write_all(&[byte]).is_err()
+                    || wait.recv_timeout(Duration::from_millis(20)).is_ok()
+                {
+                    break;
+                }
+            }
+        });
+        let (base, _rx) = if redirected {
+            let (api, rx) = server(vec![redirect(&body)]);
+            (api, Some(rx))
+        } else {
+            (body.clone(), None)
+        };
+        let mut client = authenticated(base.clone());
+        client.archive_origin = body;
+        let response = client
+            .send_until(&base, archive, Instant::now() + Duration::from_millis(400))
+            .unwrap();
+        let result = read_response_limited(response, MAX_GITHUB_JSON_RESPONSE_BYTES);
+        let _ = stop.send(());
+        handle.join().unwrap();
+        assert_eq!(result, Err(Error::Timeout));
+    }
+}
+
+#[test]
+fn expired_redirect_deadline_never_opens_the_download_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let target = format!("http://{}", listener.local_addr().unwrap());
+    let mut client = authenticated(target.clone());
+    client.archive_origin = target.clone();
+    assert_eq!(
+        client
+            .download(target.parse().unwrap(), Instant::now())
+            .unwrap_err(),
+        Error::Timeout
+    );
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn premature_eof_and_non_timeout_io_errors_are_incomplete() {
+    let (base, handle) = local_response(|mut stream| {
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n12")
+            .unwrap();
+    });
+    assert_eq!(
+        authenticated(base.clone()).json::<Value>(&base),
+        Err(Error::Incomplete)
+    );
+    handle.join().unwrap();
+    assert_eq!(
+        body_error(ErrorKind::ConnectionReset.into()),
+        Error::Incomplete
+    );
+    assert_eq!(body_error(ErrorKind::TimedOut.into()), Error::Timeout);
+}
+
+#[test]
+fn wrapped_reqwest_timeout_remains_a_timeout() {
+    let (release, wait) = mpsc::channel();
+    let (base, handle) = local_response(move |_socket| {
+        let _ = wait.recv_timeout(Duration::from_secs(2));
+    });
+    let err = authenticated(base.clone())
+        .http
+        .get(base)
+        .timeout(Duration::from_millis(400))
+        .send()
+        .unwrap_err();
+    let _ = release.send(());
+    handle.join().unwrap();
+    assert!(err.is_timeout());
+    assert_eq!(body_error(std::io::Error::other(err)), Error::Timeout);
+}
+
+#[test]
+fn archive_hop_uses_a_new_anonymous_request_and_rejects_another_redirect() {
+    let (download, requests) = server(vec![
+        (200, String::new(), fixture_archive()),
+        redirect("https://example.org/"),
+    ]);
+    let (base, api) = server(vec![
+        json_reply(public_repo("owner", "repo")),
+        json_reply(json!({"sha":"a".repeat(40)})),
+        redirect(&download),
+        redirect(&download),
+    ]);
+    let mut client = authenticated(base.clone());
+    client.archive_origin = download;
+    client.cache_dir = crate::workspace::tests::test_root();
+    let repo = client.repository("owner/repo").unwrap();
+    let checkout = client.source_checkout(&repo).unwrap();
+    assert!(checkout.join("src/main.rs").is_file());
+    assert_eq!(
+        client.send(&base, true).unwrap_err(),
+        Error::UnexpectedRedirect
+    );
+    assert_eq!(
+        requests.try_iter().map(|(_, a)| a).collect::<Vec<_>>(),
+        [None, None]
+    );
+    let headers: Vec<_> = api.try_iter().collect();
+    assert_eq!(headers.len(), 4);
+    assert!(
+        headers
+            .iter()
+            .all(|(_, a)| a.as_deref() == Some("Bearer synthetic-credential"))
+    );
+    fs::remove_dir_all(client.cache_dir).unwrap();
+}
+
+#[test]
+fn api_and_archive_destinations_are_separate_and_fail_closed() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let other = format!("http://{}", listener.local_addr().unwrap());
+    for (archive, target) in [
+        (false, "https://codeload.github.com/o/r/tar.gz/main"),
+        (true, "http://codeload.github.com/o/r"),
+        (true, "https://codeload.github.com.evil.invalid/o/r"),
+        (true, "https://user@codeload.github.com/o/r"),
+        (true, "https://codeload.github.com:9443/o/r"),
+        (true, other.as_str()),
+    ] {
+        let (base, api) = server(vec![redirect(target)]);
+        let client = authenticated(base.clone());
+        assert_eq!(
+            client.send(&base, archive).unwrap_err(),
+            Error::UnexpectedRedirect
+        );
+        assert_eq!(api.try_iter().count(), 1);
+        assert_eq!(
+            client.request(&other).unwrap_err(),
+            Error::UnexpectedRedirect
+        );
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn authentication_and_quota_failures_have_distinct_types() {
+    for (status, headers, expected) in [
+        (
+            403,
+            "X-RateLimit-Remaining: 0\r\n",
+            Error::PrimaryLimit {
+                search: false,
+                seconds: Some(60),
+            },
+        ),
+        (429, "Retry-After: 15\r\n", Error::SecondaryLimit(15)),
+        (
+            401,
+            "X-RateLimit-Remaining: 0\r\n",
+            Error::AuthenticationRejected,
+        ),
+    ] {
+        let (base, rx) = server(vec![(status, headers.into(), vec![])]);
+        let client = authenticated(base.clone());
+        assert_eq!(client.json::<Value>(&base), Err(expected));
+        assert_eq!(rx.try_iter().count(), 1);
+    }
+}

@@ -1,4 +1,5 @@
 //! Only quota information spans investigations. Response data belongs to one client.
+use super::Error;
 use reqwest::header::HeaderMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,23 +36,16 @@ impl Limits {
         b
     }
 
-    pub(super) fn check(&mut self, search: bool, needed: u64, now: u64) -> Result<(), String> {
+    pub(super) fn check(&mut self, search: bool, needed: u64, now: u64) -> Result<(), Error> {
         if self.secondary_until > now {
-            return Err(format!(
-                "GitHub's secondary rate limit paused requests. Retry in {} seconds.",
-                self.secondary_until - now
-            ));
+            return Err(Error::SecondaryLimit(self.secondary_until - now));
         }
         let b = self.budget(search, now);
         if b.remaining.is_some_and(|n| n < needed) {
-            let resource = if search { "search" } else { "core" };
-            let retry = b.reset.map_or_else(
-                || "Retry after the quota resets.".to_string(),
-                |end| format!("Retry in {} seconds.", end - now),
-            );
-            return Err(format!(
-                "GitHub's {resource} rate limit leaves too few requests for this check. {retry}"
-            ));
+            return Err(Error::PrimaryLimit {
+                search,
+                seconds: b.reset.map(|end| end - now),
+            });
         }
         Ok(())
     }
@@ -63,7 +57,7 @@ impl Limits {
         h: &HeaderMap,
         message: &str,
         now: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         let header = |name: &str| h.get(name).and_then(|v| v.to_str().ok());
         let number = |name: &str| header(name).and_then(|v| v.parse::<u64>().ok());
         let search = match header("x-ratelimit-resource") {

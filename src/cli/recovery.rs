@@ -49,6 +49,7 @@ pub(super) fn recover(
     let verify = |receipt: String| {
         workspace::WorkspaceResult::resume(path, &receipt).map(|(workspace, plan)| {
             super::PreparedContribution {
+                repository_id: None,
                 workspace,
                 plan,
                 receipt,

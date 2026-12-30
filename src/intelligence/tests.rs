@@ -7,6 +7,7 @@ use std::path::Path;
 
 pub(super) fn repository() -> GitHubRepository {
     GitHubRepository {
+        id: None,
         owner: "example".into(),
         name: "project".into(),
         default_branch: "main".into(),

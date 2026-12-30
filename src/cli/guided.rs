@@ -24,7 +24,7 @@ pub(super) fn start(repository: &str, number: u64) -> Result<(), String> {
         "Checking issue #{number}, the code, pull requests, discussion and recent commits on GitHub..."
     ));
     let checked_at = std::time::Instant::now();
-    let (report, review, activity) = application::guided_issue(repository, number)
+    let (report, review, activity) = application::guided_issue(repository, number, None)
         .map_err(|e| format!("{e} Readiness is unknown. No workspace was created."))?;
     let Some((review, detailed)) =
         investigate_review(&report, review, &activity, terminal::menu::choose)?
@@ -56,12 +56,7 @@ pub(super) fn start(repository: &str, number: u64) -> Result<(), String> {
             1,
         )? == Some(0)
         {
-            return super::resume_checked(
-                &path,
-                &root,
-                Some((&plan, &repo.commit, checked_at)),
-                detailed,
-            );
+            return super::resume_checked(&path, &root, Some((&plan, repo, checked_at)), detailed);
         }
         information("Stopped. No workspace was created or changed.");
         return Ok(());
@@ -72,6 +67,7 @@ pub(super) fn start(repository: &str, number: u64) -> Result<(), String> {
         return Ok(());
     };
     let prepared = PreparedContribution {
+        repository_id: repo.id,
         receipt,
         workspace,
         plan,
@@ -122,7 +118,11 @@ pub(super) fn refresh(prepared: &PreparedContribution, detailed: bool) -> Result
         plan,
         &prepared.workspace.commit,
         detailed,
-        application::guided_issue(&plan.repository_url, plan.issue_number),
+        application::guided_issue(
+            &plan.repository_url,
+            plan.issue_number,
+            prepared.repository_id,
+        ),
     )
 }
 

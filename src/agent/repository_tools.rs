@@ -1480,6 +1480,7 @@ mod tests {
                 .trim()
                 .to_owned();
             let repository = crate::github::GitHubRepository {
+                id: None,
                 owner: "example".into(),
                 name: "repo".into(),
                 default_branch: "main".into(),

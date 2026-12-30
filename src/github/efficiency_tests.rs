@@ -23,10 +23,8 @@ fn representative_investigation_deduplicates_and_refreshes_on_resume() {
     let timeline = json!([{"event":"cross-referenced","source":{"issue":pr}},
         {"event":"commented","html_url":"https://github.com/example/project/issues/1#issuecomment-6","body":"Please review","updated_at":"2026-01-02","author_association":"MEMBER"}]);
     let mut rows = vec![
-        ok(
-            json!({"name":"project","html_url":"https://github.com/example/project","default_branch":"main"}),
-        ),
-        ok(json!({"sha":"abc"})),
+        ok(tests::public_repo("example", "project")),
+        ok(json!({"sha":"a".repeat(40)})),
         ok(issue.clone()),
         (200, String::new(), tests::fixture_archive()),
         ok(timeline),
@@ -39,6 +37,7 @@ fn representative_investigation_deduplicates_and_refreshes_on_resume() {
     ];
     let mut closed = issue;
     closed["state"] = json!("closed");
+    rows.push(ok(tests::public_repo("example", "project")));
     rows.push(ok(closed));
     let (mut client, rx) = counting_server(rows);
     let cache = std::env::temp_dir().join(format!(
@@ -49,7 +48,7 @@ fn representative_investigation_deduplicates_and_refreshes_on_resume() {
     fs::create_dir(&cache).unwrap();
     client.cache_dir = cache.clone();
     let (report, review, activity) =
-        crate::application::guided_issue_with(&client, "example/project", 1).unwrap();
+        crate::application::guided_issue_with(&client, "example/project", 1, None).unwrap();
     let repo = &report.github_repository;
     assert!(activity.gaps.is_empty(), "{:?}", activity.gaps);
     assert_eq!(activity.comments.len(), 1);
@@ -87,7 +86,7 @@ fn representative_investigation_deduplicates_and_refreshes_on_resume() {
     );
     assert_eq!(
         rx.try_iter().collect::<Vec<_>>(),
-        ["/repos/example/project/issues/1"]
+        ["/repos/example/project", "/repos/example/project/issues/1"]
     );
     fs::remove_dir_all(cache).unwrap();
 }
@@ -329,13 +328,11 @@ fn failed_issue_lookup_does_not_start_repository_wide_pagination() {
         (200, "decode"),
     ] {
         let (client, rx) = counting_server(vec![
-            ok(
-                json!({"name":"project","html_url":"https://github.com/example/project","default_branch":"main"}),
-            ),
-            ok(json!({"sha":"abc"})),
+            ok(tests::public_repo("example", "project")),
+            ok(json!({"sha":"a".repeat(40)})),
             (code, String::new(), b"{}".to_vec()),
         ]);
-        let error = crate::application::guided_issue_with(&client, "example/project", 1)
+        let error = crate::application::guided_issue_with(&client, "example/project", 1, None)
             .err()
             .unwrap();
         assert!(
@@ -358,12 +355,14 @@ fn core_exhaustion_stops_network_but_preserves_cache_and_search() {
         client
             .json_with_limit::<u64>(&url, 1)
             .unwrap_err()
+            .to_string()
             .contains("exceeds")
     );
     assert!(
         client
             .json::<u64>(&format!("{url}/other"))
             .unwrap_err()
+            .to_string()
             .contains("core rate limit")
     );
     assert_eq!(
@@ -390,6 +389,7 @@ fn primary_and_secondary_limits_honor_separate_deadlines() {
         limits
             .observe(true, 403, &h, "API rate limit exceeded", 100)
             .unwrap_err()
+            .to_string()
             .contains("50 seconds")
     );
     assert!(limits.check(false, 1, 100).is_ok());
@@ -401,6 +401,7 @@ fn primary_and_secondary_limits_honor_separate_deadlines() {
         limits
             .observe(false, 429, &h, "secondary rate limit", 200)
             .unwrap_err()
+            .to_string()
             .contains("12 seconds")
     );
     assert!(limits.check(true, 1, 211).is_err());
@@ -416,6 +417,7 @@ fn primary_and_secondary_limits_honor_separate_deadlines() {
                 300
             )
             .unwrap_err()
+            .to_string()
             .contains("60 seconds")
     );
 }
@@ -483,7 +485,8 @@ fn secondary_limit_stops_both_resources_after_one_request() {
     ] {
         let error = client
             .json::<Value>(&format!("{}{suffix}", client.api_base))
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(
             error.contains("secondary rate limit") && error.contains("seconds"),
             "{error}"
@@ -498,7 +501,8 @@ fn search_exhaustion_does_not_consume_core_or_hide_the_reason() {
     for page in 1..=2 {
         let error = client
             .json::<Value>(&format!("{}/search/issues?page={page}", client.api_base))
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("search rate limit"));
     }
     assert_eq!(

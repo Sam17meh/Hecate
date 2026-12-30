@@ -1,8 +1,10 @@
 pub(crate) mod activity;
 mod limits;
+mod transport;
 use flate2::bufread::GzDecoder;
 use reqwest::blocking::{Client, Response};
-use reqwest::header::{ACCEPT, USER_AGENT};
+use transport::{Authentication, Error};
+
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -22,6 +24,7 @@ const MAX_GITHUB_ISSUES: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitHubRepository {
+    pub id: Option<u64>,
     pub owner: String,
     pub name: String,
     pub default_branch: String,
@@ -41,8 +44,10 @@ pub struct GitHubIssue {
     pub updated_at: String,
 }
 
-#[derive(Debug)]
 pub struct GitHubClient {
+    auth: Authentication,
+    archive_origin: String,
+    identity: RefCell<Option<(String, u64)>>,
     http: Client,
     api_base: String,
     cache_dir: PathBuf,
@@ -50,8 +55,24 @@ pub struct GitHubClient {
     responses: RefCell<BTreeMap<String, Vec<u8>>>,
 }
 
+impl std::fmt::Debug for GitHubClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitHubClient").finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize)]
+struct Owner {
+    login: String,
+}
+
 #[derive(Deserialize)]
 struct RepositoryResponse {
+    id: Option<u64>,
+    owner: Owner,
+    full_name: Option<String>,
+    private: Option<bool>,
+    visibility: Option<String>,
     name: String,
     html_url: String,
     default_branch: String,
@@ -102,17 +123,34 @@ impl GitHubClient {
     pub fn new() -> Result<Self, String> {
         let cache_dir = cache_dir_from_config(std::env::var_os("HECATE_CACHE_DIR"));
         static LIMITS: OnceLock<Arc<Mutex<limits::Limits>>> = OnceLock::new();
-        let mut client = Self::with_config("https://api.github.com".to_string(), cache_dir)?;
+        let mut client = Self::build(
+            transport::API.to_owned(),
+            cache_dir,
+            Authentication::environment()?,
+        )?;
         client.limits = LIMITS.get_or_init(Default::default).clone();
         Ok(client)
     }
 
+    #[cfg(test)]
     fn with_config(api_base: String, cache_dir: PathBuf) -> Result<Self, String> {
+        Self::build(api_base, cache_dir, Authentication::Anonymous)
+    }
+
+    fn build(api_base: String, cache_dir: PathBuf, auth: Authentication) -> Result<Self, String> {
+        #[cfg(not(test))]
+        if api_base != transport::API {
+            return Err(Error::UnexpectedRedirect.into());
+        }
         let http = Client::builder()
-            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(transport::TIMEOUT)
             .build()
-            .map_err(|error| format!("Could not initialize GitHub client: {error}"))?;
+            .map_err(|_| "Could not initialize GitHub client")?;
         Ok(Self {
+            auth,
+            archive_origin: transport::ARCHIVES.to_owned(),
+            identity: Default::default(),
             http,
             api_base,
             cache_dir,
@@ -122,85 +160,45 @@ impl GitHubClient {
     }
 
     pub fn parse_repository(input: &str) -> Result<(String, String), String> {
-        let value = input.trim();
-        let path = if value.starts_with("https://") || value.starts_with("http://") {
-            let url = reqwest::Url::parse(value).map_err(|_| "Invalid GitHub URL".to_string())?;
-            if url.host_str() != Some("github.com") || url.scheme() != "https" {
-                return Err("Repository URL must use https://github.com/owner/repo".to_string());
-            }
-            url.path().trim_matches('/').to_string()
-        } else {
-            value.to_string()
-        };
-        let path = path.strip_suffix(".git").unwrap_or(&path);
-        let parts: Vec<_> = path.split('/').collect();
-        if parts.len() != 2 || parts.iter().any(|part| !valid_segment(part)) {
-            return Err(format!("Invalid repository target: {input}"));
-        }
-        Ok((parts[0].to_string(), parts[1].to_string()))
+        Self::parse_target(input).map_err(String::from)
     }
 
-    pub(crate) fn check_budget(&self, search: bool, needed: u64) -> Result<(), String> {
+    fn parse_target(input: &str) -> Result<(String, String), Error> {
+        let value = input.trim();
+        // Split before URL normalization can remove dot segments or reinterpret backslashes.
+        let path = if let Some((scheme, rest)) = value.split_once("://") {
+            let (host, path) = rest.split_once('/').ok_or(Error::InvalidRepository)?;
+            if !scheme.eq_ignore_ascii_case("https")
+                || !(host.eq_ignore_ascii_case("github.com")
+                    || host.eq_ignore_ascii_case("github.com:443"))
+            {
+                return Err(Error::InvalidRepository);
+            }
+            path.strip_suffix('/').unwrap_or(path)
+        } else {
+            value
+        };
+        let (owner, name) = path.split_once('/').ok_or(Error::InvalidRepository)?;
+        let name = name.strip_suffix(".git").unwrap_or(name);
+        if !valid_segment(owner)
+            || !valid_segment(name)
+            || owner.starts_with('-')
+            || owner.ends_with('-')
+            || owner.contains(['.', '_'])
+        {
+            return Err(Error::InvalidRepository);
+        }
+        Ok((owner.to_owned(), name.to_owned()))
+    }
+
+    pub(crate) fn check_budget(&self, search: bool, needed: u64) -> Result<(), Error> {
         self.limits
             .lock()
             .unwrap()
             .check(search, needed, limits::now())
     }
 
-    fn request(&self, url: &str) -> Result<Response, String> {
-        let search = url
-            .strip_prefix(self.api_base.trim_end_matches('/'))
-            .is_some_and(|p| p.starts_with("/search/"));
-        self.check_budget(search, 1)?;
-        let mut request = self
-            .http
-            .get(url)
-            .header(USER_AGENT, "hecate-repository-intelligence")
-            .header(ACCEPT, "application/vnd.github+json");
-        let token = select_github_token(
-            std::env::var("GITHUB_TOKEN").ok(),
-            std::env::var("GH_TOKEN").ok(),
-        );
-        if let Some(token) = token {
-            request = request.bearer_auth(token);
-        }
-        let response = request
-            .send()
-            .map_err(|error| format!("GitHub network request failed: {error}"))?;
-        if response.status().is_success() {
-            self.limits.lock().unwrap().observe(
-                search,
-                response.status().as_u16(),
-                response.headers(),
-                "",
-                limits::now(),
-            )?;
-            return Ok(response);
-        }
-        let status = response.status();
-        let headers = response.headers().clone();
-        let bytes =
-            read_response_limited(response, MAX_GITHUB_ERROR_RESPONSE_BYTES).unwrap_or_default();
-        let body = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
-        self.limits.lock().unwrap().observe(
-            search,
-            status.as_u16(),
-            &headers,
-            body["message"].as_str().unwrap_or_default(),
-            limits::now(),
-        )?;
-        if matches!(status.as_u16(), 401 | 403) {
-            return Err("GitHub denied access. Check repository visibility and your GitHub token permissions.".into());
-        }
-        if status.as_u16() == 404 {
-            return Err(
-                "GitHub repository or resource was not found, or is not public".to_string(),
-            );
-        }
-        Err(format!("GitHub API returned HTTP {status}. Retry later."))
-    }
-
-    fn json<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<T, String> {
+    fn json<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<T, Error> {
         self.json_with_limit(url, MAX_GITHUB_JSON_RESPONSE_BYTES)
             .map(|(value, _)| value)
     }
@@ -209,14 +207,12 @@ impl GitHubClient {
         &self,
         url: &str,
         limit: u64,
-    ) -> Result<(T, u64), String> {
-        let decode = |bytes: &[u8]| {
-            serde_json::from_slice(bytes)
-                .map_err(|error| format!("Could not decode GitHub API response: {error}"))
-        };
+    ) -> Result<(T, u64), Error> {
+        let decode =
+            |bytes: &[u8]| serde_json::from_slice(bytes).map_err(|_| Error::InvalidResponse);
         if let Some(bytes) = self.responses.borrow().get(url) {
             if bytes.len() as u64 > limit {
-                return Err(format!("GitHub response exceeds the {limit} byte limit"));
+                return Err(Error::TooLarge(limit));
             }
             return Ok((decode(bytes)?, bytes.len() as u64));
         }
@@ -233,17 +229,80 @@ impl GitHubClient {
         Ok((value, length))
     }
 
-    pub fn repository(&self, input: &str) -> Result<GitHubRepository, String> {
-        let (owner, name) = Self::parse_repository(input)?;
-        let base = format!(
-            "{}/repos/{owner}/{name}",
-            self.api_base.trim_end_matches('/')
-        );
-        let metadata: RepositoryResponse = self.json(&base)?;
-        let commit: CommitResponse =
-            self.json(&format!("{base}/commits/{}", metadata.default_branch))?;
+    fn metadata(
+        &self,
+        owner: &str,
+        name: &str,
+        expected: Option<u64>,
+    ) -> Result<RepositoryResponse, Error> {
+        let full = format!("{owner}/{name}");
+        let metadata: RepositoryResponse = self.json(&format!(
+            "{}/repos/{}",
+            self.api_base,
+            full.to_ascii_lowercase()
+        ))?;
+        if metadata.private != Some(false) || metadata.visibility.as_deref() != Some("public") {
+            return Err(Error::UnsupportedVisibility);
+        }
+        if !metadata.owner.login.eq_ignore_ascii_case(owner)
+            || !metadata.name.eq_ignore_ascii_case(name)
+            || !metadata
+                .html_url
+                .eq_ignore_ascii_case(&format!("https://github.com/{full}"))
+            || metadata
+                .full_name
+                .as_ref()
+                .is_some_and(|n| !n.eq_ignore_ascii_case(&full))
+            || metadata.id == Some(0)
+            || (expected.is_some() && metadata.id != expected)
+        {
+            return Err(Error::IdentityMismatch);
+        }
+        if let Some(id) = metadata.id {
+            let mut previous = self.identity.borrow_mut();
+            if previous.as_ref().is_some_and(|(url, old)| {
+                url.eq_ignore_ascii_case(&metadata.html_url) && *old != id
+            }) {
+                return Err(Error::IdentityMismatch);
+            }
+            *previous = Some((metadata.html_url.clone(), id));
+        }
+        Ok(metadata)
+    }
+
+    pub fn repository(&self, input: &str) -> Result<GitHubRepository, Error> {
+        self.repository_with_id(input, None)
+    }
+
+    pub(crate) fn repository_with_id(
+        &self,
+        input: &str,
+        expected: Option<u64>,
+    ) -> Result<GitHubRepository, Error> {
+        let (owner, name) = Self::parse_target(input)?;
+        let metadata = self.metadata(&owner, &name, expected)?;
+        if metadata.default_branch.is_empty()
+            || metadata
+                .default_branch
+                .split('/')
+                .any(|s| matches!(s, "" | "." | ".."))
+        {
+            return Err(Error::InvalidResponse);
+        }
+        let mut endpoint =
+            reqwest::Url::parse(&format!("{}/repos/{owner}/{name}/commits", self.api_base))
+                .map_err(|_| Error::InvalidRepository)?;
+        endpoint
+            .path_segments_mut()
+            .map_err(|_| Error::InvalidRepository)?
+            .push(&metadata.default_branch);
+        let commit: CommitResponse = self.json(endpoint.as_str())?;
+        if commit.sha.len() != 40 || !commit.sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::InvalidResponse);
+        }
         Ok(GitHubRepository {
-            owner: owner,
+            id: metadata.id,
+            owner: metadata.owner.login,
             name: metadata.name,
             default_branch: metadata.default_branch,
             commit: commit.sha,
@@ -251,7 +310,20 @@ impl GitHubClient {
         })
     }
 
+    pub(crate) fn check_public(&self, repository: &GitHubRepository) -> Result<(), Error> {
+        let (owner, name) = Self::parse_target(&repository.url)?;
+        if !owner.eq_ignore_ascii_case(&repository.owner)
+            || !name.eq_ignore_ascii_case(&repository.name)
+        {
+            return Err(Error::IdentityMismatch);
+        }
+        self.metadata(&repository.owner, &repository.name, repository.id)?;
+        Ok(())
+    }
+
     pub fn source_checkout(&self, repository: &GitHubRepository) -> Result<PathBuf, String> {
+        self.check_public(repository)?;
+
         let cache = self
             .cache_dir
             .join("repositories")
@@ -282,7 +354,7 @@ impl GitHubClient {
             repository.name,
             repository.commit
         );
-        let response = self.request(&archive_url)?;
+        let response = self.send(&archive_url, true)?;
         publish_checkout(&cache, commit, |stage| {
             unpack_github_archive(response, stage)
         })
@@ -337,13 +409,26 @@ fn select_github_token(github_token: Option<String>, gh_token: Option<String>) -
         .or_else(|| gh_token.filter(|value| !value.trim().is_empty()))
 }
 
-fn read_response_limited(response: Response, limit: u64) -> Result<Vec<u8>, String> {
+fn body_error(error: std::io::Error) -> Error {
+    if error.kind() == std::io::ErrorKind::TimedOut
+        || error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<reqwest::Error>())
+            .is_some_and(reqwest::Error::is_timeout)
+    {
+        Error::Timeout
+    } else {
+        Error::Incomplete
+    }
+}
+
+fn read_response_limited(response: Response, limit: u64) -> Result<Vec<u8>, Error> {
     let limit_plus_one = limit.saturating_add(1);
     if response
         .content_length()
         .is_some_and(|length| length > limit)
     {
-        return Err(format!("GitHub response exceeds the {limit} byte limit"));
+        return Err(Error::TooLarge(limit));
     }
     let mut bytes = Vec::with_capacity(
         response
@@ -355,9 +440,9 @@ fn read_response_limited(response: Response, limit: u64) -> Result<Vec<u8>, Stri
     response
         .take(limit_plus_one)
         .read_to_end(&mut bytes)
-        .map_err(|_| "Could not read GitHub response".to_string())?;
+        .map_err(body_error)?;
     if bytes.len() as u64 > limit {
-        return Err(format!("GitHub response exceeds the {limit} byte limit"));
+        return Err(Error::TooLarge(limit));
     }
     Ok(bytes)
 }
@@ -379,7 +464,7 @@ fn checked_issue_budgets(
 }
 
 fn valid_segment(value: &str) -> bool {
-    !value.is_empty()
+    !value.trim_matches('.').is_empty()
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -468,11 +553,11 @@ fn unpack_github_archive(response: Response, destination: &Path) -> Result<usize
     archive.set_overwrite(false);
     let entries = archive
         .entries()
-        .map_err(|error| format!("Could not read GitHub source archive: {error}"))?;
+        .map_err(|_| "Could not read GitHub source archive")?;
     let mut extracted_bytes = 0u64;
     let mut skipped_links = 0usize;
     for entry in entries {
-        let mut entry = entry.map_err(|error| format!("Invalid GitHub source archive: {error}"))?;
+        let mut entry = entry.map_err(|_| "Invalid GitHub source archive")?;
         let entry_type = entry.header().entry_type();
         // Git archives can include a global PAX record containing the commit ID.
         if entry_type.is_pax_global_extensions() {
@@ -499,10 +584,9 @@ fn unpack_github_archive(response: Response, destination: &Path) -> Result<usize
         if extracted_bytes > MAX_EXTRACTED_SOURCE_BYTES {
             return Err("GitHub source archive exceeds the 1 GiB extracted size limit".to_string());
         }
-        let archive_path = path.display().to_string();
-        if !entry.unpack_in(destination).map_err(|error| {
-            format!("Could not extract GitHub archive entry `{archive_path}`: {error:?}")
-        })? {
+        if !entry.unpack_in(destination).map_err(
+            |_| "Could not extract GitHub archive entry. Check disk space and cache permissions.",
+        )? {
             return Err("GitHub archive contains an unsafe path".into());
         }
     }
@@ -514,7 +598,7 @@ fn unpack_github_archive(response: Response, destination: &Path) -> Result<usize
     loop {
         let n = decoder
             .read(&mut block)
-            .map_err(|e| format!("Incomplete GitHub source archive: {e}"))?;
+            .map_err(|_| "Incomplete GitHub source archive")?;
         if n == 0 {
             break;
         }
@@ -529,7 +613,7 @@ fn unpack_github_archive(response: Response, destination: &Path) -> Result<usize
     let mut compressed = decoder.into_inner().into_inner();
     if compressed
         .read(&mut [0])
-        .map_err(|e| format!("Incomplete archive download: {e}"))?
+        .map_err(|_| "Incomplete archive download")?
         != 0
         || compressed.get_ref().limit() == 0
     {
@@ -568,6 +652,8 @@ fn repository_root(cache: &Path) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod efficiency_tests;
+#[cfg(test)]
+mod transport_tests;
 
 #[cfg(test)]
 mod tests {
@@ -652,6 +738,65 @@ mod tests {
         )
     }
 
+    pub(super) fn capture_headers(
+        mut read: impl FnMut(&mut [u8], Duration) -> std::io::Result<usize>,
+    ) -> std::io::Result<String> {
+        use std::io::{Error, ErrorKind};
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut request = [0; 16384];
+        let mut len = 0;
+        while len < request.len() {
+            let left = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .ok_or(ErrorKind::TimedOut)?;
+            let n = read(&mut request[len..], left)?;
+            if n == 0 {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            let start = len.saturating_sub(3);
+            len += n;
+            if let Some(end) = request[start..len]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+            {
+                return String::from_utf8(request[..start + end + 4].to_vec())
+                    .map_err(|_| Error::from(ErrorKind::InvalidData));
+            }
+        }
+        Err(ErrorKind::InvalidData.into())
+    }
+
+    pub(super) fn accept_mock(listener: &TcpListener) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    return stream;
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(2))
+                }
+                Err(_) => panic!("mock connection unavailable"),
+            }
+        }
+    }
+
+    pub(super) fn request_headers(stream: &mut std::net::TcpStream) -> String {
+        capture_headers(|buffer, left| {
+            stream.set_read_timeout(Some(left))?;
+            stream.read(buffer)
+        })
+        .expect("incomplete mock HTTP headers")
+    }
+
     pub(super) fn serve(
         responses: Vec<(u16, String, Vec<u8>)>,
         inspect: impl Fn(&str) + Send + 'static,
@@ -660,10 +805,8 @@ mod tests {
         let address = listener.local_addr().unwrap();
         thread::spawn(move || {
             for (status, headers, body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0; 2048];
-                let read = stream.read(&mut request).unwrap();
-                inspect(&String::from_utf8_lossy(&request[..read]));
+                let mut stream = accept_mock(&listener);
+                inspect(&request_headers(&mut stream));
                 let reason = if status == 200 { "OK" } else { "Not Found" };
                 write!(stream, "HTTP/1.1 {status} {reason}\r\n{headers}Content-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
                 stream.write_all(&body).unwrap();
@@ -676,9 +819,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0; 2048];
-            let _ = stream.read(&mut request).unwrap();
+            let mut stream = accept_mock(&listener);
+            request_headers(&mut stream);
             let reason = if status == 200 {
                 "OK"
             } else {
@@ -708,15 +850,27 @@ mod tests {
         assert!(GitHubClient::parse_repository("owner/repo/issues").is_err());
     }
 
+    pub(super) fn public_repo(owner: &str, name: &str) -> serde_json::Value {
+        json!({"id":42,"owner":{"login":owner},"name":name,"html_url":format!("https://github.com/{owner}/{name}"),"default_branch":"main","private":false,"visibility":"public"})
+    }
+
+    fn archive_server(mut rows: Vec<(u16, Vec<u8>)>) -> String {
+        rows.insert(
+            0,
+            (200, public_repo("owner", "repo").to_string().into_bytes()),
+        );
+        mock_byte_server(rows)
+    }
+
     #[test]
     fn retrieves_repository_metadata_and_commit_from_mock_api() {
         let base = mock_server(vec![
-            (200, json!({"name":"repo","html_url":"https://github.com/owner/repo","default_branch":"main"}).to_string()),
-            (200, json!({"sha":"abc123"}).to_string()),
+            (200, public_repo("owner", "repo").to_string()),
+            (200, json!({"sha":"a".repeat(40)}).to_string()),
         ]);
         let client = GitHubClient::with_config(base, std::env::temp_dir()).unwrap();
         let repository = client.repository("owner/repo").unwrap();
-        assert_eq!(repository.commit, "abc123");
+        assert_eq!(repository.commit, "a".repeat(40));
         assert_eq!(repository.default_branch, "main");
         assert_eq!(repository.url, "https://github.com/owner/repo");
     }
@@ -737,6 +891,7 @@ mod tests {
         ]);
         let client = GitHubClient::with_config(base, std::env::temp_dir()).unwrap();
         let repository = GitHubRepository {
+            id: None,
             owner: "o".into(),
             name: "r".into(),
             default_branch: "main".into(),
@@ -761,6 +916,7 @@ mod tests {
             client
                 .json::<serde_json::Value>(&base)
                 .unwrap_err()
+                .to_string()
                 .contains("exceeds")
         );
     }
@@ -770,11 +926,13 @@ mod tests {
         assert!(
             checked_issue_budgets(MAX_GITHUB_ISSUES_RESPONSE_BYTES - 10, 11, 0, 0)
                 .unwrap_err()
+                .to_string()
                 .contains("aggregate response limit")
         );
         assert!(
             checked_issue_budgets(0, 0, MAX_GITHUB_ISSUES, 1)
                 .unwrap_err()
+                .to_string()
                 .contains("10,000 issue limit")
         );
         assert_eq!(checked_issue_budgets(100, 200, 9_999, 1).unwrap(), 300);
@@ -787,7 +945,7 @@ mod tests {
             vec![b'x'; (MAX_GITHUB_ERROR_RESPONSE_BYTES + 1) as usize],
         );
         let client = GitHubClient::with_config(base.clone(), std::env::temp_dir()).unwrap();
-        let error = client.request(&base).unwrap_err();
+        let error = client.request(&base).unwrap_err().to_string();
         assert!(error.len() < 500);
         assert!(!error.contains("exceeds"));
     }
@@ -800,6 +958,7 @@ mod tests {
             client
                 .request(&format!("{}/missing", client.api_base))
                 .unwrap_err()
+                .to_string()
                 .contains("not found")
         );
     }
@@ -815,6 +974,7 @@ mod tests {
             client
                 .request(&format!("{base}/limited"))
                 .unwrap_err()
+                .to_string()
                 .contains("rate limit")
         );
     }
@@ -852,16 +1012,17 @@ mod tests {
         let mut broken = fixture_archive();
         broken.pop();
         let client = GitHubClient::with_config(
-            mock_byte_server(vec![(200, broken), (200, fixture_archive())]),
+            archive_server(vec![(200, broken), (200, fixture_archive())]),
             root.clone(),
         )
         .unwrap();
         let repo = GitHubRepository {
+            id: None,
             owner: "owner".into(),
             name: "repo".into(),
             commit: "sha".into(),
             default_branch: "main".into(),
-            url: String::new(),
+            url: "https://github.com/owner/repo".into(),
         };
         assert!(client.source_checkout(&repo).is_err());
         assert!(!cache.exists());
@@ -918,14 +1079,15 @@ mod tests {
             ("loose", gzip(&loose.into_inner().unwrap())),
         ] {
             let client =
-                GitHubClient::with_config(mock_byte_server(vec![(200, bytes)]), root.clone())
+                GitHubClient::with_config(archive_server(vec![(200, bytes)]), root.clone())
                     .unwrap();
             let repo = GitHubRepository {
+                id: None,
                 owner: "owner".into(),
                 name: "repo".into(),
                 commit: name.into(),
                 default_branch: "main".into(),
-                url: String::new(),
+                url: "https://github.com/owner/repo".into(),
             };
             if client.source_checkout(&repo).is_ok()
                 || root.join("repositories/owner-repo/outside").exists()
@@ -984,17 +1146,18 @@ mod tests {
     #[test]
     fn caches_commit_pinned_source_archive() {
         let archive_bytes = fixture_archive();
-        let base = mock_byte_server(vec![(200, archive_bytes)]);
+        let base = archive_server(vec![(200, archive_bytes)]);
         let cache =
             std::env::temp_dir().join(format!("hecate_github_cache_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&cache);
         let client = GitHubClient::with_config(base, cache.clone()).unwrap();
         let repository = GitHubRepository {
+            id: None,
             owner: "owner".into(),
             name: "repo".into(),
             default_branch: "main".into(),
             commit: "sha".into(),
-            url: String::new(),
+            url: "https://github.com/owner/repo".into(),
         };
         let first = client.source_checkout(&repository).unwrap();
         let second = client.source_checkout(&repository).unwrap();

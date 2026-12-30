@@ -877,6 +877,7 @@ mod tests {
                 .trim()
                 .to_string();
             let repository = GitHubRepository {
+                id: None,
                 owner: "example".into(),
                 name: "patch-test".into(),
                 default_branch: "main".into(),

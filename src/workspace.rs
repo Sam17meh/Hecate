@@ -1964,6 +1964,9 @@ fn git_workspace_command<const N: usize>(
 }
 
 fn run_workspace_git(command: &mut Command, operation: &str) -> Result<Output, GitError> {
+    for secret in ["GITHUB_TOKEN", "GH_TOKEN", "HECATE_API_KEY"] {
+        command.env_remove(secret);
+    }
     if operation == "status" {
         // Avoid writing an optional index refresh while inspecting a checkout.
         command.env("GIT_OPTIONAL_LOCKS", "0");
@@ -2029,6 +2032,33 @@ pub(crate) mod tests {
                 .as_nanos(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    #[test]
+    fn workspace_child_does_not_receive_provider_credentials() {
+        const CHILD: &str = "workspace-credentials-child";
+        let keys = ["GITHUB_TOKEN", "GH_TOKEN", "HECATE_API_KEY"];
+        if std::env::args_os().any(|arg| arg == CHILD) {
+            assert!(keys.iter().all(|key| std::env::var_os(key).is_none()));
+            assert_eq!(std::env::var("HECATE_TEST_KEEP").unwrap(), "present");
+            println!("isolation checked");
+            return;
+        }
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                CHILD,
+                "--nocapture",
+            ])
+            .env("HECATE_TEST_KEEP", "present");
+        for key in keys {
+            command.env(key, "synthetic");
+        }
+        let result = run_workspace_git(&mut command, "status").unwrap();
+        assert!(result.status.success());
+        assert!(String::from_utf8_lossy(&result.stdout).contains("isolation checked"));
     }
 
     #[test]
@@ -2141,6 +2171,7 @@ pub(crate) mod tests {
 
     fn repository() -> GitHubRepository {
         GitHubRepository {
+            id: None,
             owner: "example-owner".into(),
             name: "example-repo".into(),
             default_branch: "main".into(),

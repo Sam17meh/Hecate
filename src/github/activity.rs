@@ -327,25 +327,32 @@ impl Requests<'_> {
         }
         self.calls += 1;
         let limit = self.remaining.min(MAX_GITHUB_JSON_RESPONSE_BYTES);
-        let (value, bytes) = self.client.json_with_limit(url, limit).map_err(|e| {
-            if e.starts_with("GitHub's ") || e.starts_with("GitHub denied access") {
-                if e.starts_with("GitHub denied access") {
-                    self.calls = 20;
+        let (value, bytes) = self
+            .client
+            .json_with_limit(url, limit)
+            .map_err(|e| match e {
+                Error::AuthenticationRejected
+                | Error::PermissionDenied
+                | Error::PrimaryLimit { .. }
+                | Error::SecondaryLimit(_) => {
+                    if matches!(e, Error::AuthenticationRejected | Error::PermissionDenied) {
+                        self.calls = 20;
+                    }
+                    self.recovery.get_or_insert_with(|| e.to_string());
+                    "GitHub requests paused"
                 }
-                self.recovery.get_or_insert(e);
-                return "GitHub requests paused";
-            }
-            self.remaining -= limit;
-            if e.starts_with("Could not decode GitHub API response") {
-                "unreadable GitHub response"
-            } else if e.starts_with("GitHub response exceeds") {
-                "activity response limit reached"
-            } else if e.contains("not found") {
-                "GitHub resource not found"
-            } else {
-                "GitHub request failed or response incomplete"
-            }
-        })?;
+                _ => {
+                    self.remaining -= limit;
+                    match e {
+                        Error::InvalidResponse => "unreadable GitHub response",
+                        Error::TooLarge(_) => "activity response limit reached",
+                        Error::NotFound => "GitHub resource not found",
+                        Error::UnexpectedRedirect => "unexpected GitHub redirect",
+                        Error::Timeout => "GitHub request timed out",
+                        _ => "GitHub request failed or response incomplete",
+                    }
+                }
+            })?;
         self.remaining -= bytes;
         Ok(value)
     }
@@ -604,7 +611,7 @@ impl GitHubClient {
         {
             a.gaps
                 .insert("insufficient quota for the minimum activity checks");
-            a.recovery = Some(reason);
+            a.recovery = Some(reason.to_string());
             a.quotas = self.limits.lock().unwrap().remaining();
             a.missing.insert("activity");
             return;

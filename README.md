@@ -246,7 +246,9 @@ Both modes create a fresh issue workspace and retain its trusted capabilities in
 
 By default, workspaces are stored in the platform user-data directory under `.hecate/workspaces`; `HECATE_WORKSPACE_DIR` or `--workspace-dir` can override the root. Each workspace contains a dedicated Git clone in `repository/`, a branch named `hecate/issue-<number>` at the exact commit used for planning, and versioned plan/audit metadata under `.hecate/`. Existing issue workspaces and matching remote branch names are never overwritten or reused. Preparation contacts GitHub to clone the public source and check for a branch-name collision. Git hooks and configured external checkout filters are disabled for the clone and branch checkout, and Git LFS smudging is skipped. HECATE does not push, create pull requests, edit source files, execute repository build/test scripts, or remove workspaces. If an operation fails after reserving the workspace directory, HECATE preserves it for inspection and reports its path.
 
-All issue-to-code mappings and rankings are heuristic suggestions, not confirmed bugs or validated fixes. Current source analysis is Rust-focused. GitHub API rate limits apply to unauthenticated requests; set `GITHUB_TOKEN` or `GH_TOKEN` to use an optional token. The discovery and planning commands do not modify source code or create pull requests.
+All issue-to-code mappings and rankings are heuristic suggestions, not confirmed bugs or validated fixes. Current source analysis is Rust-focused. The discovery and planning commands do not modify source code or create pull requests.
+
+Public GitHub repositories work without a token. For authenticated API requests, HECATE reads the first nonblank environment variable in this order, `GITHUB_TOKEN` then `GH_TOKEN`, once per GitHub client. Use a token with only the read access needed. If GitHub rejects it, correct or unset it before retrying. HECATE does not automatically switch credentials or retry anonymously. Authentication does not enable private repositories. If a project moved, use its current GitHub URL.
 
 ## Planned architecture
 
