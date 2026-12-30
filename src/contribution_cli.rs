@@ -760,6 +760,7 @@ mod tests {
             assert!(
                 WorkspaceResult::resume(&ws.path, &receipt)
                     .unwrap_err()
+                    .message()
                     .contains("mismatch")
             );
             fs::write(file, bytes).unwrap();
@@ -768,6 +769,7 @@ mod tests {
         assert!(
             WorkspaceResult::resume(&ws.path, &receipt)
                 .unwrap_err()
+                .message()
                 .contains("existing changes")
         );
     }
@@ -1054,12 +1056,14 @@ mod tests {
         assert!(
             WorkspaceResult::resume(&ws.path, &receipt)
                 .unwrap_err()
+                .message()
                 .contains("branch")
         );
         fs::write(ws.path.join(".hecate/hooks-disabled/test"), "unexpected").unwrap();
         assert!(
             WorkspaceResult::resume(&ws.path, &receipt)
                 .unwrap_err()
+                .message()
                 .contains("hooks")
         );
     }

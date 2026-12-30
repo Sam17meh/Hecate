@@ -140,6 +140,7 @@ pub(crate) mod advisory;
 mod discover;
 mod dispatch;
 pub(crate) mod guided;
+mod recovery;
 
 #[cfg(test)]
 mod startup_tests {
@@ -1505,9 +1506,8 @@ fn resume_checked(
         terminal::presentation::information("Resume cancelled. No patch was applied.");
         return Ok(());
     }
-    let (workspace, plan) = workspace::WorkspaceResult::resume(path, &receipt).map_err(|e| {
-        format!("Could not verify this workspace. No patch was applied. Check the folder and your original receipt. Preserve any local work and prepare a fresh copy if needed. {e}")
-    })?;
+    let (workspace, plan) =
+        workspace::WorkspaceResult::resume(path, &receipt).map_err(recovery::report_block)?;
     if expected.is_some_and(|(current, commit, _)| {
         !guided::same_scope(&plan, current) || workspace.commit != commit
     }) {
