@@ -77,6 +77,7 @@ pub struct WorkspaceResult {
 /// A blocked resume carries diagnostics or bounded Git status entries, never workspace handles.
 #[derive(Debug)]
 pub(crate) enum ResumeBlock {
+    ReceiptMismatch,
     Identity(String),
     RevisionChanged,
     GitUnavailable(GitError),
@@ -145,6 +146,7 @@ fn parse_status(bytes: &[u8]) -> Result<Vec<LocalChange>, ResumeBlock> {
 impl ResumeBlock {
     pub(crate) fn message(self) -> String {
         match self {
+            Self::ReceiptMismatch => "Preparation receipt mismatch. Check the workspace path and original receipt. Do not trust replacement metadata.".into(),
             Self::Identity(message) => message,
             Self::GitUnavailable(GitError::Protocol) =>
                 "Git returned incomplete or undecodable status. Inspect changes manually.".into(),
@@ -222,37 +224,57 @@ impl WorkspaceResult {
         path: &Path,
         receipt: &str,
     ) -> Result<(Self, ContributionPlan), ResumeBlock> {
-        let (mut result, plan) =
-            Self::verify_preparation(path, receipt).map_err(ResumeBlock::Identity)?;
+        let (mut result, plan) = Self::verify_preparation(path, receipt)?;
         result.require_clean(receipt, true)?;
         result.git_status = format!("## {}", result.branch);
         Ok((result, plan))
     }
 
     // Keep the intermediate handles private until Git eligibility is established.
-    fn verify_preparation(path: &Path, receipt: &str) -> Result<(Self, ContributionPlan), String> {
+    fn verify_preparation(
+        path: &Path,
+        receipt: &str,
+    ) -> Result<(Self, ContributionPlan), ResumeBlock> {
+        use ResumeBlock::Identity;
         if receipt.len() != 64 || !receipt.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("Use the full preparation receipt saved outside the workspace. If unavailable, prepare in a fresh directory.".into());
+            return Err(Identity("Use the full preparation receipt saved outside the workspace. If unavailable, prepare in a fresh directory.".into()));
         }
-        let path = std::path::absolute(path).map_err(|_| "Invalid workspace path")?;
+        let path =
+            std::path::absolute(path).map_err(|_| Identity("Invalid workspace path".into()))?;
         let parent = path
             .parent()
-            .ok_or("Select the issue workspace directory")?;
-        let name = path.file_name().ok_or("Missing workspace name")?.to_owned();
+            .ok_or_else(|| Identity("Select the issue workspace directory".into()))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| Identity("Missing workspace name".into()))?
+            .to_owned();
         let root = Dir::open_ambient_dir(parent, ambient_authority())
-            .map_err(|_| "Cannot open workspace parent")?;
-        let workspace = open_prepared_directory(&root, &name, "issue workspace")?;
+            .map_err(|_| Identity("Cannot open workspace parent".into()))?;
+        let workspace =
+            open_prepared_directory(&root, &name, "issue workspace").map_err(Identity)?;
         let metadata =
-            open_prepared_directory(&workspace, OsStr::new(".hecate"), "prepared metadata")?;
+            open_prepared_directory(&workspace, OsStr::new(".hecate"), "prepared metadata")
+                .map_err(Identity)?;
         let checkout =
-            open_prepared_directory(&workspace, OsStr::new("repository"), "prepared checkout")?;
+            open_prepared_directory(&workspace, OsStr::new("repository"), "prepared checkout")
+                .map_err(Identity)?;
         let manifest =
-            read_child_file_nofollow(&metadata, OsStr::new("workspace-v1.json"), 64 * 1024)?;
+            read_child_file_nofollow(&metadata, OsStr::new("workspace-v1.json"), 64 * 1024)
+                .map_err(|reason| {
+                    Identity(format!(
+                        "Could not safely read the workspace manifest. {reason}"
+                    ))
+                })?;
         let bytes = read_child_file_nofollow(
             &metadata,
             OsStr::new("plan-v1.json"),
             MAX_PLAN_METADATA_BYTES as usize,
-        )?;
+        )
+        .map_err(|reason| {
+            Identity(format!(
+                "Could not safely read the saved contribution plan. {reason}"
+            ))
+        })?;
         let mut result = Self {
             checkout_path: path.join("repository"),
             plan_path: path.join(".hecate/plan-v1.json"),
@@ -269,12 +291,12 @@ impl WorkspaceResult {
             commit: String::new(),
             git_status: String::new(),
         };
-        if result.receipt()? != receipt {
-            return Err("Preparation receipt mismatch. Check the workspace path and original receipt. Do not trust replacement metadata.".into());
+        if result.receipt().map_err(Identity)? != receipt {
+            return Err(ResumeBlock::ReceiptMismatch);
         }
-        let plan = decode_plan(&bytes)?;
+        let plan = decode_plan(&bytes).map_err(Identity)?;
         if plan.issue_body_sha256.is_none() {
-            return Err("This older plan lacks a full issue description digest. Keep the existing workspace and prepare a fresh copy in another directory.".into());
+            return Err(Identity("This older plan lacks a full issue description digest. Keep the existing workspace and prepare a fresh copy in another directory.".into()));
         }
         let verified = validate_prepared_workspace_capabilities(
             &result.workspace_parent_capability,
@@ -287,7 +309,8 @@ impl WorkspaceResult {
             &plan.repository_url,
             plan.issue_number,
             ".hecate/plan-v1.json",
-        )?;
+        )
+        .map_err(Identity)?;
         result.branch = verified.branch;
         result.commit = verified.checkout_commit;
         Ok((result, plan))
@@ -583,6 +606,8 @@ fn prepare_with(
     }?;
     let receipt = workspace.receipt().map_err(|_| "Workspace created but its preparation receipt could not be established. Preserve the folder and prepare a new copy elsewhere. No patch was applied.")?;
     let original = OriginalPreparation { workspace, receipt };
+    #[cfg(test)]
+    tests::RETENTION_CALLS.with(|calls| calls.set(calls.get() + 1));
     let retention = retain(&original);
     Ok(PreparedWorkspace {
         workspace: original.workspace,
@@ -1995,6 +2020,7 @@ pub(crate) mod tests {
 
     thread_local! {
         pub(super) static GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(crate) static RETENTION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     pub(crate) fn test_root() -> PathBuf {
@@ -2331,20 +2357,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn incomplete_preparation_never_prompts_or_starts_git() {
+        let (root, ws, receipt) = resume_fixture();
+        let path = ws.path.clone();
+        drop(ws);
+        let metadata = path.join(".hecate");
+        let blocked = |expected: &str| {
+            let message = crate::cli::blocked_resume_without_prompt(&path, &receipt);
+            assert!(message.contains(expected), "{message}");
+        };
+        GIT_CALLS.with(|calls| calls.set(0));
+        let hook = metadata.join("hooks-disabled/unexpected");
+        fs::write(&hook, "test").unwrap();
+        blocked("hooks");
+        fs::remove_file(hook).unwrap();
+        fs::remove_file(metadata.join("plan-v1.json")).unwrap();
+        blocked("saved contribution plan");
+        fs::remove_file(metadata.join("workspace-v1.json")).unwrap();
+        blocked("workspace manifest");
+        fs::rename(&metadata, path.join("missing-metadata")).unwrap();
+        blocked("prepared metadata");
+        GIT_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn resume_identity_failures_never_start_git() {
         let (root, ws, receipt) = resume_fixture();
         let (other_root, other, foreign) = resume_fixture();
         GIT_CALLS.with(|calls| calls.set(0));
-        for invalid in ["", "short", &"z".repeat(64), &foreign] {
+        for invalid in ["", "short", &"z".repeat(64)] {
             assert!(matches!(
                 WorkspaceResult::resume(&ws.path, invalid),
                 Err(ResumeBlock::Identity(_))
             ));
+            assert!(
+                crate::cli::blocked_resume_without_prompt(&ws.path, invalid)
+                    .contains("full preparation receipt")
+            );
         }
+        assert!(matches!(
+            WorkspaceResult::resume(&ws.path, &foreign),
+            Err(ResumeBlock::ReceiptMismatch)
+        ));
         fs::write(&ws.plan_path, b"{}").unwrap();
         assert!(matches!(
             WorkspaceResult::resume(&ws.path, &receipt),
-            Err(ResumeBlock::Identity(_))
+            Err(ResumeBlock::ReceiptMismatch)
         ));
         GIT_CALLS.with(|calls| assert_eq!(calls.get(), 0));
         drop((ws, other));
@@ -2495,6 +2554,10 @@ pub(crate) mod tests {
             WorkspaceResult::resume(&ws.path, &receipt),
             Err(ResumeBlock::GitUnavailable(GitError::Unavailable))
         ));
+        assert!(
+            crate::cli::blocked_resume_without_prompt(&ws.path, &receipt)
+                .contains("prepared branch")
+        );
         drop(ws);
         fs::remove_dir_all(root).unwrap();
     }
@@ -2644,6 +2707,10 @@ pub(crate) mod tests {
                 WorkspaceResult::resume(&ws.path, &receipt),
                 Err(ResumeBlock::RevisionChanged)
             ));
+            assert!(
+                crate::cli::blocked_resume_without_prompt(&ws.path, &receipt)
+                    .contains("branch or base commit")
+            );
         }
         drop(ws);
         fs::remove_dir_all(root).unwrap();
@@ -2678,8 +2745,13 @@ pub(crate) mod tests {
             error
         };
         assert_eq!(inspect(), GitError::Limit);
+        assert!(crate::cli::blocked_resume_without_prompt(&ws.path, &receipt).contains("64 KiB"));
         fs::write(checkout.join(".git/index"), "broken index").unwrap();
         assert_eq!(inspect(), GitError::Unavailable);
+        assert!(
+            crate::cli::blocked_resume_without_prompt(&ws.path, &receipt)
+                .contains("Could not verify checkout")
+        );
         drop(ws);
         fs::remove_dir_all(root).unwrap();
     }
@@ -3163,10 +3235,14 @@ pub(crate) mod tests {
         let ws =
             create_workspace_from_source(&repo, &old, &preview, source.to_str().unwrap()).unwrap();
         assert_eq!(load_plan(&ws.plan_path).unwrap(), old);
-        let err = WorkspaceResult::resume(&ws.path, &ws.receipt().unwrap())
+        let receipt = ws.receipt().unwrap();
+        GIT_CALLS.with(|calls| calls.set(0));
+        let err = WorkspaceResult::resume(&ws.path, &receipt)
             .unwrap_err()
             .message();
         assert!(err.contains("older plan") && err.contains("fresh copy"));
+        assert!(crate::cli::blocked_resume_without_prompt(&ws.path, &receipt).contains(&err));
+        GIT_CALLS.with(|calls| assert_eq!(calls.get(), 0));
         assert!(ws.plan_path.exists());
         drop(ws);
         let _ = fs::remove_dir_all(source);

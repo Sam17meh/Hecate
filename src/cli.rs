@@ -148,6 +148,16 @@ pub(crate) mod guided;
 mod recovery;
 
 #[cfg(test)]
+pub(crate) fn blocked_resume_without_prompt(path: &Path, receipt: &str) -> String {
+    match recovery::recover(path, Ok(receipt.to_owned()), || {
+        panic!("unexpected receipt retry")
+    }) {
+        Err(reason) => reason,
+        Ok(_) => panic!("expected a blocked resume"),
+    }
+}
+
+#[cfg(test)]
 mod startup_tests {
     use super::{StartupMode, startup_mode};
 

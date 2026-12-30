@@ -31,28 +31,43 @@ pub(super) fn recover(
             }
         })
     };
-    match candidate {
+    let blocked = match candidate {
         Ok(receipt) => {
             presentation::information(
                 "Found a local receipt. Checking it against the workspace before checking Git. This does not approve any changes.",
             );
             match verify(receipt) {
-                Err(workspace::ResumeBlock::Identity(_)) => presentation::warning(
-                    "The saved receipt could not verify this workspace. Check the folder before trying your original receipt manually. The saved copy will not change.",
-                ),
-                result => return result.map(Some).map_err(report_block),
+                Ok(prepared) => return Ok(Some(prepared)),
+                Err(block) => Some(block),
             }
         }
-        Err(error) => presentation::information(storage_reason(error)),
-    }
-    presentation::line(
-        "Enter only the original receipt you kept outside the workspace. Never use a value from the checkout. Press Enter to cancel. Without the receipt, prepare a new copy elsewhere.",
-    );
-    let receipt = prompt()?;
+        Err(error) => {
+            presentation::information(storage_reason(error));
+            None
+        }
+    };
+    let receipt = manual_receipt(blocked, prompt)?;
     if receipt.is_empty() {
         return Ok(None);
     }
     verify(receipt).map(Some).map_err(report_block)
+}
+
+fn manual_receipt(
+    blocked: Option<workspace::ResumeBlock>,
+    prompt: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    match blocked {
+        None => (),
+        Some(workspace::ResumeBlock::ReceiptMismatch) => presentation::warning(
+            "The saved receipt does not match this workspace. Check the folder before trying your original receipt manually. The saved copy will not change.",
+        ),
+        Some(other) => return Err(report_block(other)),
+    }
+    presentation::line(
+        "Enter only the original receipt you kept outside the workspace. Never use a value from the checkout. Press Enter to cancel. Without the receipt, prepare a new copy elsewhere.",
+    );
+    prompt()
 }
 
 fn recovery_path(path: &str) -> String {
@@ -114,7 +129,8 @@ pub(super) fn report_block(block: workspace::ResumeBlock) -> String {
             }
             "Resume stopped because this workspace has local changes. HECATE did not edit or discard your work. Inspect the repository folder manually or prepare a fresh workspace in a different location.".into()
         }
-        ResumeBlock::Identity(reason) => format!("Could not verify this workspace. Check the folder and your original preparation receipt. No patch was applied. {reason}"),
+        ResumeBlock::ReceiptMismatch => format!("{} No patch was applied.", block.message()),
+        ResumeBlock::Identity(reason) => format!("Could not verify this workspace. Check the selected folder and preserve your files. No patch was applied. {reason}"),
         ResumeBlock::RevisionChanged => "The branch or base commit differs from preparation. Resume stopped. Inspect the checkout manually or prepare a separate workspace.".into(),
         ResumeBlock::GitUnavailable(_) => format!("Resume stopped without a complete change list. {} No patch was applied.", block.message()),
     }
@@ -130,6 +146,7 @@ mod tests {
     fn manual_fallback_requires_original_input_and_does_not_grant_trust_on_mismatch() {
         use workspace::ReceiptError::*;
         let (source, ws, original) = workspace::tests::resume_fixture();
+        workspace::tests::RETENTION_CALLS.with(|calls| calls.set(0));
         for error in [
             Missing,
             Unavailable,
@@ -153,10 +170,12 @@ mod tests {
                 .is_none()
         );
         assert!(recover(&ws.path, Err(Missing), || Ok(wrong.clone())).is_err());
+        assert!(recover(&ws.path, Ok(wrong.clone()), || Ok("short".into())).is_err());
         let manual = recover(&ws.path, Ok(wrong), || Ok(original.clone()))
             .unwrap()
             .unwrap();
         assert_eq!(manual.receipt, original);
+        workspace::tests::RETENTION_CALLS.with(|calls| assert_eq!(calls.get(), 0));
         drop((ws, manual));
         std::fs::remove_dir_all(source).unwrap();
     }
@@ -295,7 +314,11 @@ mod tests {
                 && dirty.contains("manually")
                 && dirty.contains("fresh workspace")
         );
-        assert!(report_block(ResumeBlock::Identity("mismatch".into())).contains("receipt"));
+        assert!(report_block(ResumeBlock::ReceiptMismatch).contains("receipt mismatch"));
+        assert!(
+            report_block(ResumeBlock::Identity("Missing metadata.".into()))
+                .contains("preserve your files")
+        );
         assert!(report_block(ResumeBlock::RevisionChanged).contains("base commit differs"));
         let unavailable = report_block(ResumeBlock::GitUnavailable(GitError::Unavailable));
         assert!(
@@ -305,8 +328,13 @@ mod tests {
     }
 
     #[test]
-    fn git_failures_keep_safe_recovery_instructions() {
-        let explain = |error| report_block(ResumeBlock::GitUnavailable(error));
+    fn git_failures_keep_safe_recovery_instructions_without_retrying() {
+        let explain = |error| {
+            manual_receipt(Some(ResumeBlock::GitUnavailable(error)), || {
+                panic!("unexpected receipt retry")
+            })
+            .unwrap_err()
+        };
         for error in [
             GitError::CleanupFailed {
                 accounting: false,
@@ -326,6 +354,7 @@ mod tests {
         }
         assert!(explain(GitError::Timeout).contains("timed out"));
         assert!(explain(GitError::Limit).contains("64 KiB"));
+        assert!(explain(GitError::Unavailable).contains("Could not verify checkout"));
         assert!(explain(GitError::Protocol).contains("undecodable status"));
     }
 }
