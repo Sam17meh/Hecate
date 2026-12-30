@@ -48,11 +48,11 @@ pub(super) fn start(repository: &str, number: u64) -> Result<(), String> {
             path.display()
         );
         information(
-            "To continue here, the saved scope and revision must match today's review. For a new copy set HECATE_WORKSPACE_DIR to a different folder.",
+            "An interrupted setup can leave an incomplete folder. Resume verifies the receipt and checks for local changes. The saved scope and revision must match today's review. For a fresh copy, set HECATE_WORKSPACE_DIR to a different folder.",
         );
         if terminal::menu::choose(
             "Existing workspace",
-            &["Resume and verify this workspace", "Stop"],
+            &["Check whether this workspace can resume", "Stop"],
             1,
         )? == Some(0)
         {
@@ -66,10 +66,9 @@ pub(super) fn start(repository: &str, number: u64) -> Result<(), String> {
         information("Stopped. No workspace was created or changed.");
         return Ok(());
     }
-    let Some((workspace, receipt)) = prepare_reviewed_workspace(repo, &plan, input, Some(&root), Preparation::Guided)
-        .map_err(|e| {
-            format!("{e}. Preparation stopped. No patch was applied. Preserve any files left behind. Check Git and folder permissions before retrying.")
-        })? else {
+    let Some((workspace, receipt)) =
+        prepare_reviewed_workspace(repo, &plan, input, Some(&root), Preparation::Guided)?
+    else {
         return Ok(());
     };
     let prepared = PreparedContribution {

@@ -23,6 +23,7 @@ mod receipts;
 pub(crate) enum ReceiptError {
     Missing,
     Unavailable,
+    NotBelowRoot,
     Unsafe,
     Corrupt,
     Conflict,
@@ -520,7 +521,7 @@ pub(crate) fn workspace_destination(
             }
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(format!(
-                    "Cannot inspect workspace parent {}: {e}",
+                    "Cannot inspect workspace parent {}. Check folder permissions.",
                     directory.display()
                 ));
             }
@@ -535,6 +536,13 @@ pub(crate) fn workspace_destination(
     })
 }
 
+fn existing_destination(path: &Path) -> String {
+    format!(
+        "A destination already exists at {} and will not be overwritten. Preparation may be incomplete. If this is your issue folder, choose Resume to verify it with the original receipt. Otherwise keep it and prepare a separate copy with --workspace-dir.",
+        path.display()
+    )
+}
+
 pub fn preview_workspace(
     repository: &GitHubRepository,
     issue_number: u64,
@@ -544,18 +552,13 @@ pub fn preview_workspace(
     let path = &preview.path;
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
+        Err(_) => {
             return Err(format!(
-                "Cannot inspect workspace destination {}: {e}",
+                "Cannot inspect workspace destination {}. Check folder permissions.",
                 path.display()
             ));
         }
-        Ok(_) => {
-            return Err(format!(
-                "Workspace already exists at {}; it will not be overwritten",
-                path.display()
-            ));
-        }
+        Ok(_) => return Err(existing_destination(path)),
     }
     Ok(preview)
 }
@@ -663,9 +666,9 @@ fn create_workspace_from_source(
         .file_name()
         .ok_or_else(|| "Workspace path has no final component".to_string())?
         .to_os_string();
-    fs::create_dir_all(parent_path).map_err(|error| {
+    fs::create_dir_all(parent_path).map_err(|_| {
         format!(
-            "Could not create workspace parent at {}: {error}",
+            "Could not create workspace parent at {}. Check folder permissions.",
             parent_path.display()
         )
     })?;
@@ -673,9 +676,9 @@ fn create_workspace_from_source(
     // relative to this handle. The local-CLI threat model excludes a malicious concurrent actor
     // with write access to this parent; mkdir and subsequent no-follow open are not atomic.
     let workspace_parent_capability = Dir::open_ambient_dir(parent_path, ambient_authority())
-        .map_err(|error| {
+        .map_err(|_| {
             format!(
-                "Could not open selected workspace parent at {}: {error}",
+                "Could not open selected workspace parent at {}. Check folder permissions.",
                 parent_path.display()
             )
         })?;
@@ -683,13 +686,10 @@ fn create_workspace_from_source(
         .create_dir(Path::new(&workspace_name))
         .map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
-                format!(
-                    "Workspace already exists at {}; it will not be overwritten",
-                    preview.path.display()
-                )
+                existing_destination(&preview.path)
             } else {
                 format!(
-                    "Could not reserve workspace {}: {error}",
+                    "Could not reserve workspace {}. Check folder permissions.",
                     preview.path.display()
                 )
             }
@@ -702,25 +702,25 @@ fn create_workspace_from_source(
         "new workspace",
     )?;
 
-    workspace_capability
-        .create_dir(".hecate")
-        .map_err(|error| {
-            format!(
-                "Workspace was reserved at {}, but metadata directory creation failed: {error}",
-                preview.path.display()
-            )
-        })?;
+    workspace_capability.create_dir(".hecate").map_err(|_| {
+        format!(
+            "Workspace was reserved at {}, but metadata directory creation failed.",
+            preview.path.display()
+        )
+    })?;
     let metadata_capability = open_prepared_directory(
         &workspace_capability,
         OsStr::new(".hecate"),
         "workspace metadata",
     )?;
-    metadata_capability.create_dir("hooks-disabled").map_err(|error| {
-        format!(
-            "Workspace was reserved at {}, but Git hook isolation could not be prepared: {error}",
-            preview.path.display()
-        )
-    })?;
+    metadata_capability
+        .create_dir("hooks-disabled")
+        .map_err(|_| {
+            format!(
+                "Workspace was reserved at {}, but Git hook isolation could not be prepared.",
+                preview.path.display()
+            )
+        })?;
 
     ensure_preparation_bindings(
         parent_path,
@@ -776,7 +776,7 @@ fn create_workspace_from_source(
 
     let checkout_capability =
         open_dir_child_nofollow(&workspace_capability, OsStr::new("repository"))
-            .map_err(|error| format!("Could not retain checkout capability: {error}"))?;
+            .map_err(|_| "Could not safely open the new checkout")?;
     ensure_directory_entry_identity(
         &workspace_capability,
         OsStr::new("repository"),
@@ -1335,9 +1335,10 @@ fn write_child_new(parent: &Dir, name: &OsStr, bytes: &[u8]) -> Result<(), Strin
     options.write(true).create_new(true);
     let mut file = parent
         .open_with(Path::new(name), &options)
-        .map_err(|error| format!("Could not create HECATE metadata file exclusively: {error}"))?;
-    file.write_all(bytes)
-        .map_err(|error| format!("Could not write HECATE metadata through its capability: {error}"))
+        .map_err(|_| "Could not create HECATE metadata file exclusively")?;
+    file.write_all(bytes).map_err(|_| {
+        "Could not finish writing HECATE metadata. Check permissions and free space.".into()
+    })
 }
 
 fn verify_child_bytes(
@@ -2003,13 +2004,7 @@ fn ensure_success(operation: &str, output: Output) -> Result<Output, String> {
     if output.status.success() {
         return Ok(output);
     }
-    let detail = String::from_utf8_lossy(&output.stderr);
-    let detail = detail.trim();
-    Err(format!(
-        "Git could not {operation} (exit {}): {}",
-        output.status,
-        detail.chars().take(600).collect::<String>()
-    ))
+    Err(format!("Git could not {operation} ({}).", output.status))
 }
 
 #[cfg(test)]
@@ -2019,7 +2014,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     thread_local! {
-        pub(super) static GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(crate) static GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(crate) static RETENTION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
@@ -3160,6 +3155,7 @@ pub(crate) mod tests {
         fs::write(preview.path.join("user-data.txt"), "keep").unwrap();
         let error = create_workspace(&repository, 123, &plan(), &root, true).unwrap_err();
         assert!(error.contains("will not be overwritten"));
+        assert!(error.contains("Resume") && error.contains("--workspace-dir"));
         assert_eq!(
             fs::read_to_string(preview.path.join("user-data.txt")).unwrap(),
             "keep"
@@ -3210,7 +3206,22 @@ pub(crate) mod tests {
             create_workspace_from_source(&repository, &plan(), &preview, source.to_str().unwrap())
                 .unwrap_err();
         assert!(error.contains("Git could not clone repository"));
+        assert!(!error.contains("fatal:"));
         assert!(preview.path.is_dir());
+        let notes = preview.path.join("notes.txt");
+        fs::write(&notes, "keep").unwrap();
+        GIT_CALLS.with(|calls| calls.set(0));
+        let retry = prepare_with(
+            &plan(),
+            None,
+            |p| create_workspace(&repository, 123, p, &root, true),
+            |_| panic!("must not publish a receipt after failed setup"),
+        );
+        assert!(matches!(retry, Err(message) if message.contains("already exists")));
+        let blocked = crate::cli::blocked_resume_without_prompt(&preview.path, &"a".repeat(64));
+        assert!(blocked.contains("preserve your files") && blocked.contains("new copy"));
+        GIT_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        assert_eq!(fs::read_to_string(notes).unwrap(), "keep");
         assert!(!preview.path.join(".hecate/plan-v1.json").exists());
         assert!(!preview.path.join(".hecate/workspace-v1.json").exists());
         let _ = fs::remove_dir_all(source);

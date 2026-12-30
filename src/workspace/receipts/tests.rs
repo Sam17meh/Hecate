@@ -44,7 +44,7 @@ impl Drop for Fixture {
 fn new_preparation_round_trips_only_under_the_selected_root_before_git() {
     use crate::workspace::{
         WorkspaceResult, load_plan, prepare_with,
-        tests::{GIT_CALLS, resume_fixture},
+        tests::{GIT_CALLS, RETENTION_CALLS, resume_fixture},
     };
     let f = Fixture::new();
     let (source, ws, original) = resume_fixture();
@@ -56,12 +56,36 @@ fn new_preparation_round_trips_only_under_the_selected_root_before_git() {
     prepared.retention.unwrap();
     let path = &prepared.workspace.path;
     assert_eq!(prepared.receipt, original);
-    assert_eq!(lookup_at(&f.base, &f.root, path), Err(Error::Unsafe));
+    RETENTION_CALLS.with(|calls| calls.set(0));
+    let store = Store::at(&f.base, &root, path, false).unwrap();
+    let before = store.existing().unwrap();
+    for wrong in [&f.root, path] {
+        assert_eq!(lookup_at(&f.base, wrong, path), Err(Error::NotBelowRoot));
+    }
+    assert_eq!(
+        lookup_at(&f.base, &f.temp.join("missing"), path),
+        Err(Error::Unsafe)
+    );
     let candidate = lookup_at(&f.base, &root, path).unwrap();
     assert_eq!(candidate, original);
     GIT_CALLS.with(|calls| assert_eq!(calls.get(), 0));
     WorkspaceResult::resume(path, &candidate).unwrap();
     GIT_CALLS.with(|calls| assert!(calls.get() > 0));
+    RETENTION_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+    assert_eq!(store.existing().unwrap(), before);
+    let mut partial = fs::read(&prepared.workspace.plan_path).unwrap();
+    partial.truncate(partial.len() / 2);
+    fs::write(&prepared.workspace.plan_path, &partial).unwrap();
+    GIT_CALLS.with(|calls| calls.set(0));
+    let candidate = lookup_at(&f.base, &root, path).unwrap();
+    assert!(matches!(
+        WorkspaceResult::resume(path, &candidate),
+        Err(crate::workspace::ResumeBlock::ReceiptMismatch)
+    ));
+    GIT_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+    RETENTION_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+    assert_eq!(store.existing().unwrap(), before);
+    assert_eq!(store.dir.entries().unwrap().count(), 1);
     drop(prepared.workspace);
     fs::remove_dir_all(source).unwrap();
 }

@@ -6,12 +6,38 @@ pub(super) fn storage_reason(error: workspace::ReceiptError) -> &'static str {
     match error {
         Missing => "No saved receipt was found.",
         Unavailable => "Local receipt storage is unavailable.",
+        NotBelowRoot => {
+            "The selected folder is not below the current workspace root. It may have been prepared under a different root."
+        }
         Unsafe => "HECATE could not verify the workspace root or local receipt storage.",
         Corrupt => "The saved receipt is damaged. HECATE did not replace it.",
         Conflict => "A different saved receipt already exists. HECATE did not replace it.",
         Publication => "HECATE could not confirm that the receipt was saved.",
         #[cfg(not(windows))]
         Unsupported => "This platform requires a manual preparation receipt.",
+    }
+}
+
+fn lookup_guidance(error: workspace::ReceiptError) {
+    use workspace::ReceiptError::{NotBelowRoot, Unsafe};
+    let check_root = matches!(error, NotBelowRoot | Unsafe);
+    let missing = error == workspace::ReceiptError::Missing;
+    presentation::information(storage_reason(error));
+    if missing {
+        presentation::line(
+            "A folder can remain even if preparation stopped early. Resume cannot finish an incomplete setup.",
+        );
+    }
+    if check_root {
+        presentation::line(
+            "If you used a custom root, press Enter to cancel and retry with the original root folder.",
+        );
+        presentation::line(
+            r#"hecate resume "<issue-workspace>" --workspace-dir "<original-root>""#,
+        );
+        presentation::line(
+            "Or restore the original HECATE_WORKSPACE_DIR value and try Resume again.",
+        );
     }
 }
 
@@ -42,7 +68,7 @@ pub(super) fn recover(
             }
         }
         Err(error) => {
-            presentation::information(storage_reason(error));
+            lookup_guidance(error);
             None
         }
     };
@@ -65,7 +91,7 @@ fn manual_receipt(
         Some(other) => return Err(report_block(other)),
     }
     presentation::line(
-        "Enter only the original receipt you kept outside the workspace. Never use a value from the checkout. Press Enter to cancel. Without the receipt, prepare a new copy elsewhere.",
+        "Enter only the original receipt you kept outside the workspace. Never use a value from the checkout. Press Enter to cancel. If you cannot recover the receipt, prepare a new copy elsewhere.",
     );
     prompt()
 }
@@ -130,7 +156,7 @@ pub(super) fn report_block(block: workspace::ResumeBlock) -> String {
             "Resume stopped because this workspace has local changes. HECATE did not edit or discard your work. Inspect the repository folder manually or prepare a fresh workspace in a different location.".into()
         }
         ResumeBlock::ReceiptMismatch => format!("{} No patch was applied.", block.message()),
-        ResumeBlock::Identity(reason) => format!("Could not verify this workspace. Check the selected folder and preserve your files. No patch was applied. {reason}"),
+        ResumeBlock::Identity(reason) => format!("Could not verify this workspace. {reason} Check that you selected the issue folder containing .hecate and repository. If preparation was incomplete, preserve your files and prepare a new copy in a different root. No patch was applied."),
         ResumeBlock::RevisionChanged => "The branch or base commit differs from preparation. Resume stopped. Inspect the checkout manually or prepare a separate workspace.".into(),
         ResumeBlock::GitUnavailable(_) => format!("Resume stopped without a complete change list. {} No patch was applied.", block.message()),
     }
@@ -143,6 +169,48 @@ mod tests {
     use workspace::{LocalChange, ResumeBlock};
 
     #[test]
+    fn custom_root_guidance_distinguishes_containment_from_unverified_paths() {
+        use workspace::ReceiptError::{NotBelowRoot, Unsafe};
+        // A second exact libtest filter marks only this subprocess.
+        const CHILD: &str = "hecate-root-guidance-child";
+        if std::env::args_os().any(|arg| arg == CHILD) {
+            for error in [NotBelowRoot, Unsafe] {
+                assert!(
+                    recover(std::path::Path::new("unused"), Err(error), || Ok(
+                        String::new()
+                    ))
+                    .unwrap()
+                    .is_none()
+                );
+            }
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                CHILD,
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let (outside, unsafe_path) = text
+            .split_once("HECATE could not verify the workspace root")
+            .unwrap();
+        assert!(outside.contains("may have been prepared under a different root"));
+        assert!(!unsafe_path.contains("different root"));
+        for message in [outside, unsafe_path] {
+            assert!(message.contains(
+                r#"hecate resume "<issue-workspace>" --workspace-dir "<original-root>""#
+            ));
+            assert!(message.contains("HECATE_WORKSPACE_DIR"));
+            assert!(message.contains("Press Enter to cancel"));
+        }
+    }
+
+    #[test]
     fn manual_fallback_requires_original_input_and_does_not_grant_trust_on_mismatch() {
         use workspace::ReceiptError::*;
         let (source, ws, original) = workspace::tests::resume_fixture();
@@ -150,6 +218,7 @@ mod tests {
         for error in [
             Missing,
             Unavailable,
+            NotBelowRoot,
             Unsafe,
             Corrupt,
             Conflict,
@@ -178,6 +247,85 @@ mod tests {
         workspace::tests::RETENTION_CALLS.with(|calls| assert_eq!(calls.get(), 0));
         drop((ws, manual));
         std::fs::remove_dir_all(source).unwrap();
+    }
+
+    #[test]
+    fn restart_after_preparation_requires_verification_and_new_decisions() {
+        let (root, ws, receipt) = workspace::tests::resume_fixture();
+        let path = ws.path.clone();
+        let plan = std::fs::read(&ws.plan_path).unwrap();
+        drop(ws);
+        workspace::tests::RETENTION_CALLS.with(|calls| calls.set(0));
+        let resumed = recover(&path, Ok(receipt), || panic!("unexpected prompt"))
+            .unwrap()
+            .unwrap();
+        assert!(resumed.resumed && resumed.checked_at.is_none());
+        assert_eq!(resumed.workspace.path, path);
+        assert_eq!(std::fs::read(&resumed.workspace.plan_path).unwrap(), plan);
+        workspace::tests::RETENTION_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        drop(resumed);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restart_with_only_a_partial_plan_preserves_files_and_cannot_resume() {
+        use std::fs;
+        let root = workspace::tests::test_root();
+        let path = root.join("issue-42");
+        fs::create_dir_all(path.join("repository")).unwrap();
+        fs::create_dir_all(path.join(".hecate")).unwrap();
+        let plan = path.join(".hecate/plan-v1.json");
+        fs::write(&plan, b"{").unwrap();
+        workspace::tests::RETENTION_CALLS.with(|calls| calls.set(0));
+        let attempt = |input: &str| {
+            recover(&path, Err(workspace::ReceiptError::Missing), || {
+                Ok(input.into())
+            })
+        };
+        assert!(attempt("").unwrap().is_none());
+        assert!(matches!(attempt("short"), Err(e) if e.contains("full preparation receipt")));
+        let Err(message) = attempt(&"a".repeat(64)) else {
+            panic!("partial workspace accepted");
+        };
+        assert!(message.contains("workspace manifest") && message.contains("new copy"));
+        assert_eq!(fs::read(plan).unwrap(), b"{");
+        assert!(!path.join(".hecate/workspace-v1.json").exists());
+        workspace::tests::RETENTION_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restart_with_truncated_plan_rejects_even_the_original_manual_receipt() {
+        use std::fs;
+        use workspace::tests::{GIT_CALLS, RETENTION_CALLS};
+        let (root, ws, receipt) = workspace::tests::resume_fixture();
+        let path = ws.path.clone();
+        let plan = ws.plan_path.clone();
+        let manifest = path.join(".hecate/workspace-v1.json");
+        let original_manifest = fs::read(&manifest).unwrap();
+        let mut partial = fs::read(&plan).unwrap();
+        drop(ws);
+        partial.truncate(partial.len() / 2);
+        fs::write(&plan, &partial).unwrap();
+        GIT_CALLS.with(|calls| calls.set(0));
+        RETENTION_CALLS.with(|calls| calls.set(0));
+
+        // The commitment covers the raw plan bytes before plan decoding.
+        assert!(matches!(
+            workspace::WorkspaceResult::resume(&path, &receipt),
+            Err(ResumeBlock::ReceiptMismatch)
+        ));
+        let mut prompted = false;
+        let result = recover(&path, Ok(receipt.clone()), || {
+            prompted = true;
+            Ok(receipt)
+        });
+        assert!(prompted && result.is_err());
+        GIT_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        RETENTION_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        assert_eq!(fs::read(manifest).unwrap(), original_manifest);
+        assert_eq!(fs::read(plan).unwrap(), partial);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -149,7 +149,7 @@ impl Store {
         let root_id = id(&root_dir)?;
         let (_workspace, chain) = walk(workspace)?;
         if !chain.starts_with(&roots) || chain.len() <= roots.len() {
-            return Err(Error::Unsafe);
+            return Err(Error::NotBelowRoot);
         }
         let leaf = workspace.file_name().ok_or(Error::Unsafe)?;
         let name = record_name(&chain[chain.len() - 2..], leaf)?;

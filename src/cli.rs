@@ -1323,7 +1323,7 @@ fn prepare_reviewed_workspace(
     let root = workspace_root
         .map(Path::to_owned)
         .unwrap_or_else(workspace::default_workspace_root);
-    let root = std::path::absolute(root).map_err(|e| format!("Invalid workspace root: {e}"))?;
+    let root = std::path::absolute(root).map_err(|_| "Check the workspace root path.")?;
     let preview = workspace::preview_workspace(repository, issue_number, &root)?;
     terminal::presentation::section_title("HECATE — ISOLATED WORKSPACE PREPARATION");
     safe_line!(
@@ -1408,6 +1408,7 @@ fn prepare_reviewed_workspace(
             "Preparing the clone and verifying its branch, revision and files...",
         );
         workspace::prepare_approved(repository, issue_number, plan, patch_input, &root)
+            .map_err(|reason| format!("Preparation stopped. {reason} No patch was applied. Keep any files left behind. Check Git access and folder permissions. If setup was incomplete, prepare a new copy in a different root."))
     })?;
     let Some(result) = result else {
         return Ok(None);
@@ -1550,7 +1551,7 @@ fn resume_checked(
     prepared.checked_at = expected.map(|(_, _, at)| at);
     let plan = &prepared.plan;
     let ws = &prepared.workspace;
-    terminal::presentation::section_title("Prepared contribution");
+    terminal::presentation::section_title("Workspace verified");
     safe_line!(
         "{} • #{} {}",
         plan.repository_url,
@@ -1560,7 +1561,7 @@ fn resume_checked(
     safe_line!("Workspace: {}", ws.path.display());
     safe_line!("Branch: {} • Base: {}", ws.branch, ws.commit);
     safe_line!(
-        "Receipt, workspace identity, branch and base commit verified. Git reports a clean checkout. You can inspect it offline. Generation and patch approval require a current GitHub check and your separate decisions."
+        "Receipt, workspace identity, branch and base commit verified. Git reports a clean checkout. You can inspect it offline. Previous approvals do not carry over. Generation and patch approval require a current GitHub check and your separate decisions."
     );
     if detailed {
         print_plan_overview(plan);
