@@ -239,6 +239,7 @@ fn guided_plan_to_mock_proposal_rejection_resume_and_verified_local_edit() {
     let receipt = workspace.receipt().unwrap();
     let target = workspace.checkout_path.join("guide.md");
     let prepared = PreparedContribution {
+        receipt: receipt.clone(),
         plan,
         workspace,
         resumed: false,

@@ -11,7 +11,10 @@ fn dispatch_with(command: Command, executor: &mut impl CommandExecutor) -> Resul
             repository,
             issue_number,
         } => executor.start(repository, issue_number),
-        Command::Resume { workspace } => executor.resume(workspace),
+        Command::Resume {
+            workspace,
+            workspace_dir,
+        } => executor.resume(workspace, workspace_dir),
         Command::Inspect { repository } => executor.inspect(repository),
         Command::Discover { repository } => executor.discover(repository),
         Command::Plan {
@@ -35,7 +38,7 @@ fn dispatch_with(command: Command, executor: &mut impl CommandExecutor) -> Resul
 
 trait CommandExecutor {
     fn start(&mut self, repository: String, issue_number: u64) -> Result<(), String>;
-    fn resume(&mut self, workspace: PathBuf) -> Result<(), String>;
+    fn resume(&mut self, workspace: PathBuf, root: Option<PathBuf>) -> Result<(), String>;
     fn inspect(&mut self, repository: String) -> Result<(), String>;
     fn discover(&mut self, repository: String) -> Result<(), String>;
     fn plan(&mut self, repository: String, issue_number: u64) -> Result<(), String>;
@@ -70,8 +73,9 @@ impl CommandExecutor for CliExecutor {
     fn start(&mut self, repository: String, issue_number: u64) -> Result<(), String> {
         super::guided::start(&repository, issue_number)
     }
-    fn resume(&mut self, workspace: PathBuf) -> Result<(), String> {
-        super::resume(&workspace).map_err(|error| crate::contribution_cli::safe_cli_error(&error))
+    fn resume(&mut self, workspace: PathBuf, root: Option<PathBuf>) -> Result<(), String> {
+        super::resume(&workspace, root.as_deref())
+            .map_err(|error| crate::contribution_cli::safe_cli_error(&error))
     }
     fn inspect(&mut self, repository: String) -> Result<(), String> {
         if Path::new(&repository).is_dir() {
@@ -132,7 +136,7 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum Invocation {
         Start(String, u64),
-        Resume(PathBuf),
+        Resume(PathBuf, Option<PathBuf>),
         Inspect(String),
         Discover(String),
         Plan(String, u64),
@@ -148,8 +152,8 @@ mod tests {
             self.0.push(Invocation::Start(repository, issue_number));
             Ok(())
         }
-        fn resume(&mut self, workspace: PathBuf) -> Result<(), String> {
-            self.0.push(Invocation::Resume(workspace));
+        fn resume(&mut self, workspace: PathBuf, root: Option<PathBuf>) -> Result<(), String> {
+            self.0.push(Invocation::Resume(workspace, root));
             Ok(())
         }
         fn inspect(&mut self, repository: String) -> Result<(), String> {
@@ -209,6 +213,7 @@ mod tests {
             },
             Command::Resume {
                 workspace: workspace.clone(),
+                workspace_dir: Some("alternate".into()),
             },
             Command::Inspect {
                 repository: "local repo".into(),
@@ -249,7 +254,7 @@ mod tests {
             executor.0,
             vec![
                 Invocation::Start("owner/repo".into(), 42),
-                Invocation::Resume(workspace.clone()),
+                Invocation::Resume(workspace.clone(), Some("alternate".into())),
                 Invocation::Inspect("local repo".into()),
                 Invocation::Discover("owner/repo".into()),
                 Invocation::Plan("owner/repo".into(), 17),
@@ -273,7 +278,7 @@ mod tests {
             fn start(&mut self, _: String, _: u64) -> Result<(), String> {
                 unreachable!()
             }
-            fn resume(&mut self, _: PathBuf) -> Result<(), String> {
+            fn resume(&mut self, _: PathBuf, _: Option<PathBuf>) -> Result<(), String> {
                 unreachable!()
             }
             fn inspect(&mut self, _: String) -> Result<(), String> {

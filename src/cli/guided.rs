@@ -52,31 +52,34 @@ pub(super) fn start(repository: &str, number: u64) -> Result<(), String> {
         );
         if terminal::menu::choose(
             "Existing workspace",
-            &["Resume with my saved receipt", "Stop"],
+            &["Resume and verify this workspace", "Stop"],
             1,
         )? == Some(0)
         {
-            return super::resume_checked(&path, Some((&plan, &repo.commit, checked_at)), detailed);
+            return super::resume_checked(
+                &path,
+                &root,
+                Some((&plan, &repo.commit, checked_at)),
+                detailed,
+            );
         }
         information("Stopped. No workspace was created or changed.");
         return Ok(());
     }
-    let Some(workspace) = prepare_reviewed_workspace(repo, &plan, input, Some(&root), Preparation::Guided)
+    let Some((workspace, receipt)) = prepare_reviewed_workspace(repo, &plan, input, Some(&root), Preparation::Guided)
         .map_err(|e| {
             format!("{e}. Preparation stopped. No patch was applied. Preserve any files left behind. Check Git and folder permissions before retrying.")
         })? else {
         return Ok(());
     };
     let prepared = PreparedContribution {
+        receipt,
         workspace,
         plan,
         resumed: false,
         checked_at: Some(checked_at),
     };
-    let receipt = prepared.workspace.receipt().map_err(|e| {
-        format!("Workspace created but the receipt is unavailable. No patch was applied. Preserve the folder. {e}")
-    })?;
-    super::proposal_menu(&prepared, &receipt, detailed)
+    super::proposal_menu(&prepared, detailed)
 }
 
 pub(super) fn same_scope(

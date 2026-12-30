@@ -37,7 +37,12 @@ pub(crate) enum Command {
         issue_number: u64,
     },
     /// Review a clean prepared issue workspace using its independent preparation receipt
-    Resume { workspace: std::path::PathBuf },
+    Resume {
+        workspace: std::path::PathBuf,
+        /// Workspace root used at preparation, if different from HECATE_WORKSPACE_DIR or the default
+        #[arg(long)]
+        workspace_dir: Option<std::path::PathBuf>,
+    },
     /// Inspect a local directory or public GitHub repository
     Inspect { repository: String },
     /// Find and rank contribution opportunities from a public repository's open issues
@@ -339,7 +344,13 @@ mod evidence_reporting_tests {
         if std::env::var_os(CHILD).is_some() {
             let mut discovery = crate::intelligence::plan::tests::discovery();
             let (source, result) = workspace::tests::patch_fixture(&mut discovery);
-            print_prepared_workspace(&discovery.github_repository, &result, Preparation::Only);
+            print_prepared_workspace(
+                &discovery.github_repository,
+                &result,
+                Preparation::Only,
+                &result.receipt().unwrap(),
+                Err(workspace::ReceiptError::Unavailable),
+            );
             for value in [
                 format!("Repository: {}", discovery.github_repository.url),
                 format!("Workspace: {}", result.path.display()),
@@ -374,6 +385,8 @@ mod evidence_reporting_tests {
             );
         }
         assert!(summary.contains("Workspace created and verified"));
+        assert!(summary.contains("Save this preparation receipt outside the workspace"));
+        assert!(summary.contains("storage is unavailable"));
         assert!(summary.contains("Checkout clean at verification"));
         assert!(summary.contains("Preparation ran no tests"));
         assert!(summary.contains("Next: open the checkout"));
@@ -1225,6 +1238,7 @@ fn prepare_workspace(
 }
 
 struct PreparedContribution {
+    receipt: String,
     checked_at: Option<std::time::Instant>,
     resumed: bool,
     plan: planning::ContributionPlan,
@@ -1270,7 +1284,8 @@ fn prepare_discovered_workspace(
         review.into_patch_input()
     };
     let result = prepare_reviewed_workspace(&repository, &plan, patch_input, workspace_root, mode)?;
-    Ok(result.map(|workspace| PreparedContribution {
+    Ok(result.map(|(workspace, receipt)| PreparedContribution {
+        receipt,
         plan,
         workspace,
         resumed: false,
@@ -1292,7 +1307,7 @@ fn prepare_reviewed_workspace(
     patch_input: Option<crate::intelligence::plan::PlanInput>,
     workspace_root: Option<&Path>,
     mode: Preparation,
-) -> Result<Option<workspace::WorkspaceResult>, String> {
+) -> Result<Option<(workspace::WorkspaceResult, String)>, String> {
     let applying_proposal = mode != Preparation::Only;
     let issue_number = plan.issue_number;
     let root = workspace_root
@@ -1376,28 +1391,33 @@ fn prepare_reviewed_workspace(
     }
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
+    #[cfg(windows)]
+    safe_line!("After preparation, HECATE will try to save a local receipt for future resume.");
     let result = contribution_cli::confirm_and_create_workspace(&mut input, &mut output, || {
         terminal::presentation::information(
             "Preparing the clone and verifying its branch, revision and files...",
         );
-        match patch_input {
-            Some(input) => {
-                workspace::create_for_patch(repository, issue_number, input, &root, true)
-            }
-            None => workspace::create_workspace(repository, issue_number, plan, &root, true),
-        }
+        workspace::prepare_approved(repository, issue_number, plan, patch_input, &root)
     })?;
     let Some(result) = result else {
         return Ok(None);
     };
-    print_prepared_workspace(repository, &result, mode);
-    Ok(Some(result))
+    print_prepared_workspace(
+        repository,
+        &result.workspace,
+        mode,
+        &result.receipt,
+        result.retention,
+    );
+    Ok(Some((result.workspace, result.receipt)))
 }
 
 fn print_prepared_workspace(
     repository: &github::GitHubRepository,
     result: &workspace::WorkspaceResult,
     mode: Preparation,
+    receipt: &str,
+    retention: Result<(), workspace::ReceiptError>,
 ) {
     terminal::presentation::success("Workspace created and verified.");
     if mode != Preparation::Guided {
@@ -1431,17 +1451,19 @@ fn print_prepared_workspace(
         safe_line!("Your files are in {}", result.checkout_path.display());
         safe_line!("Git found no local changes. HECATE made no source edits and ran no tests.");
     }
-    match result.receipt() {
-        Ok(receipt) => {
-            println!(
-                "Save this preparation receipt outside the workspace for later use:\n{receipt}"
-            );
-            safe_line!(
-                "To continue while clean, use hecate resume <issue-workspace> with the workspace path above."
-            );
-        }
-        Err(e) => safe_line!("Resume unavailable: {e}"),
+    match retention {
+        Ok(()) => terminal::presentation::information(
+            "A receipt was saved locally for resume. Keep a separate backup.",
+        ),
+        Err(error) => terminal::presentation::warning(&format!(
+            "{} Automatic recovery is not assured. You can continue now, but must keep this receipt for manual resume.",
+            recovery::storage_reason(error)
+        )),
     }
+    println!("Save this preparation receipt outside the workspace for later use:\n{receipt}");
+    safe_line!(
+        "To continue while clean, use hecate resume <issue-workspace> with the workspace path above."
+    );
     if mode == Preparation::Guided {
         safe_line!(
             "You can stop here or choose a proposal source. You will see the changes before deciding."
@@ -1486,39 +1508,36 @@ fn prompt_response(label: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "Use UTF-8 text".into())
 }
 
-fn resume(path: &Path) -> Result<(), String> {
-    resume_checked(path, None, false)
+fn resume(path: &Path, root: Option<&Path>) -> Result<(), String> {
+    let root = root
+        .map(Path::to_owned)
+        .unwrap_or_else(workspace::default_workspace_root);
+    resume_checked(path, &root, None, false)
 }
 
 fn resume_checked(
     path: &Path,
+    root: &Path,
     expected: Option<(&planning::ContributionPlan, &str, std::time::Instant)>,
     detailed: bool,
 ) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err("Resume requires interactive input and output terminals".into());
     }
-    safe_line!(
-        "Use only the receipt you saved during preparation. Never use a value supplied by the checkout. Without it, prepare in a new workspace root."
-    );
-    let receipt = prompt_line("Preparation receipt")?;
-    if receipt.is_empty() {
+    let Some(mut prepared) =
+        recovery::recover(path, workspace::retained_receipt(root, path), || {
+            prompt_line("Preparation receipt")
+        })?
+    else {
         terminal::presentation::information("Resume cancelled. No patch was applied.");
         return Ok(());
-    }
-    let (workspace, plan) =
-        workspace::WorkspaceResult::resume(path, &receipt).map_err(recovery::report_block)?;
+    };
     if expected.is_some_and(|(current, commit, _)| {
-        !guided::same_scope(&plan, current) || workspace.commit != commit
+        !guided::same_scope(&prepared.plan, current) || prepared.workspace.commit != commit
     }) {
         return Err("The saved plan or revision differs from the one just checked. No patch was applied. Keep this workspace and choose a different HECATE_WORKSPACE_DIR for the current issue.".into());
     }
-    let prepared = PreparedContribution {
-        workspace,
-        plan,
-        resumed: true,
-        checked_at: expected.map(|(_, _, at)| at),
-    };
+    prepared.checked_at = expected.map(|(_, _, at)| at);
     let plan = &prepared.plan;
     let ws = &prepared.workspace;
     terminal::presentation::section_title("Prepared contribution");
@@ -1531,7 +1550,7 @@ fn resume_checked(
     safe_line!("Workspace: {}", ws.path.display());
     safe_line!("Branch: {} • Base: {}", ws.branch, ws.commit);
     safe_line!(
-        "Clean checkout. You can inspect it offline. Generation and patch approval require a current GitHub check."
+        "Receipt, workspace identity, branch and base commit verified. Git reports a clean checkout. You can inspect it offline. Generation and patch approval require a current GitHub check and your separate decisions."
     );
     if detailed {
         print_plan_overview(plan);
@@ -1541,7 +1560,7 @@ fn resume_checked(
     }
     safe_line!("Full reviewed plan: {}", ws.plan_path.display());
     safe_line!("Check reporter constraints before approving.");
-    proposal_menu(&prepared, &receipt, detailed)
+    proposal_menu(&prepared, detailed)
 }
 
 fn show_scope(plan: &planning::ContributionPlan) {
@@ -1556,11 +1575,7 @@ fn show_scope(plan: &planning::ContributionPlan) {
     );
 }
 
-fn proposal_menu(
-    prepared: &PreparedContribution,
-    receipt: &str,
-    mut detailed: bool,
-) -> Result<(), String> {
+fn proposal_menu(prepared: &PreparedContribution, mut detailed: bool) -> Result<(), String> {
     let ws = &prepared.workspace;
     let can_propose = guided::has_path(&prepared.plan);
     if can_propose {
@@ -1639,13 +1654,7 @@ fn proposal_menu(
                 }
                 match contribution_cli::load_proposal(Path::new(&file)) {
                     Ok(proposal) => {
-                        return finish_contribution(
-                            prepared,
-                            Some(proposal),
-                            None,
-                            receipt,
-                            detailed,
-                        );
+                        return finish_contribution(prepared, Some(proposal), None, detailed);
                     }
                     Err(e) => terminal::presentation::warning(&format!(
                         "Could not use this proposal. No patch was applied. Check the file or choose Generate. {e}"
@@ -1665,7 +1674,7 @@ fn proposal_menu(
                 if prompt_line("Only use a provider you trust. Type generate to send this context")?
                     == "generate"
                 {
-                    return finish_contribution(prepared, None, Some(config), receipt, detailed);
+                    return finish_contribution(prepared, None, Some(config), detailed);
                 }
                 terminal::presentation::information(
                     "Generation cancelled. Nothing was sent or applied.",
@@ -1721,9 +1730,8 @@ fn contribute(
     else {
         return Ok(());
     };
-    let receipt = prepared.workspace.receipt()?;
     show_scope(&prepared.plan);
-    finish_contribution(&prepared, proposal, provider_config, &receipt, true)
+    finish_contribution(&prepared, proposal, provider_config, true)
 }
 
 impl PreparedContribution {
@@ -1773,9 +1781,9 @@ fn finish_contribution(
     prepared: &PreparedContribution,
     proposal: Option<agent::patch::PatchProposal>,
     provider_config: Option<agent::OpenAiCompatibleConfig>,
-    receipt: &str,
     detailed: bool,
 ) -> Result<(), String> {
+    let receipt = prepared.receipt.as_str();
     prepared.workspace.check_clean(receipt)
         .and_then(|_| prepared.workspace.check_plan(&prepared.plan))
         .map_err(|e| {

@@ -15,6 +15,35 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
+mod receipts;
+
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) enum ReceiptError {
+    Missing,
+    Unavailable,
+    Unsafe,
+    Corrupt,
+    Conflict,
+    Publication,
+    #[cfg(not(windows))]
+    Unsupported,
+}
+
+pub(crate) fn retained_receipt(root: &Path, path: &Path) -> Result<String, ReceiptError> {
+    #[cfg(windows)]
+    {
+        let absolute = |p: &Path| std::path::absolute(p).map_err(|_| ReceiptError::Unavailable);
+        receipts::lookup(&absolute(root)?, &absolute(path)?)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (root, path);
+        Err(ReceiptError::Unsupported)
+    }
+}
+
 pub const PLAN_SCHEMA_VERSION: u32 = 1;
 const WORKSPACE_SCHEMA_VERSION: u32 = 1;
 const MAX_PLAN_METADATA_BYTES: u64 = 2 * 1024 * 1024;
@@ -508,17 +537,57 @@ pub fn preview_workspace(
     Ok(preview)
 }
 
-// Only the producer of the workspace can retain provenance. There is no
-// post-hoc attachment by path or by matching schema-v1 bytes.
-pub(crate) fn create_for_patch(
+// Only the new-clone path hands a receipt to the store. Resume never constructs this.
+struct OriginalPreparation {
+    workspace: WorkspaceResult,
+    receipt: String,
+}
+
+pub(crate) struct PreparedWorkspace {
+    pub workspace: WorkspaceResult,
+    pub receipt: String,
+    pub retention: Result<(), ReceiptError>,
+}
+
+pub(crate) fn prepare_approved(
     repository: &GitHubRepository,
     issue_number: u64,
-    input: PlanInput,
+    plan: &ContributionPlan,
+    input: Option<PlanInput>,
     root: &Path,
-    approved: bool,
-) -> Result<WorkspaceResult, String> {
-    create_with_input(input, |plan| {
-        create_workspace(repository, issue_number, plan, root, approved)
+) -> Result<PreparedWorkspace, String> {
+    let create =
+        |plan: &ContributionPlan| create_workspace(repository, issue_number, plan, root, true);
+    prepare_with(plan, input, create, |original| {
+        #[cfg(windows)]
+        {
+            receipts::save(root, original)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = original;
+            Err(ReceiptError::Unsupported)
+        }
+    })
+}
+
+fn prepare_with(
+    plan: &ContributionPlan,
+    input: Option<PlanInput>,
+    create: impl FnOnce(&ContributionPlan) -> Result<WorkspaceResult, String>,
+    retain: impl FnOnce(&OriginalPreparation) -> Result<(), ReceiptError>,
+) -> Result<PreparedWorkspace, String> {
+    let workspace = match input {
+        Some(input) => create_with_input(input, create),
+        None => create(plan),
+    }?;
+    let receipt = workspace.receipt().map_err(|_| "Workspace created but its preparation receipt could not be established. Preserve the folder and prepare a new copy elsewhere. No patch was applied.")?;
+    let original = OriginalPreparation { workspace, receipt };
+    let retention = retain(&original);
+    Ok(PreparedWorkspace {
+        workspace: original.workspace,
+        receipt: original.receipt,
+        retention,
     })
 }
 
@@ -531,7 +600,7 @@ fn create_with_input(
     Ok(workspace)
 }
 
-pub fn create_workspace(
+fn create_workspace(
     repository: &GitHubRepository,
     issue_number: u64,
     plan: &ContributionPlan,
@@ -2181,7 +2250,7 @@ pub(crate) mod tests {
         root
     }
 
-    fn resume_fixture() -> (PathBuf, WorkspaceResult, String) {
+    pub(crate) fn resume_fixture() -> (PathBuf, WorkspaceResult, String) {
         let root = init_source_repository();
         let mut repo = repository();
         repo.commit = git_text(&root, ["rev-parse", "HEAD"]).unwrap();
@@ -2190,6 +2259,75 @@ pub(crate) mod tests {
             create_workspace_from_source(&repo, &plan(), &preview, root.to_str().unwrap()).unwrap();
         let receipt = ws.receipt().unwrap();
         (root, ws, receipt)
+    }
+
+    #[test]
+    fn failed_retention_keeps_the_original_receipt_and_clean_session() {
+        let (root, ws, expected) = resume_fixture();
+        let mut captured = None;
+        let prepared = prepare_with(
+            &plan(),
+            None,
+            |_| Ok(ws),
+            |original| {
+                captured = Some(original.receipt.as_ptr());
+                Err(ReceiptError::Publication)
+            },
+        )
+        .unwrap();
+        assert_eq!(prepared.retention, Err(ReceiptError::Publication));
+        assert_eq!(captured, Some(prepared.receipt.as_ptr()));
+        assert_eq!(prepared.receipt, expected);
+        prepared.workspace.check_clean(&prepared.receipt).unwrap();
+        WorkspaceResult::resume(&prepared.workspace.path, &prepared.receipt).unwrap();
+        drop(prepared);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_confirmed_plain_and_patch_preparations_retain_once() {
+        for patch in [false, true] {
+            let source = init_source_repository();
+            let mut discovery = crate::intelligence::plan::tests::discovery();
+            discovery.github_repository.commit = git_text(&source, ["rev-parse", "HEAD"]).unwrap();
+            let repo = &discovery.github_repository;
+            let preview = preview_workspace(repo, 1, &source.join("workspaces")).unwrap();
+            let mut saved = Vec::new();
+            let mut confirm = |mut response: &[u8]| {
+                crate::contribution_cli::confirm_and_create_workspace(
+                    &mut response,
+                    &mut Vec::new(),
+                    || {
+                        let input = PlanInput::generate(&discovery, 1).unwrap();
+                        let plan = input.generated_plan().unwrap().clone();
+                        prepare_with(
+                            &plan,
+                            patch.then_some(input),
+                            |plan| {
+                                create_workspace_from_source(
+                                    repo,
+                                    plan,
+                                    &preview,
+                                    source.to_str().unwrap(),
+                                )
+                            },
+                            |original| {
+                                saved.push(original.receipt.clone());
+                                Ok(())
+                            },
+                        )
+                    },
+                )
+            };
+            assert!(confirm(b"no\n").unwrap().is_none());
+            assert!(!preview.path.exists());
+            let prepared = confirm(b"yes\n").unwrap().unwrap();
+            assert_eq!(prepared.workspace.patch_input.is_some(), patch);
+            assert_eq!(saved, [prepared.receipt]);
+            assert_eq!(saved[0], prepared.workspace.receipt().unwrap());
+            drop(prepared.workspace);
+            fs::remove_dir_all(source).unwrap();
+        }
     }
 
     #[test]

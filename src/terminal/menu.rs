@@ -390,7 +390,7 @@ fn collect_resume(
 ) -> io::Result<CollectedCommand> {
     writeln!(
         output,
-        "Have your original preparation receipt ready. You'll enter it next."
+        "You may need your original preparation receipt if no saved copy is available."
     )?;
     writeln!(
         output,
@@ -400,6 +400,7 @@ fn collect_resume(
         match required_value(input, output, "Workspace folder path")? {
             PromptResult::Value(path) => CollectedCommand::Ready(Command::Resume {
                 workspace: path.into(),
+                workspace_dir: None,
             }),
             PromptResult::Cancelled => CollectedCommand::Cancelled,
             PromptResult::EndOfInput => CollectedCommand::EndOfInput,
@@ -658,7 +659,8 @@ mod tests {
             )
             .unwrap(),
             CollectedCommand::Ready(Command::Resume {
-                workspace: r"C:\my work\issue-7".into()
+                workspace: r"C:\my work\issue-7".into(),
+                workspace_dir: None
             })
         );
         let prompt = String::from_utf8(output).unwrap();
@@ -744,7 +746,8 @@ mod tests {
         assert_eq!(
             collect_command(MenuAction::Contribute, &mut resume, &mut output).unwrap(),
             CollectedCommand::Ready(Command::Resume {
-                workspace: "workspaces/issue 7".into()
+                workspace: "workspaces/issue 7".into(),
+                workspace_dir: None
             })
         );
         let mut file_input = Cursor::new(b"owner/repo\n7\nf\nproposal.json\n\n".to_vec());

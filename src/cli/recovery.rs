@@ -1,6 +1,60 @@
 use crate::{terminal, workspace};
 use terminal::presentation::{self, Mark};
 
+pub(super) fn storage_reason(error: workspace::ReceiptError) -> &'static str {
+    use workspace::ReceiptError::*;
+    match error {
+        Missing => "No saved receipt was found.",
+        Unavailable => "Local receipt storage is unavailable.",
+        Unsafe => "HECATE could not verify the workspace root or local receipt storage.",
+        Corrupt => "The saved receipt is damaged. HECATE did not replace it.",
+        Conflict => "A different saved receipt already exists. HECATE did not replace it.",
+        Publication => "HECATE could not confirm that the receipt was saved.",
+        #[cfg(not(windows))]
+        Unsupported => "This platform requires a manual preparation receipt.",
+    }
+}
+
+pub(super) fn recover(
+    path: &std::path::Path,
+    candidate: Result<String, workspace::ReceiptError>,
+    prompt: impl FnOnce() -> Result<String, String>,
+) -> Result<Option<super::PreparedContribution>, String> {
+    let verify = |receipt: String| {
+        workspace::WorkspaceResult::resume(path, &receipt).map(|(workspace, plan)| {
+            super::PreparedContribution {
+                workspace,
+                plan,
+                receipt,
+                resumed: true,
+                checked_at: None,
+            }
+        })
+    };
+    match candidate {
+        Ok(receipt) => {
+            presentation::information(
+                "Found a local receipt. Checking it against the workspace before checking Git. This does not approve any changes.",
+            );
+            match verify(receipt) {
+                Err(workspace::ResumeBlock::Identity(_)) => presentation::warning(
+                    "The saved receipt could not verify this workspace. Check the folder before trying your original receipt manually. The saved copy will not change.",
+                ),
+                result => return result.map(Some).map_err(report_block),
+            }
+        }
+        Err(error) => presentation::information(storage_reason(error)),
+    }
+    presentation::line(
+        "Enter only the original receipt you kept outside the workspace. Never use a value from the checkout. Press Enter to cancel. Without the receipt, prepare a new copy elsewhere.",
+    );
+    let receipt = prompt()?;
+    if receipt.is_empty() {
+        return Ok(None);
+    }
+    verify(receipt).map(Some).map_err(report_block)
+}
+
 fn recovery_path(path: &str) -> String {
     // Report wrapping trims spaces at line breaks. Escape literal backslashes first.
     let quoted = path
@@ -71,6 +125,58 @@ mod tests {
     use super::*;
     use crate::application::verified_git::Error as GitError;
     use workspace::{LocalChange, ResumeBlock};
+
+    #[test]
+    fn manual_fallback_requires_original_input_and_does_not_grant_trust_on_mismatch() {
+        use workspace::ReceiptError::*;
+        let (source, ws, original) = workspace::tests::resume_fixture();
+        for error in [
+            Missing,
+            Unavailable,
+            Unsafe,
+            Corrupt,
+            Conflict,
+            Publication,
+            #[cfg(not(windows))]
+            Unsupported,
+        ] {
+            let prepared = recover(&ws.path, Err(error), || Ok(original.clone()))
+                .unwrap()
+                .unwrap();
+            assert!(prepared.resumed && prepared.checked_at.is_none());
+            assert_eq!(prepared.receipt, original);
+        }
+        let wrong = "a".repeat(64);
+        assert!(
+            recover(&ws.path, Ok(wrong.clone()), || Ok(String::new()))
+                .unwrap()
+                .is_none()
+        );
+        assert!(recover(&ws.path, Err(Missing), || Ok(wrong.clone())).is_err());
+        let manual = recover(&ws.path, Ok(wrong), || Ok(original.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(manual.receipt, original);
+        drop((ws, manual));
+        std::fs::remove_dir_all(source).unwrap();
+    }
+
+    #[test]
+    fn automatic_candidate_cannot_bypass_dirty_block_or_start_with_live_approval() {
+        let (source, ws, receipt) = workspace::tests::resume_fixture();
+        let no_prompt = || panic!("unexpected manual retry");
+        let clean = recover(&ws.path, Ok(receipt.clone()), no_prompt)
+            .unwrap()
+            .unwrap();
+        assert!(clean.resumed && clean.checked_at.is_none());
+        assert_eq!(clean.receipt, receipt);
+        let file = ws.checkout_path.join("README.md");
+        std::fs::write(&file, "my edits").unwrap();
+        assert!(recover(&ws.path, Ok(receipt), no_prompt).is_err());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "my edits");
+        drop((clean, ws));
+        std::fs::remove_dir_all(source).unwrap();
+    }
 
     fn entry(index: char, worktree: char, path: &str) -> LocalChange {
         LocalChange {
