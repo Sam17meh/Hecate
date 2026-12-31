@@ -274,7 +274,7 @@ struct Requests<'a> {
     started: std::time::Instant,
     checked: BTreeSet<&'static str>,
     missing: BTreeSet<&'static str>,
-    recovery: Option<String>,
+    recovery: Option<Error>,
 }
 
 impl Requests<'_> {
@@ -332,25 +332,38 @@ impl Requests<'_> {
             .json_with_limit(url, limit)
             .map_err(|e| match e {
                 Error::AuthenticationRejected
+                | Error::AnonymousDenied
                 | Error::PermissionDenied
                 | Error::PrimaryLimit { .. }
+                | Error::TemporaryRestriction(_)
                 | Error::SecondaryLimit(_) => {
-                    if matches!(e, Error::AuthenticationRejected | Error::PermissionDenied) {
+                    if matches!(
+                        e,
+                        Error::AuthenticationRejected
+                            | Error::AnonymousDenied
+                            | Error::PermissionDenied
+                    ) {
                         self.calls = 20;
                     }
-                    self.recovery.get_or_insert_with(|| e.to_string());
+                    // A request pause takes precedence over an earlier individual failure.
+                    self.recovery = Some(e);
                     "GitHub requests paused"
                 }
                 _ => {
                     self.remaining -= limit;
-                    match e {
+                    let gap = match e {
                         Error::InvalidResponse => "unreadable GitHub response",
                         Error::TooLarge(_) => "activity response limit reached",
                         Error::NotFound => "GitHub resource not found",
                         Error::UnexpectedRedirect => "unexpected GitHub redirect",
                         Error::Timeout => "GitHub request timed out",
+                        Error::Incomplete => "incomplete GitHub response",
+                        Error::Network => "GitHub connection failed",
+                        Error::Http(500..=599) => "GitHub server failure",
                         _ => "GitHub request failed or response incomplete",
-                    }
+                    };
+                    self.recovery.get_or_insert(e);
+                    gap
                 }
             })?;
         self.remaining -= bytes;
@@ -858,7 +871,7 @@ impl GitHubClient {
             }
         }
         a.quotas = self.limits.lock().unwrap().remaining();
-        a.recovery = q.recovery;
+        a.recovery = q.recovery.map(|error| error.to_string());
         a.checked = q.checked;
         a.missing = q.missing;
     }

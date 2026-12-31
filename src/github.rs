@@ -237,6 +237,7 @@ impl GitHubClient {
             .lock()
             .unwrap()
             .check(search, needed, limits::now())
+            .map_err(|e| e.for_anonymous_request(matches!(self.auth, Authentication::Anonymous)))
     }
 
     fn json<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<T, Error> {
@@ -602,11 +603,11 @@ fn unpack_github_archive(response: Response, destination: &Path) -> Result<usize
     archive.set_overwrite(false);
     let entries = archive
         .entries()
-        .map_err(|_| "Could not read GitHub source archive")?;
+        .map_err(|_| "Could not read GitHub source archive. Retry the download later.")?;
     let mut extracted_bytes = 0u64;
     let mut skipped_links = 0usize;
     for entry in entries {
-        let mut entry = entry.map_err(|_| "Invalid GitHub source archive")?;
+        let mut entry = entry.map_err(|_| "Invalid GitHub source archive. Retry later. If this persists, report the archive error without sharing download links.")?;
         let entry_type = entry.header().entry_type();
         // Git archives can include a global PAX record containing the commit ID.
         if entry_type.is_pax_global_extensions() {
@@ -620,7 +621,7 @@ fn unpack_github_archive(response: Response, destination: &Path) -> Result<usize
         }
         let path = entry
             .path()
-            .map_err(|e| format!("Invalid archive path: {e}"))?;
+            .map_err(|_| "Invalid archive path. Stop and check the public repository on GitHub.")?;
         if !(entry_type.is_file() || entry_type.is_dir())
             || !path
                 .components()
@@ -633,9 +634,11 @@ fn unpack_github_archive(response: Response, destination: &Path) -> Result<usize
         if extracted_bytes > MAX_EXTRACTED_SOURCE_BYTES {
             return Err("GitHub source archive exceeds the 1 GiB extracted size limit".to_string());
         }
-        if !entry.unpack_in(destination).map_err(
-            |_| "Could not extract GitHub archive entry. Check disk space and cache permissions.",
-        )? {
+        if !entry.unpack_in(destination).map_err(|error| match error.kind() {
+            std::io::ErrorKind::StorageFull => "The cache disk is full. Free some space before retrying.",
+            std::io::ErrorKind::ReadOnlyFilesystem => "The cache filesystem is read-only. Choose a writable cache directory.",
+            _ => "Could not finish extracting the GitHub archive. Retry the download. If this continues, check disk space and cache permissions.",
+        })? {
             return Err("GitHub archive contains an unsafe path".into());
         }
     }
@@ -647,7 +650,7 @@ fn unpack_github_archive(response: Response, destination: &Path) -> Result<usize
     loop {
         let n = decoder
             .read(&mut block)
-            .map_err(|_| "Incomplete GitHub source archive")?;
+            .map_err(|_| "Incomplete GitHub source archive. Retry the download later.")?;
         if n == 0 {
             break;
         }
@@ -662,7 +665,7 @@ fn unpack_github_archive(response: Response, destination: &Path) -> Result<usize
     let mut compressed = decoder.into_inner().into_inner();
     if compressed
         .read(&mut [0])
-        .map_err(|_| "Incomplete archive download")?
+        .map_err(|_| "Incomplete archive download. Retry later.")?
         != 0
         || compressed.get_ref().limit() == 0
     {
@@ -1060,6 +1063,38 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_entry_extraction_never_publishes_a_checkout() {
+        let root = std::env::temp_dir().join(format!("hecate-entry-{}", std::process::id()));
+        let cache = root.join("sha");
+        // Flush a complete header and only part of the file, then cut the gzip stream.
+        let mut header = tar::Header::new_gnu();
+        header.set_path("repo/src/main.rs").unwrap();
+        header.set_size(4096);
+        header.set_mode(0o644);
+        header.set_cksum();
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+        gzip.write_all(header.as_bytes()).unwrap();
+        gzip.write_all(b"partial").unwrap();
+        gzip.flush().unwrap();
+        let base = mock_byte_server(vec![(200, gzip.get_ref().clone())]);
+        let client = GitHubClient::with_config(base.clone(), root.clone()).unwrap();
+        let response = client.send(&base, true).unwrap();
+        let error = publish_checkout(&cache, "sha", |stage| {
+            let result = unpack_github_archive(response, stage);
+            assert!(stage.join("repo/src/main.rs").exists());
+            assert!(!stage.join(".hecate-checkout").exists());
+            result
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("Could not finish extracting") && error.contains("Retry the download")
+        );
+        assert!(!cache.exists() && !complete(&cache, "sha"));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn interrupted_and_truncated_checkouts_never_publish_partial_files() {
         let root = std::env::temp_dir().join(format!("hecate-retry-{}", std::process::id()));
         let cache = root.join("repositories/owner-repo/sha");
@@ -1078,7 +1113,8 @@ mod tests {
             default_branch: "main".into(),
             url: "https://github.com/owner/repo".into(),
         };
-        assert!(client.source_checkout(&repo).is_err());
+        let error = client.source_checkout(&repo).unwrap_err();
+        assert!(error.contains("Incomplete GitHub source archive") && error.contains("Retry"));
         assert!(!cache.exists());
         assert_eq!(fs::read_dir(cache.parent().unwrap()).unwrap().count(), 0);
         let interrupted = cache.join("repo-sha");

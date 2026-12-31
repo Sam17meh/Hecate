@@ -182,7 +182,7 @@ fn review_scope(
                     .any(|p| Path::new(p).parent() == file.parent()));
         if !eligible {
             return Err(ApprovalError::Precondition(format!(
-                "Outside the reviewed plan: {}. This path was not reviewed for this issue. Remove it or prepare a plan that includes it. Only new test source files can be considered separately.",
+                "Outside the reviewed plan: {}. This path was not reviewed for this issue. Remove it or prepare a plan that includes it. Only new test source files can be considered separately. No patch was applied.",
                 single_line(path)
             )));
         }
@@ -205,7 +205,7 @@ fn review_scope(
             != Some(expected.as_str())
         {
             return Err(ApprovalError::Precondition(format!(
-                "Scope unchanged. The new file {path} was not accepted."
+                "Scope unchanged. The new file {path} was not accepted. No patch was applied."
             )));
         }
     }
@@ -288,14 +288,17 @@ pub(crate) fn review_contribution(
                 Mark::Next,
                 "Read the diff below. - removes a line, + adds one and a space marks context. Backslashes and control characters are escaped. The hash identifies this exact set of changes. Press Enter to reject if unsure.",
             );
-            workspace
-                .check_clean(receipt)
-                .map_err(ApprovalError::Precondition)?;
+            let check_clean = || {
+                workspace.check_clean(receipt).map_err(|error| {
+                    ApprovalError::Precondition(format!(
+                        "Workspace check failed. No patch was applied. {error}"
+                    ))
+                })
+            };
+            check_clean()?;
             current().map_err(ApprovalError::Precondition)?;
             let approved = approve(patch, validator, id)?;
-            workspace
-                .check_clean(receipt)
-                .map_err(ApprovalError::Precondition)?;
+            check_clean()?;
             // The prompt and the final Git checks can both outlive the assessment.
             current().map_err(ApprovalError::Precondition)?;
             Ok(approved)
@@ -436,6 +439,7 @@ where
     let patch = review.into_patch();
     print_review_context(output, context, &prepared.path, &patch, &advisory)?;
     let approved = approve(patch, &validator, session_id).map_err(|error| match error {
+        ApprovalError::Precondition(message) => message,
         ApprovalError::Rejected => {
             "Patch approval was rejected; the workspace was preserved and no patch was applied."
                 .to_string()
@@ -953,7 +957,12 @@ mod tests {
             |_| panic!("unexpected scope request"),
             || {
                 if expired.get() {
-                    Err("readiness expired".into())
+                    crate::cli::guided::reassess(
+                        &plan,
+                        &ws.commit,
+                        false,
+                        Err("readiness expired".into()),
+                    )
                 } else {
                     Ok(())
                 }
@@ -975,7 +984,11 @@ mod tests {
         );
         assert!(expired.get());
         assert!(!ws.checkout_path.join("src/new.rs").exists());
-        assert!(result.unwrap_err().contains("readiness expired"));
+        let message = crate::cli::review_failure(&result.unwrap_err(), &ws.path);
+        assert!(message.contains("readiness expired"));
+        assert_eq!(message.matches("No patch was applied").count(), 1);
+        assert_eq!(message.matches("workspace is preserved").count(), 1);
+        assert_eq!(message.matches("Resume only if clean").count(), 1);
     }
 
     #[test]

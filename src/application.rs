@@ -221,7 +221,7 @@ pub(crate) fn guided_review(
     number: u64,
 ) -> Result<crate::intelligence::plan::PlanReview, String> {
     crate::intelligence::plan::PlanReview::generate(report, number).map_err(|e| {
-        format!("{e}. Check the repository and issue number. Choose an open issue, or use hecate discover to find one. No workspace was created.")
+        format!("{e}. Check the repository and issue number. Choose an open issue, or use hecate discover to find one.")
     })
 }
 
@@ -242,8 +242,13 @@ pub(crate) fn review_activity(
     issue: &GitHubIssue,
     review: &crate::intelligence::plan::PlanReview,
 ) -> crate::github::activity::Activity {
-    let Ok(client) = GitHubClient::new() else {
-        return crate::github::activity::Activity::unavailable();
+    let client = match GitHubClient::new() {
+        Ok(client) => client,
+        Err(error) => {
+            let mut activity = crate::github::activity::Activity::unavailable();
+            activity.recovery = Some(error);
+            return activity;
+        }
     };
     if let Err(error) = client.check_public(repo) {
         let mut activity = crate::github::activity::Activity::unavailable();

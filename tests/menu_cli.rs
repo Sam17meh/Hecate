@@ -54,6 +54,7 @@ fn github_reports_local_access_without_connecting_or_disclosing_tokens() {
             assert_eq!(output.status.code(), Some(1));
             assert!(stderr.contains(expected));
             assert!(stderr.contains("clear both variables"));
+            assert!(stderr.contains("hecate github"));
             assert!(!stdout.contains("Configured via"));
         } else {
             assert!(output.status.success());
@@ -110,5 +111,6 @@ fn explicit_help_remains_noninteractive_and_unchanged() {
     assert!(help.contains("contribute"));
     assert!(help.contains("github"));
     assert!(help.contains("local GitHub access"));
+    assert!(help.contains("hecate github"));
     assert!(!help.contains("Select an action (arrow keys"));
 }

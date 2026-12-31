@@ -10,7 +10,7 @@ fn investigate(
     activity: &Activity,
     choose: impl FnOnce(&str, &[&str], usize) -> Result<Option<usize>, String>,
 ) -> Result<Option<(PlanReview, bool)>, String> {
-    let review = application::guided_review(report, number)?;
+    let review = application::guided_review(report, number).map_err(before_preparation)?;
     investigate_review(report, review, activity, choose)
 }
 

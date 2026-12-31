@@ -3,6 +3,10 @@ use super::Error;
 use reqwest::header::HeaderMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(super) fn retry_after(headers: &HeaderMap) -> Option<u64> {
+    headers.get("retry-after")?.to_str().ok()?.parse().ok()
+}
+
 pub(super) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -21,6 +25,7 @@ pub(super) struct Limits {
     core: Budget,
     search: Budget,
     secondary_until: u64,
+    explicit_secondary: bool,
 }
 
 impl Limits {
@@ -38,12 +43,18 @@ impl Limits {
 
     pub(super) fn check(&mut self, search: bool, needed: u64, now: u64) -> Result<(), Error> {
         if self.secondary_until > now {
-            return Err(Error::SecondaryLimit(self.secondary_until - now));
+            let seconds = self.secondary_until - now;
+            return Err(if self.explicit_secondary {
+                Error::SecondaryLimit(seconds)
+            } else {
+                Error::TemporaryRestriction(seconds)
+            });
         }
         let b = self.budget(search, now);
         if b.remaining.is_some_and(|n| n < needed) {
             return Err(Error::PrimaryLimit {
                 search,
+                anonymous: false, // Only the caller knows the request's access mode.
                 seconds: b.reset.map(|end| end - now),
             });
         }
@@ -67,7 +78,7 @@ impl Limits {
         };
         let remaining = number("x-ratelimit-remaining");
         let reset = number("x-ratelimit-reset").filter(|end| *end > now);
-        let retry = number("retry-after");
+        let retry = retry_after(h);
         let b = self.budget(search, now);
         if let Some(n) = remaining {
             b.remaining = Some(n);
@@ -82,8 +93,8 @@ impl Limits {
             return Ok(());
         }
         let message = message.to_ascii_lowercase();
-        let secondary =
-            message.contains("secondary rate limit") || message.contains("abuse detection");
+        let explicit_secondary = message.contains("secondary rate limit");
+        let secondary = explicit_secondary || message.contains("abuse detection");
         let primary = remaining == Some(0) || message.contains("api rate limit exceeded");
         if primary {
             b.remaining = Some(0);
@@ -95,6 +106,7 @@ impl Limits {
             );
         }
         if secondary || (!primary && (status == 429 || retry.is_some())) {
+            self.explicit_secondary = explicit_secondary;
             self.secondary_until = now.saturating_add(retry.unwrap_or(60).max(1));
             if primary {
                 self.secondary_until = self.secondary_until.max(reset.unwrap_or(0));

@@ -47,10 +47,17 @@ pub(crate) enum Error {
     IdentityMismatch,
     InvalidCredential,
     AuthenticationRejected,
+    AnonymousDenied,
+    ArchiveDenied,
     PermissionDenied,
     NotFound,
-    PrimaryLimit { search: bool, seconds: Option<u64> },
+    PrimaryLimit {
+        search: bool,
+        seconds: Option<u64>,
+        anonymous: bool,
+    },
     SecondaryLimit(u64),
+    TemporaryRestriction(u64),
     Network,
     Timeout,
     InvalidResponse,
@@ -60,6 +67,15 @@ pub(crate) enum Error {
     Http(u16),
 }
 
+impl Error {
+    pub(super) fn for_anonymous_request(mut self, is_anonymous: bool) -> Self {
+        if let Self::PrimaryLimit { anonymous, .. } = &mut self {
+            *anonymous = is_anonymous;
+        }
+        self
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use Error::*;
@@ -67,26 +83,34 @@ impl fmt::Display for Error {
             InvalidRepository => f.write_str("Invalid repository target. Use owner/repo or https://github.com/owner/repo."),
             UnsupportedVisibility => f.write_str("HECATE requires a confirmed public GitHub repository. Check its visibility."),
             IdentityMismatch => f.write_str("GitHub repository identity changed or is inconsistent. Check the current owner and repository URL."),
-            InvalidCredential => f.write_str("Invalid GitHub credential configuration. Check GITHUB_TOKEN and GH_TOKEN."),
-            AuthenticationRejected => f.write_str("GitHub denied access. Check whether your token is valid or expired."),
-            PermissionDenied => f.write_str("GitHub denied access. Check repository visibility and token permissions."),
-            NotFound => f.write_str("GitHub repository or resource was not found or is inaccessible."),
-            PrimaryLimit {search, seconds} => {
+            InvalidCredential => f.write_str("Invalid GitHub credential configuration. Use hecate github for steps to clear both variables or replace the token."),
+            AuthenticationRejected => f.write_str("GitHub rejected the configured token. Run hecate github for replacement or removal instructions."),
+            AnonymousDenied => f.write_str("GitHub denied access to this anonymous request. Check that the resource is public. For optional token setup, run hecate github."),
+            ArchiveDenied => f.write_str("GitHub denied access to the public source archive. Check the repository's visibility and retry later."),
+            PermissionDenied => f.write_str("GitHub denied access to this resource. Check that it is public and accessible to you."),
+            NotFound => f.write_str("GitHub resource not found or inaccessible. Check the repository URL, issue or pull request number and public visibility."),
+            PrimaryLimit {search, seconds, anonymous} => {
                 let resource = if *search {"search"} else {"core"};
-                write!(f, "GitHub's {resource} rate limit leaves too few requests for this check. ")?;
+                write!(f, "GitHub's {resource} rate limit leaves too few requests. ")?;
                 match seconds {
-                    Some(n) => write!(f, "Retry in {n} seconds."),
+                    Some(n) => write!(f, "Wait at least {n} seconds before retrying."),
                     None => f.write_str("Retry after the quota resets."),
+                }?;
+                if *anonymous {
+                    f.write_str(" A token may increase your allowance. Run hecate github for setup.")?;
                 }
+                Ok(())
             }
-            SecondaryLimit(n) => write!(f, "GitHub's secondary rate limit paused requests. Retry in {n} seconds."),
+            SecondaryLimit(n) => write!(f, "GitHub's secondary rate limit paused requests. Wait at least {n} seconds before retrying."),
+            TemporaryRestriction(n) => write!(f, "GitHub temporarily restricted requests. Wait at least {n} seconds before retrying."),
             Network => f.write_str("GitHub network request failed. Check your connection."),
             Timeout => f.write_str("GitHub request timed out. Retry later."),
-            InvalidResponse => f.write_str("Could not decode or validate the GitHub API response."),
-            TooLarge(n) => write!(f, "GitHub response exceeds the {n} byte limit"),
+            InvalidResponse => f.write_str("HECATE could not read or decode GitHub's response. Retry later."),
+            TooLarge(n) => write!(f, "GitHub response exceeds the {n} byte limit. Review this resource on GitHub."),
             Incomplete => f.write_str("GitHub response was incomplete. Retry later."),
             UnexpectedRedirect => f.write_str("Unexpected GitHub destination or redirect. Check the current repository URL."),
-            Http(status) => write!(f, "GitHub API returned HTTP {status}. Retry later."),
+            Http(status @ 500..=599) => write!(f, "GitHub could not complete the request (HTTP {status}). Retry later."),
+            Http(status) => write!(f, "GitHub returned HTTP {status}. Check the request before retrying."),
         }
     }
 }
@@ -145,9 +169,12 @@ impl GitHubClient {
             .get(url)
             .header(USER_AGENT, "hecate-repository-intelligence")
             .header(ACCEPT, "application/vnd.github+json");
-        if let Authentication::Bearer(_, token) = &self.auth {
+        let sent_token = if let Authentication::Bearer(_, token) = &self.auth {
             request = request.header(AUTHORIZATION, token.clone());
-        }
+            true
+        } else {
+            false
+        };
         // The blocking client's default alone restarts its wait on each body read.
         let response = request
             .timeout(remaining(deadline)?)
@@ -180,15 +207,20 @@ impl GitHubClient {
         let bytes =
             read_response_limited(response, MAX_GITHUB_ERROR_RESPONSE_BYTES).unwrap_or_default();
         let body = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
-        self.limits.lock().unwrap().observe(
-            search,
-            status.as_u16(),
-            &headers,
-            body["message"].as_str().unwrap_or_default(),
-            limits::now(),
-        )?;
+        self.limits
+            .lock()
+            .unwrap()
+            .observe(
+                search,
+                status.as_u16(),
+                &headers,
+                body["message"].as_str().unwrap_or_default(),
+                limits::now(),
+            )
+            .map_err(|e| e.for_anonymous_request(!sent_token))?;
         Err(match status.as_u16() {
-            401 => Error::AuthenticationRejected,
+            401 if sent_token => Error::AuthenticationRejected,
+            401 => Error::AnonymousDenied,
             403 => Error::PermissionDenied,
             404 => Error::NotFound,
             code => Error::Http(code),
@@ -207,11 +239,15 @@ impl GitHubClient {
             .timeout(remaining(deadline)?)
             .send()
             .map_err(network)?;
+        // The archive host can request a pause without changing the API's quota.
+        let retry = limits::retry_after(download.headers());
         match download.status().as_u16() {
             200 => Ok(download),
             300..=399 => Err(Error::UnexpectedRedirect),
-            401 => Err(Error::AuthenticationRejected),
-            403 => Err(Error::PermissionDenied),
+            code if code == 429 || (code == 403 && retry.is_some()) => {
+                Err(Error::TemporaryRestriction(retry.unwrap_or(60).max(1)))
+            }
+            401 | 403 => Err(Error::ArchiveDenied),
             404 => Err(Error::NotFound),
             206 => Err(Error::Incomplete),
             code => Err(Error::Http(code)),

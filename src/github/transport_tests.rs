@@ -685,6 +685,146 @@ fn api_and_archive_destinations_are_separate_and_fail_closed() {
 }
 
 #[test]
+fn primary_limit_setup_depends_on_api_access_including_preflight() {
+    for anonymous in [true, false] {
+        let (base, requests) = server(vec![(
+            403,
+            "X-RateLimit-Remaining: 0\r\nRetry-After: 120\r\n".into(),
+            vec![],
+        )]);
+        let client = if anonymous {
+            GitHubClient::with_config(base.clone(), PathBuf::new()).unwrap()
+        } else {
+            authenticated(base.clone())
+        };
+        for _ in 0..2 {
+            let error = client.json::<Value>(&base).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("core rate limit") && message.contains("Wait at least"));
+            assert_eq!(message.contains("hecate github"), anonymous);
+        }
+        assert_eq!(
+            requests
+                .try_iter()
+                .map(|(_, auth)| auth.is_none())
+                .collect::<Vec<_>>(),
+            [anonymous]
+        );
+    }
+}
+
+#[test]
+fn rejected_api_token_does_not_start_an_anonymous_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let mut stream = tests::accept_mock(&listener);
+        assert!(
+            tests::request_headers(&mut stream)
+                .to_ascii_lowercase()
+                .contains("authorization: bearer synthetic-credential")
+        );
+        stream
+            .write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        // Keep listening until the synchronous request has returned.
+        listener
+    });
+    let error = authenticated(base.clone()).request(&base).unwrap_err();
+    let listener = server.join().unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert_eq!(error, Error::AuthenticationRejected);
+    assert!(error.to_string().contains("rejected") && error.to_string().contains("hecate github"));
+}
+
+#[test]
+fn anonymous_archive_denial_never_blames_the_api_token() {
+    for (status, headers, expected) in [
+        (401, "", Error::ArchiveDenied),
+        (403, "", Error::ArchiveDenied),
+        (403, "Retry-After: 10\r\n", Error::TemporaryRestriction(10)),
+        (429, "", Error::TemporaryRestriction(60)),
+    ] {
+        let (download, requests) = server(vec![(status, headers.into(), vec![])]);
+        let (base, api) = server(vec![redirect(&format!(
+            "{download}/source?signature=private-link"
+        ))]);
+        let mut client = authenticated(base.clone());
+        client.archive_origin = download;
+        let error = client.send(&base, true).unwrap_err();
+        assert_eq!(error, expected);
+        assert!(api.recv().unwrap().1.is_some());
+        assert!(requests.recv().unwrap().1.is_none());
+        if error == Error::ArchiveDenied {
+            assert!(error.to_string().contains("source archive"));
+        }
+        assert!(client.check_budget(false, 1).is_ok());
+        for forbidden in [
+            "token",
+            "credential",
+            "hecate github",
+            "private-link",
+            "signature",
+        ] {
+            assert!(!error.to_string().contains(forbidden));
+        }
+    }
+}
+
+#[test]
+fn recovery_uses_only_supported_evidence_and_safe_text() {
+    for (code, headers, reason, expected) in [
+        (401, "", "", Error::AnonymousDenied),
+        (403, "", "", Error::PermissionDenied),
+        (
+            403,
+            "Retry-After: 30\r\n",
+            "",
+            Error::TemporaryRestriction(30),
+        ),
+        (403, "", "abuse detection", Error::TemporaryRestriction(60)),
+        (403, "", "secondary rate limit", Error::SecondaryLimit(60)),
+        (503, "Retry-After: 30\r\n", "", Error::Http(503)),
+    ] {
+        let body = json!({"message":format!("{reason} Authorization: Bearer secret-fragment https://example.invalid/private-link")});
+        let (base, requests) = server(vec![(code, headers.into(), body.to_string().into_bytes())]);
+        let client = GitHubClient::with_config(base.clone(), PathBuf::new()).unwrap();
+        let error = client.request(&base).unwrap_err();
+        assert_eq!(error, expected);
+        assert!(requests.recv().unwrap().1.is_none());
+        let message = error.to_string();
+        for forbidden in [
+            "Authorization",
+            "Bearer",
+            "secret",
+            "fragment",
+            "example.invalid",
+            "private-link",
+            "rejected",
+        ] {
+            assert!(!message.contains(forbidden));
+        }
+        match error {
+            Error::PermissionDenied => {
+                assert!(!message.contains("limit") && !message.contains("token"))
+            }
+            Error::TemporaryRestriction(_) => {
+                assert!(!message.contains("secondary") && !message.contains("token"))
+            }
+            Error::AnonymousDenied => assert!(message.contains("anonymous")),
+            Error::Http(_) => assert!(!message.contains("connection")),
+            Error::SecondaryLimit(_) => assert!(!message.contains("token")),
+            _ => unreachable!(),
+        }
+    }
+    assert!(Error::Timeout.to_string().contains("timed out"));
+    assert!(Error::Incomplete.to_string().contains("incomplete"));
+    assert!(Error::Network.to_string().contains("connection"));
+}
+
+#[test]
 fn authentication_and_quota_failures_have_distinct_types() {
     for (status, headers, expected) in [
         (
@@ -693,9 +833,10 @@ fn authentication_and_quota_failures_have_distinct_types() {
             Error::PrimaryLimit {
                 search: false,
                 seconds: Some(60),
+                anonymous: false,
             },
         ),
-        (429, "Retry-After: 15\r\n", Error::SecondaryLimit(15)),
+        (429, "Retry-After: 15\r\n", Error::TemporaryRestriction(15)),
         (
             401,
             "X-RateLimit-Remaining: 0\r\n",

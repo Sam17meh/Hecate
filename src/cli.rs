@@ -21,7 +21,7 @@ macro_rules! safe_line {
     name = "hecate",
     version,
     about = "Repository intelligence for open-source contributors",
-    after_help = "Quick start: hecate https://github.com/owner/repo 123"
+    after_help = "Quick start: hecate https://github.com/owner/repo 123\nGitHub access and troubleshooting: hecate github"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -180,9 +180,7 @@ Remove-Variable credential, secureToken"#,
     presentation::line(
         "After changing settings, run hecate github again from that PowerShell session.",
     );
-    access.map(|_| ()).map_err(|error| {
-        format!("{error} For invalid credentials, clear both variables or set a new token using the steps above.")
-    })
+    access.map(|_| ())
 }
 
 pub(crate) mod advisory;
@@ -1314,7 +1312,8 @@ fn prepare_workspace_with_proposal(
     );
     let checked_at = std::time::Instant::now();
     let (discovery, review, activity) =
-        application::guided_issue(repository_input, issue_number, None)?;
+        application::guided_issue(repository_input, issue_number, None)
+            .map_err(guided::before_preparation)?;
     let decision = crate::intelligence::readiness::decide(&review, &discovery.issues[0], &activity);
     println!("{}", guided::summary(&review, &activity, &decision));
     if decision.stop.is_some() {
@@ -1862,8 +1861,11 @@ fn finish_contribution(
         guided::ensure_fresh(&mut checked, || {
             guided::refresh(prepared, detailed)?;
             // The network round trip may itself have outlasted the workspace checks.
-            prepared.workspace.check_clean(receipt)?;
-            prepared.workspace.check_plan(&prepared.plan)
+            prepared
+                .workspace
+                .check_clean(receipt)
+                .and_then(|_| prepared.workspace.check_plan(&prepared.plan))
+                .map_err(|error| format!("Workspace check failed. No patch was applied. {error}"))
         })
     };
     let proposal = if let Some(proposal) = proposal {
@@ -1916,14 +1918,17 @@ fn finish_contribution(
         current,
         agent::patch_approval::approve_interactively,
     )
-    .map_err(|error| {
-        format!(
-            "{error}. Inspect the workspace before retrying. Resume only if clean, using your receipt and this folder: {}",
-            prepared.workspace.path.display()
-        )
-    })?;
+    .map_err(|error| review_failure(&error, &prepared.workspace.path))?;
     print_validation(&prepared.plan);
     Ok(())
+}
+
+pub(crate) fn review_failure(error: &str, path: &Path) -> String {
+    format!(
+        "{}. Inspect the workspace before retrying. Resume only if clean, using your receipt and this folder: {}",
+        error.trim_end_matches('.'),
+        path.display()
+    )
 }
 
 fn print_plan_review(review: &crate::intelligence::plan::PlanReview) {

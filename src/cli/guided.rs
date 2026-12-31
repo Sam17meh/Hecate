@@ -11,6 +11,10 @@ use terminal::presentation::{information, section_title};
 #[cfg(test)]
 mod tests;
 
+pub(super) fn before_preparation(error: String) -> String {
+    format!("{error} Readiness is unknown. No workspace was created.")
+}
+
 pub(super) fn start(repository: &str, number: u64) -> Result<(), String> {
     github::GitHubClient::parse_repository(repository).map_err(|_| "Use a public repository URL like https://github.com/owner/repo and a separate issue number. No workspace was created.")?;
     if number == 0 {
@@ -24,8 +28,8 @@ pub(super) fn start(repository: &str, number: u64) -> Result<(), String> {
         "Checking issue #{number}, the code, pull requests, discussion and recent commits on GitHub..."
     ));
     let checked_at = std::time::Instant::now();
-    let (report, review, activity) = application::guided_issue(repository, number, None)
-        .map_err(|e| format!("{e} Readiness is unknown. No workspace was created."))?;
+    let (report, review, activity) =
+        application::guided_issue(repository, number, None).map_err(before_preparation)?;
     let Some((review, detailed)) =
         investigate_review(&report, review, &activity, terminal::menu::choose)?
     else {
@@ -105,7 +109,7 @@ pub(super) fn ensure_fresh(
     let start = std::time::Instant::now();
     check()?;
     if start.elapsed() >= MAX_AGE {
-        return Err("The GitHub check took too long to establish current readiness. Retry when access improves.".into());
+        return Err("The GitHub check took too long to establish current readiness. Retry when access improves. No patch was applied.".into());
     }
     *checked = Some(start);
     Ok(())
@@ -126,13 +130,13 @@ pub(super) fn refresh(prepared: &PreparedContribution, detailed: bool) -> Result
     )
 }
 
-fn reassess(
+pub(crate) fn reassess(
     saved: &planning::ContributionPlan,
     commit: &str,
     detailed: bool,
     fresh: Result<application::GuidedIssue, String>,
 ) -> Result<(), String> {
-    let stale = "The saved decision may be stale. Check GitHub access and retry resume. Your workspace is preserved. No patch was applied.";
+    let stale = "The saved decision may be stale. Resume after the check can complete. Your workspace is preserved. No patch was applied.";
     let (report, review, activity) = fresh.map_err(|e| format!("{e} {stale}"))?;
     let issue = &report.opportunities
         [planning::opportunity_index(&report, saved.issue_number).map_err(|_| stale)?]
@@ -373,6 +377,8 @@ fn render_summary(
     }
     if let Some(reason) = &activity.recovery {
         let _ = writeln!(text, "{}", detail_field(reason));
+    } else if activity.gaps.contains("unreadable pull request search") {
+        text.push_str("HECATE could not read GitHub's pull request search results. Retry later.\n");
     }
     if let Some(hint) = activity.unresolved.values().next() {
         let _ = writeln!(
@@ -390,20 +396,6 @@ fn render_summary(
             m.pull.number,
             detail_field(&m.pull.html_url)
         );
-    }
-    if activity.gaps.contains("GitHub resource not found") {
-        text.push_str("GitHub could not find a requested record. Check that it is still public.\n");
-    }
-    if activity.gaps.contains("unreadable pull request search") {
-        text.push_str("HECATE could not read GitHub's pull request search results.\n");
-    } else if activity.gaps.contains("unreadable GitHub response") {
-        text.push_str("HECATE could not read part of GitHub's response.\n");
-    }
-    if activity
-        .gaps
-        .contains("GitHub request failed or response incomplete")
-    {
-        text.push_str("A GitHub request failed. Check your connection and retry.\n");
     }
     if !activity.gaps.is_empty() || activity.state.is_none() {
         if !activity.missing.is_empty() {

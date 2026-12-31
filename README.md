@@ -32,7 +32,7 @@ hecate inspect .
 hecate https://github.com/owner/repo 123
 ```
 
-Make sure Cargo's bin directory is on your `PATH`. Replace the URL and number with a public repository and an open issue. Use an interactive terminal for the guided command. GitHub access requires a network connection. You can investigate without a model provider.
+Make sure Cargo's bin directory is on your `PATH`. Replace the URL and number with a public repository and an open issue. Use an interactive terminal for the guided command. Investigating GitHub repositories requires a network connection. You can check local access settings offline with `hecate github`. You can investigate without a model provider.
 
 ## The idea
 
@@ -164,7 +164,7 @@ A pull request (PR) is someone’s proposed change. HECATE checks the issue and 
 | Only words, filenames or nearby code match | Ask for a failing example and the function involved. The technical view keeps these hints. |
 | GitHub checks failed or required results were incomplete | Check access, wait out rate limits and retry. Missing data cannot clear the issue for work. |
 
-If GitHub asks HECATE to pause, wait for the displayed interval and rerun the same command. A private or inaccessible repository may instead require checking visibility and token permissions. HECATE does not scan all open issues after a failed issue lookup. A partial investigation cannot authorize a workspace. Technical details show which checks returned evidence and the last known core and search budgets. See the [request budget](docs/ARCHITECTURE.md#github-request-budget).
+If GitHub asks HECATE to pause, wait for the displayed interval and rerun the same command. If a repository is inaccessible, verify its URL and confirm that it is public. HECATE does not support private repositories, even with broader token permissions. HECATE does not scan all open issues after a failed issue lookup. A partial investigation cannot authorize a workspace. Technical details show which checks returned evidence and the last known core and search budgets. See the [request budget](docs/ARCHITECTURE.md#github-request-budget).
 
 Preparation requires an open issue, sufficiently complete checks and a specific connection between reported behavior and a declaration found in the code. For example, a report that `refresh_cache` returns stale entries gives HECATE a concrete function to look for. Assignment, a maintainer request to wait, conflicting evidence or signs of a prior fix can also stop preparation.
 
@@ -270,7 +270,20 @@ Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
 Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
 ```
 
-After changing settings, start `hecate github` again from the same PowerShell session. Already running programs keep their own environment.
+After changing settings, start `hecate github` again from the same PowerShell session. Already running programs keep their own environment. Removing a variable does not revoke a token. Never paste a token into HECATE, a chat or an issue report.
+
+### Troubleshooting GitHub checks
+
+| What happened | What to do |
+|---|---|
+| Invalid local configuration or rejected token | Run `hecate github` for removal or replacement steps. You can use public repositories anonymously. |
+| Anonymous request denied, or resource missing or inaccessible | Check the current public repository URL and issue number. A token cannot enable private repositories in HECATE. |
+| Core or search quota too low | Wait at least as long as indicated. For anonymous access, optional token setup may increase the allowance. |
+| Secondary limit or temporary restriction | Pause requests and respect the suggested wait. GitHub may still restrict requests afterward. |
+| Connection failed | Check your network, proxy or firewall settings. |
+| Timeout, interrupted download or GitHub service failure | Retry later. If archive extraction fails locally, check disk space and cache permissions. |
+| Public source archive denied | Verify the repository is still public. HECATE sends no API token to the archive host. |
+| Activity checks incomplete | Retry the investigation before preparing a workspace. If a refresh fails, keep your existing workspace and resume when the checks can complete. |
 
 ## Planned architecture
 

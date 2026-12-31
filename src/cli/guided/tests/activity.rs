@@ -802,10 +802,20 @@ fn stale_or_unavailable_reviews_cannot_authorize_resume() {
             fresh(readiness::credible_fixture(), a),
         )
     };
+    let failure = reassess(saved, commit, false, Err("offline".into())).unwrap_err();
+    for expected in [
+        "offline",
+        "stale",
+        "workspace is preserved",
+        "No patch was applied",
+    ] {
+        assert!(failure.contains(expected));
+    }
+    assert!(!failure.contains("Check GitHub access"));
+    let missing = application::guided_review(&d, 99).err().unwrap();
+    let failure = reassess(saved, commit, false, Err(missing)).unwrap_err();
     assert!(
-        reassess(saved, commit, false, Err("offline".into()))
-            .unwrap_err()
-            .contains("stale")
+        failure.contains("workspace is preserved") && !failure.contains("No workspace was created")
     );
     assert!(
         check(Activity::unavailable())
@@ -878,14 +888,22 @@ fn broken_search_responses_do_not_appear_empty() {
     for (response, reason) in [
         ((200, json!({"items":null})), "could not read"),
         (search(vec![foreign]), "could not read"),
-        ((503, json!({})), "request failed"),
-        ((429, json!({})), "rate limit"),
+        (
+            (503, json!({"message":"secret-body"})),
+            "GitHub could not complete the request",
+        ),
+        ((429, json!({})), "temporarily restricted"),
+        ((206, json!({})), "response was incomplete"),
+        ((401, json!({})), "anonymous request"),
+        ((403, json!({})), "denied access"),
     ] {
         let mut rows = vec![(200, json!([])); 6];
         rows[3] = response;
         let mut a = open();
         mock_client(rows).collect_activity(&d.github_repository, &d.issues[0], None, &mut a);
         let text = description(&d, &a);
+        assert_eq!(text.matches(reason).count(), 1, "{text}");
+        assert!(!text.contains("Check your connection") && !text.contains("secret-body"));
         assert!(
             text.contains(reason) && !text.contains("no matching pull request"),
             "{text}"
