@@ -41,6 +41,74 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn created_directories_and_exclusive_stage_have_user_owner_and_protected_acl() {
+    let f = Fixture::new();
+    let store = f.open();
+    let (mut dir, _) = walk(&f.base).unwrap();
+    for name in ["Hecate", "state", "receipts", "v1"] {
+        dir = open_dir_child_nofollow(&dir, name.as_ref()).unwrap();
+        let file = handle(&dir).unwrap();
+        assert_eq!(windows::fixture_security(&file), (true, true));
+        windows::private(&file).unwrap();
+    }
+    let sentinel = b"preserve these staging bytes";
+    let mut stage = windows::create_stage(&store.dir, 42).unwrap();
+    stage.write_all(sentinel).unwrap();
+    assert_eq!(windows::fixture_security(&stage), (true, true));
+    windows::private(&stage).unwrap();
+    windows::single_link(&stage).unwrap();
+    let identity = file_object_identity(&stage).unwrap();
+    drop(stage);
+    assert!(matches!(
+        windows::create_stage(&store.dir, 42),
+        Err(Error::Publication)
+    ));
+    let existing = store.dir.open(".000000000000002a.tmp").unwrap().into_std();
+    assert_eq!(file_object_identity(&existing).unwrap(), identity);
+    assert_eq!(windows::fixture_security(&existing), (true, true));
+    windows::private(&existing).unwrap();
+    windows::single_link(&existing).unwrap();
+    let mut bytes = Vec::new();
+    existing
+        .take(sentinel.len() as u64 + 1)
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, sentinel);
+}
+
+#[test]
+fn default_owned_record_is_never_repaired_or_replaced() {
+    let f = Fixture::new();
+    let store = f.open();
+    let path = f.path(&store);
+    let value = "a".repeat(64);
+    // Deliberately exercise the runner's default owner, which may differ from TokenUser.
+    fs::write(&path, &value).unwrap();
+    let before = File::open(&path).unwrap();
+    let security = windows::fixture_security(&before);
+    // Direct stderr keeps this single boolean visible even when libtest captures passing tests.
+    writeln!(
+        std::io::stderr().lock(),
+        "receipt default_owner_matches_token_user={}",
+        security.0
+    )
+    .unwrap();
+    let identity = file_object_identity(&before).unwrap();
+    drop(before);
+    if security.0 {
+        assert_eq!(store.load(), Ok(value.clone()));
+        assert_eq!(store.retain(&"b".repeat(64)), Err(Error::Conflict));
+    } else {
+        assert_eq!(store.load(), Err(Error::Unsafe));
+        assert_eq!(store.retain(&"b".repeat(64)), Err(Error::Unsafe));
+    }
+    let after = File::open(&path).unwrap();
+    assert_eq!(windows::fixture_security(&after), security);
+    assert_eq!(file_object_identity(&after).unwrap(), identity);
+    assert_eq!(fs::read_to_string(path).unwrap(), value);
+}
+
+#[test]
 fn new_preparation_round_trips_only_under_the_selected_root_before_git() {
     use crate::workspace::{
         WorkspaceResult, load_plan, prepare_with,
@@ -101,6 +169,7 @@ fn preparation_preserves_conflicting_and_damaged_records_even_after_manual_resum
         let (source, ws, receipt) = resume_fixture();
         let root = source.join("workspaces");
         let store = Store::at(&f.base, &root, &ws.path, true).unwrap();
+        store.retain(&"a".repeat(64)).unwrap();
         fs::write(f.path(&store), &bytes).unwrap();
         let plan = load_plan(&ws.plan_path).unwrap();
         let prepared =
@@ -115,28 +184,6 @@ fn preparation_preserves_conflicting_and_damaged_records_even_after_manual_resum
 }
 
 #[test]
-fn diagnostic_stage_in_verified_explicitly_owned_tree() {
-    let f = Fixture::new();
-    let mut path = f.base.clone();
-    for name in ["Hecate", "state", "receipts", "v1"] {
-        path.push(name);
-        make_private(&path, "");
-    }
-    let store = Store::at(&f.base, &f.root, &f.issue, false).unwrap();
-    trace!("isolated stage begin");
-    let file = store.stage().unwrap();
-    let security = probe!("isolated.stage.security", windows::private(&file), store);
-    probe!("isolated.stage.links", windows::single_link(&file), store).unwrap();
-    probe!(
-        "isolated.stage.identity",
-        file_object_identity(&file).map_err(|_| Error::Unsafe),
-        store
-    )
-    .unwrap();
-    security.unwrap();
-}
-
-#[test]
 fn only_fixed_canonical_records_are_accepted() {
     let f = Fixture::new();
     assert!(matches!(
@@ -147,6 +194,7 @@ fn only_fixed_canonical_records_are_accepted() {
     let store = f.open();
     let path = f.path(&store);
     assert_eq!(store.load(), Err(Error::Missing));
+    store.retain(&"a".repeat(64)).unwrap();
     for bad in [
         vec![],
         vec![b'a'; 63],
@@ -192,7 +240,7 @@ fn original_bytes_and_file_identity_survive_duplicate_and_conflict() {
 fn rename_cannot_replace_an_existing_destination() {
     let f = Fixture::new();
     let store = f.open();
-    fs::write(f.path(&store), "0".repeat(64)).unwrap();
+    store.retain(&"0".repeat(64)).unwrap();
     let first = store.existing().unwrap();
     let mut stage = store.stage().unwrap();
     stage.write_all(&[b'1'; 64]).unwrap();
@@ -283,7 +331,7 @@ fn directories_hard_links_and_locked_records_fail_closed() {
     fs::create_dir(&path).unwrap();
     assert_eq!(store.load(), Err(Error::Unsafe));
     fs::remove_dir(&path).unwrap();
-    fs::write(&path, [b'2'; 64]).unwrap();
+    store.retain(&"2".repeat(64)).unwrap();
     let lock = fs::OpenOptions::new()
         .read(true)
         .share_mode(0)
@@ -353,8 +401,11 @@ fn public_read_on_profile_does_not_propagate_and_existing_shared_app_is_rejected
 #[test]
 fn denied_creation_never_falls_back_to_a_different_directory() {
     let f = Fixture::new();
-    let parent = f.base.join("Hecate/state/receipts");
-    fs::create_dir_all(&parent).unwrap();
+    let mut parent = f.base.clone();
+    for name in ["Hecate", "state", "receipts"] {
+        parent.push(name);
+        make_private(&parent, "");
+    }
     windows::read_only_fixture(&parent.join("v1"));
     let store = Store::at(&f.base, &f.root, &f.issue, false).unwrap();
     assert_eq!(store.retain(&"d".repeat(64)), Err(Error::Publication));
@@ -365,8 +416,10 @@ fn denied_creation_never_falls_back_to_a_different_directory() {
 #[test]
 fn long_unicode_paths_round_trip() {
     let f = Fixture::new();
-    let base = f.base.join("日本語".repeat(49)).join("é".repeat(100));
-    fs::create_dir_all(&base).unwrap();
+    let parent = f.base.canonicalize().unwrap().join("日本語".repeat(49));
+    fs::create_dir(&parent).unwrap();
+    let base = parent.join("é".repeat(100));
+    make_private(&base, "");
     let store = Store::at(&base, &f.root, &f.issue, true).unwrap();
     let value = "c".repeat(64);
     store.retain(&value).unwrap();

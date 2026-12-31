@@ -1,25 +1,4 @@
 //! Private storage only. A loaded value is a candidate for resume verification, never authority.
-macro_rules! trace {
-    ($($arg:tt)*) => {{
-        #[cfg(test)]
-        eprintln!("R01B {}", format_args!($($arg)*));
-    }};
-}
-
-macro_rules! probe {
-    ($label:literal, $op:expr, $kind:ident) => {{
-        let result = $op;
-        #[cfg(test)]
-        match &result {
-            Ok(_) => trace!("{} ok", $label),
-            Err(e) => probe!(@error $kind, $label, e),
-        }
-        result
-    }};
-    (@error io, $label:expr, $e:expr) => { trace!("{} failed {:?} os={:?}", $label, $e.kind(), $e.raw_os_error()) };
-    (@error store, $label:expr, $e:expr) => { trace!("{} failed {:?}", $label, $e) };
-}
-
 #[cfg(test)]
 mod tests;
 mod windows;
@@ -28,17 +7,11 @@ use super::{
     directory_object_identity, file_object_identity, metadata_sha256, open_dir_child_nofollow,
     open_file_child_nofollow,
 };
-use cap_std::{
-    ambient_authority,
-    fs::{Dir, OpenOptions, OpenOptionsExt},
-};
+use cap_std::{ambient_authority, fs::Dir};
 use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{ErrorKind, Read, Seek, Write};
 use std::path::{Component, Path, Prefix};
-use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
-};
 
 use super::{OriginalPreparation, ReceiptError as Error};
 type Result<T> = std::result::Result<T, Error>;
@@ -49,15 +22,11 @@ struct Store {
 }
 
 fn id(dir: &Dir) -> Result<String> {
-    probe!(
-        "directory.identity",
-        directory_object_identity(dir).map_err(|_| Error::Unsafe),
-        store
-    )
+    directory_object_identity(dir).map_err(|_| Error::Unsafe)
 }
 
 fn handle(dir: &Dir) -> Result<File> {
-    probe!("directory.clone", dir.try_clone(), io)
+    dir.try_clone()
         .map(Dir::into_std_file)
         .map_err(|_| Error::Unavailable)
 }
@@ -71,25 +40,15 @@ fn walk(path: &Path) -> Result<(Dir, Vec<String>)> {
         return Err(Error::Unsafe);
     }
     let root: std::path::PathBuf = path.components().take(2).collect();
-    let mut dir = probe!(
-        "drive.open",
-        Dir::open_ambient_dir(&root, ambient_authority()),
-        io
-    )
-    .map_err(|_| Error::Unavailable)?;
-    probe!(
-        "drive.volume",
-        windows::fixed_drive(root.as_os_str(), &handle(&dir)?),
-        store
-    )?;
+    let mut dir =
+        Dir::open_ambient_dir(&root, ambient_authority()).map_err(|_| Error::Unavailable)?;
+    windows::fixed_drive(root.as_os_str(), &handle(&dir)?)?;
     let mut ids = vec![id(&dir)?];
     for component in components {
         let Component::Normal(name) = component else {
             return Err(Error::Unsafe);
         };
-        trace!("walk component={}", ids.len());
-        dir = probe!("walk.open", open_dir_child_nofollow(&dir, name), io)
-            .map_err(|_| Error::Unsafe)?;
+        dir = open_dir_child_nofollow(&dir, name).map_err(|_| Error::Unsafe)?;
         ids.push(id(&dir)?);
     }
     Ok((dir, ids))
@@ -180,61 +139,31 @@ impl Store {
     // Only tests may inject an anchor. The caller supplies the effective workspace root,
     // including any CLI override. No path comes from a manifest.
     fn at(base: &Path, root: &Path, workspace: &Path, create: bool) -> Result<Self> {
-        trace!("Store.at create={create}");
-        let (root_dir, roots) = probe!("workspace.root", walk(root), store)?;
+        let (root_dir, roots) = walk(root)?;
         let root_id = id(&root_dir)?;
-        let (_workspace, chain) = probe!("workspace.issue", walk(workspace), store)?;
-        trace!(
-            "containment ok={}",
-            chain.starts_with(&roots) && chain.len() > roots.len()
-        );
+        let (_workspace, chain) = walk(workspace)?;
         if !chain.starts_with(&roots) || chain.len() <= roots.len() {
             return Err(Error::NotBelowRoot);
         }
         let leaf = workspace.file_name().ok_or(Error::Unsafe)?;
-        let name = probe!(
-            "record.key",
-            record_name(&chain[chain.len() - 2..], leaf),
-            store
-        )?;
-        let (mut dir, ancestry) = probe!("storage.anchor", walk(base), store)?;
-        trace!("anchor.separate ok={}", !ancestry.contains(&root_id));
+        let name = record_name(&chain[chain.len() - 2..], leaf)?;
+        let (mut dir, ancestry) = walk(base)?;
         if ancestry.contains(&root_id) {
             return Err(Error::Unsafe);
         }
-        probe!(
-            "anchor.security",
-            windows::check_anchor(&handle(&dir)?),
-            store
-        )?;
+        windows::check_anchor(&handle(&dir)?)?;
         for name in ["Hecate", "state", "receipts", "v1"] {
-            trace!("component={name} create={create}");
-            if create && name == "Hecate" {
-                probe!(
-                    "protected.create",
-                    windows::create_private(&handle(&dir)?),
-                    store
-                )?;
-            } else if create
-                && let Err(e) = probe!("child.create", dir.create_dir(name), io)
-                && e.kind() != ErrorKind::AlreadyExists
-            {
-                return Err(Error::Unavailable);
+            if create {
+                windows::create_private(&handle(&dir)?, name)?;
             }
-            dir = probe!(
-                "child.open",
-                open_dir_child_nofollow(&dir, name.as_ref()),
-                io
-            )
-            .map_err(|e| match e.kind() {
+            dir = open_dir_child_nofollow(&dir, name.as_ref()).map_err(|e| match e.kind() {
                 ErrorKind::NotFound if !create => Error::Missing,
                 _ => Error::Unsafe,
             })?;
             if roots.contains(&id(&dir)?) {
-                trace!("child.separate failed Unsafe");
                 return Err(Error::Unsafe);
             }
-            probe!("child.security", windows::private(&handle(&dir)?), store)?;
+            windows::private(&handle(&dir)?)?;
         }
         Ok(Self { dir, name })
     }
@@ -261,18 +190,7 @@ impl Store {
     }
 
     fn stage(&self) -> Result<File> {
-        let name = format!(".{:016x}.tmp", RandomState::new().hash_one(&self.name));
-        let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .share_mode(FILE_SHARE_READ);
-        probe!("stage.create", self.dir.open_with(name, &options), io)
-            .map(|f| f.into_std())
-            .map_err(|_| Error::Publication)
+        windows::create_stage(&self.dir, RandomState::new().hash_one(&self.name))
     }
 
     fn retain(&self, receipt: &str) -> Result<()> {
@@ -287,13 +205,9 @@ impl Store {
         }
         let mut stage = self.stage()?;
         let result = (|| {
-            probe!("stage.security", windows::private(&stage), store)?;
-            probe!("stage.links", windows::single_link(&stage), store)?;
-            let identity = probe!(
-                "stage.identity",
-                file_object_identity(&stage).map_err(|_| Error::Unsafe),
-                store
-            )?;
+            windows::private(&stage)?;
+            windows::single_link(&stage)?;
+            let identity = file_object_identity(&stage).map_err(|_| Error::Unsafe)?;
             stage
                 .write_all(receipt.as_bytes())
                 .and_then(|_| stage.sync_all())
