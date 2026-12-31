@@ -7,17 +7,11 @@ use super::{
     directory_object_identity, file_object_identity, metadata_sha256, open_dir_child_nofollow,
     open_file_child_nofollow,
 };
-use cap_std::{
-    ambient_authority,
-    fs::{Dir, OpenOptions, OpenOptionsExt},
-};
+use cap_std::{ambient_authority, fs::Dir};
 use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{ErrorKind, Read, Seek, Write};
 use std::path::{Component, Path, Prefix};
-use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
-};
 
 use super::{OriginalPreparation, ReceiptError as Error};
 type Result<T> = std::result::Result<T, Error>;
@@ -159,13 +153,8 @@ impl Store {
         }
         windows::check_anchor(&handle(&dir)?)?;
         for name in ["Hecate", "state", "receipts", "v1"] {
-            if create && name == "Hecate" {
-                windows::create_private(&handle(&dir)?)?;
-            } else if create
-                && let Err(e) = dir.create_dir(name)
-                && e.kind() != ErrorKind::AlreadyExists
-            {
-                return Err(Error::Unavailable);
+            if create {
+                windows::create_private(&handle(&dir)?, name)?;
             }
             dir = open_dir_child_nofollow(&dir, name.as_ref()).map_err(|e| match e.kind() {
                 ErrorKind::NotFound if !create => Error::Missing,
@@ -201,19 +190,7 @@ impl Store {
     }
 
     fn stage(&self) -> Result<File> {
-        let name = format!(".{:016x}.tmp", RandomState::new().hash_one(&self.name));
-        let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .share_mode(FILE_SHARE_READ);
-        self.dir
-            .open_with(name, &options)
-            .map(|f| f.into_std())
-            .map_err(|_| Error::Publication)
+        windows::create_stage(&self.dir, RandomState::new().hash_one(&self.name))
     }
 
     fn retain(&self, receipt: &str) -> Result<()> {

@@ -5,12 +5,22 @@ use std::fs::File;
 use std::mem::{size_of, zeroed};
 use std::os::windows::{
     ffi::{OsStrExt, OsStringExt},
-    io::AsRawHandle,
+    io::{AsRawHandle, FromRawHandle},
 };
 use std::path::PathBuf;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
+use windows_sys::Wdk::{
+    Foundation::OBJECT_ATTRIBUTES,
+    Storage::FileSystem::{
+        FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
+        FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    },
+};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, LocalFree},
+    Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, LocalFree, STATUS_SUCCESS,
+        UNICODE_STRING,
+    },
     Globalization::lstrlenW,
     Security::{Authorization::*, *},
     Storage::FileSystem::*,
@@ -146,11 +156,16 @@ fn check_acl(file: &File, anchor: bool) -> Result<()> {
     })
 }
 
-pub(super) fn create_private(parent: &File) -> Result<()> {
-    create_directory(&final_path(parent)?.join("Hecate"), "FA", "")
+pub(super) fn create_private(parent: &File, name: &str) -> Result<()> {
+    create_directory(&final_path(parent)?.join(name), "FA", "")
 }
 
-fn create_directory(path: &std::path::Path, rights: &str, extra: &str) -> Result<()> {
+// Inheriting a DACL does not ensure the default owner is TokenUser.
+fn with_security<T>(
+    rights: &str,
+    extra: &str,
+    create: impl FnOnce(&SECURITY_ATTRIBUTES) -> Result<T>,
+) -> Result<T> {
     // SAFETY: both allocated strings/descriptors are freed after their last use.
     with_user(|user| unsafe {
         let mut sid = null_mut();
@@ -179,15 +194,99 @@ fn create_directory(path: &std::path::Path, rights: &str, extra: &str) -> Result
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };
-        let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-        let ok = CreateDirectoryW(name.as_ptr(), &attrs);
-        let err = std::io::Error::last_os_error();
+        let result = create(&attrs);
         LocalFree(descriptor);
-        if ok == 0 && err.kind() != std::io::ErrorKind::AlreadyExists {
+        result
+    })
+}
+
+fn create_directory(path: &std::path::Path, rights: &str, extra: &str) -> Result<()> {
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    with_security(rights, extra, |attrs| {
+        // SAFETY: name is terminated and the descriptor lives through this call.
+        if unsafe { CreateDirectoryW(name.as_ptr(), attrs) } == 0
+            && std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists
+        {
             return Err(Error::Unavailable);
         }
         Ok(())
     })
+}
+
+pub(super) fn create_stage(parent: &cap_std::fs::Dir, nonce: u64) -> Result<File> {
+    // Keep cap-std's handle-relative create semantics while supplying an explicit owner.
+    let mut wide: Vec<_> = format!(".{nonce:016x}.tmp").encode_utf16().collect();
+    let len = (wide.len() * 2) as u16;
+    let name = UNICODE_STRING {
+        Length: len,
+        MaximumLength: len,
+        Buffer: wide.as_mut_ptr(),
+    };
+    with_security("FA", "", |attrs| {
+        let object = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: parent.as_raw_handle() as _,
+            ObjectName: &name,
+            Attributes: 0x40, // OBJ_CASE_INSENSITIVE
+            SecurityDescriptor: attrs.lpSecurityDescriptor,
+            SecurityQualityOfService: null(),
+        };
+        let mut file = 0;
+        // SAFETY: the single fixed-format component, parent and descriptor live through
+        // synchronous creation. Only a successful call transfers an owned handle.
+        unsafe {
+            let mut status = zeroed();
+            if NtCreateFile(
+                &mut file,
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+                &object,
+                &mut status,
+                null(),
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_READ,
+                FILE_CREATE,
+                FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                null(),
+                0,
+            ) != STATUS_SUCCESS
+            {
+                return Err(Error::Publication);
+            }
+            Ok(File::from_raw_handle(file as _))
+        }
+    })
+}
+
+#[cfg(test)]
+pub(super) fn fixture_security(file: &File) -> (bool, bool) {
+    with_user(|user| {
+        let (mut owner, mut descriptor) = (null_mut(), null_mut());
+        let (mut control, mut revision) = (0, 0);
+        // SAFETY: the returned descriptor owns the SID until LocalFree.
+        unsafe {
+            assert_eq!(
+                GetSecurityInfo(
+                    file.as_raw_handle() as _,
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    &mut owner,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    &mut descriptor,
+                ),
+                0
+            );
+            assert_ne!(
+                GetSecurityDescriptorControl(descriptor, &mut control, &mut revision),
+                0
+            );
+            let owned = !owner.is_null() && EqualSid(owner, user) != 0;
+            LocalFree(descriptor);
+            Ok((owned, control & SE_DACL_PROTECTED != 0))
+        }
+    })
+    .unwrap()
 }
 
 #[cfg(test)]
