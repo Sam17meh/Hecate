@@ -248,7 +248,29 @@ By default, workspaces are stored in the platform user-data directory under `.he
 
 All issue-to-code mappings and rankings are heuristic suggestions, not confirmed bugs or validated fixes. Current source analysis is Rust-focused. The discovery and planning commands do not modify source code or create pull requests.
 
-Public GitHub repositories work without a token. For authenticated API requests, HECATE reads the first nonblank environment variable in this order, `GITHUB_TOKEN` then `GH_TOKEN`, once per GitHub client. Use a token with only the read access needed. If GitHub rejects it, correct or unset it before retrying. HECATE does not automatically switch credentials or retry anonymously. Authentication does not enable private repositories. If a project moved, use its current GitHub URL.
+## GitHub access
+
+Run `hecate github` or choose **GitHub access** on the main menu. This checks local settings without contacting GitHub or showing the token. **Anonymous** works for public repositories. **Configured** identifies the selected variable. Only a request to GitHub can establish whether GitHub accepts the token.
+
+An optional token may raise API limits. Use only the read access needed. HECATE reads `GITHUB_TOKEN` first and uses `GH_TOKEN` only if the first is missing or blank, once per GitHub client. If GitHub rejects a token, correct or unset it before retrying. HECATE does not automatically switch credentials or retry anonymously. Private repositories remain unsupported. GitHub access is separate from the AI provider key (`HECATE_API_KEY`). If a project moved, use its current GitHub URL.
+
+For temporary access in PowerShell 5.1, run these lines in PowerShell. Enter the token only at the masked prompt.
+
+```powershell
+$secureToken = Read-Host "Enter your GitHub token" -AsSecureString
+$credential = [System.Net.NetworkCredential]::new("", $secureToken)
+$env:GITHUB_TOKEN = $credential.Password
+Remove-Variable credential, secureToken
+```
+
+The environment variable holds the token in plain text. Programs started from this session can read it. To return to anonymous access in this session, remove both variables.
+
+```powershell
+Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
+```
+
+After changing settings, start `hecate github` again from the same PowerShell session. Already running programs keep their own environment.
 
 ## Planned architecture
 

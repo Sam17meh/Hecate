@@ -7,6 +7,7 @@ pub(crate) fn dispatch(command: Command) -> Result<(), String> {
 
 fn dispatch_with(command: Command, executor: &mut impl CommandExecutor) -> Result<(), String> {
     match command {
+        Command::Github => super::github_access(),
         Command::Start {
             repository,
             issue_number,

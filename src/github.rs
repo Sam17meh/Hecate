@@ -22,6 +22,37 @@ const MAX_GITHUB_ERROR_RESPONSE_BYTES: u64 = 4 * 1024;
 const MAX_GITHUB_ISSUES_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_GITHUB_ISSUES: usize = 10_000;
 
+/// Local configuration only. This says nothing about GitHub accepting a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GitHubAccess {
+    Anonymous,
+    Configured(TokenSource),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenSource {
+    GitHubToken,
+    GhToken,
+}
+
+impl TokenSource {
+    fn variable(self) -> &'static str {
+        match self {
+            Self::GitHubToken => "GITHUB_TOKEN",
+            Self::GhToken => "GH_TOKEN",
+        }
+    }
+}
+
+impl std::fmt::Display for GitHubAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Anonymous => f.write_str("Anonymous"),
+            Self::Configured(source) => write!(f, "Configured via {}", source.variable()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitHubRepository {
     pub id: Option<u64>,
@@ -57,7 +88,9 @@ pub struct GitHubClient {
 
 impl std::fmt::Debug for GitHubClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GitHubClient").finish_non_exhaustive()
+        f.debug_struct("GitHubClient")
+            .field("access", &self.access())
+            .finish_non_exhaustive()
     }
 }
 
@@ -120,6 +153,14 @@ struct LabelResponse {
 }
 
 impl GitHubClient {
+    /// Inspect this client's original selection without reading the environment or contacting GitHub.
+    pub(crate) fn access(&self) -> GitHubAccess {
+        match &self.auth {
+            Authentication::Anonymous => GitHubAccess::Anonymous,
+            Authentication::Bearer(source, _) => GitHubAccess::Configured(*source),
+        }
+    }
+
     pub fn new() -> Result<Self, String> {
         let cache_dir = cache_dir_from_config(std::env::var_os("HECATE_CACHE_DIR"));
         static LIMITS: OnceLock<Arc<Mutex<limits::Limits>>> = OnceLock::new();
@@ -403,10 +444,18 @@ fn nonblank_configured_path(value: Option<OsString>) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn select_github_token(github_token: Option<String>, gh_token: Option<String>) -> Option<String> {
-    github_token
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| gh_token.filter(|value| !value.trim().is_empty()))
+fn select_github_token(
+    get: impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<(TokenSource, String)>, Error> {
+    for source in [TokenSource::GitHubToken, TokenSource::GhToken] {
+        if let Some(value) = get(source.variable()) {
+            let token = value.into_string().map_err(|_| Error::InvalidCredential)?;
+            if !token.trim().is_empty() {
+                return Ok(Some((source, token)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn body_error(error: std::io::Error) -> Error {
@@ -676,31 +725,36 @@ mod tests {
 
     #[test]
     fn github_token_selection_handles_missing_and_blank_values() {
-        assert_eq!(select_github_token(None, None), None);
+        let select = |primary: Option<String>, fallback: Option<String>| {
+            select_github_token(|name| match name {
+                "GITHUB_TOKEN" => primary.as_ref().map(OsString::from),
+                "GH_TOKEN" => fallback.as_ref().map(OsString::from),
+                _ => panic!("unexpected configuration lookup"),
+            })
+            .unwrap()
+        };
+        assert_eq!(select(None, None), None);
         assert_eq!(
-            select_github_token(Some("primary-token".into()), None),
-            Some("primary-token".into())
+            select(Some("primary-token".into()), None),
+            Some((TokenSource::GitHubToken, "primary-token".into()))
         );
         assert_eq!(
-            select_github_token(Some("primary-token".into()), Some("fallback-token".into())),
-            Some("primary-token".into())
+            select(Some("primary-token".into()), Some("fallback-token".into())),
+            Some((TokenSource::GitHubToken, "primary-token".into()))
         );
         assert_eq!(
-            select_github_token(None, Some("fallback-token".into())),
-            Some("fallback-token".into())
+            select(None, Some("fallback-token".into())),
+            Some((TokenSource::GhToken, "fallback-token".into()))
         );
         assert_eq!(
-            select_github_token(Some(String::new()), Some("fallback-token".into())),
-            Some("fallback-token".into())
+            select(Some(String::new()), Some("fallback-token".into())),
+            Some((TokenSource::GhToken, "fallback-token".into()))
         );
         assert_eq!(
-            select_github_token(Some(" \t ".into()), Some("fallback-token".into())),
-            Some("fallback-token".into())
+            select(Some(" \t ".into()), Some("fallback-token".into())),
+            Some((TokenSource::GhToken, "fallback-token".into()))
         );
-        assert_eq!(
-            select_github_token(Some(" ".into()), Some("\t".into())),
-            None
-        );
+        assert_eq!(select(Some(" ".into()), Some("\t".into())), None);
     }
 
     #[test]

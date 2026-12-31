@@ -30,9 +30,118 @@ fn authenticated(base: String) -> GitHubClient {
     GitHubClient::build(
         base,
         PathBuf::new(),
-        Authentication::resolve(Some("synthetic-credential".into()), Some("other".into())).unwrap(),
+        Authentication::from_environment(|name| {
+            Some(
+                if name == "GITHUB_TOKEN" {
+                    "synthetic-credential"
+                } else {
+                    "other"
+                }
+                .into(),
+            )
+        })
+        .unwrap(),
     )
     .unwrap()
+}
+
+#[test]
+fn access_reports_only_local_configuration_without_http() {
+    use GitHubAccess::{Anonymous, Configured};
+    use TokenSource::{GhToken, GitHubToken};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    const PRIMARY: &str = "canaryAlpha-12347-endPrimary";
+    const SECONDARY: &str = "canaryBeta-98346-endSecondary";
+    const INVALID: &str = "malformedDelta\nendInvalid";
+    for (primary, fallback, expected) in [
+        (None, None, Ok(Anonymous)),
+        (Some(" "), Some("\t"), Ok(Anonymous)),
+        (Some(PRIMARY), None, Ok(Configured(GitHubToken))),
+        (None, Some(SECONDARY), Ok(Configured(GhToken))),
+        (Some(" \t"), Some(SECONDARY), Ok(Configured(GhToken))),
+        (Some(PRIMARY), Some(SECONDARY), Ok(Configured(GitHubToken))),
+        (
+            Some(INVALID),
+            Some(SECONDARY),
+            Err(Error::InvalidCredential),
+        ),
+        (None, Some(INVALID), Err(Error::InvalidCredential)),
+    ] {
+        let auth = Authentication::from_environment(|key| match key {
+            "GITHUB_TOKEN" => primary.map(Into::into),
+            "GH_TOKEN" => fallback.map(Into::into),
+            _ => panic!("unexpected configuration lookup"),
+        });
+        let actual =
+            auth.map(|auth| GitHubClient::build(base.clone(), PathBuf::new(), auth).unwrap());
+        let output = match &actual {
+            Ok(client) => {
+                let access = client.access();
+                assert_eq!(access, client.access());
+                assert_eq!(
+                    access.to_string(),
+                    match access {
+                        Anonymous => "Anonymous",
+                        Configured(GitHubToken) => "Configured via GITHUB_TOKEN",
+                        Configured(GhToken) => "Configured via GH_TOKEN",
+                    }
+                );
+                format!("{client:?} {access:?} {access}")
+            }
+            Err(error) => format!("{error:?} {error}"),
+        };
+        for secret in [
+            PRIMARY,
+            SECONDARY,
+            INVALID,
+            "canaryAlpha",
+            "canaryBeta",
+            "endPrimary",
+            "endSecondary",
+            "malformedDelta",
+            "endInvalid",
+        ] {
+            assert!(
+                !output.contains(secret),
+                "credential in configuration diagnostics"
+            );
+        }
+        assert_eq!(actual.map(|client| client.access()), expected);
+    }
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn non_unicode_credentials_fail_only_when_selected() {
+    #[cfg(windows)]
+    let invalid = {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0xd800])
+    };
+    #[cfg(unix)]
+    let invalid = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![0xff])
+    };
+    for primary in [true, false] {
+        let auth = Authentication::from_environment(|key| match (key, primary) {
+            ("GITHUB_TOKEN", false) => Some(" ".into()),
+            ("GH_TOKEN", true) => Some("valid-fallback".into()),
+            _ => Some(invalid.clone()),
+        });
+        assert!(matches!(auth, Err(Error::InvalidCredential)));
+    }
+    let auth = Authentication::from_environment(|key| {
+        assert_eq!(key, "GITHUB_TOKEN", "unused fallback must not be read");
+        Some("valid-primary".into())
+    });
+    assert!(matches!(
+        auth,
+        Ok(Authentication::Bearer(TokenSource::GitHubToken, _))
+    ));
 }
 
 const CHILD: &str = "hecate-auth-child";
@@ -46,7 +155,9 @@ fn mock_is_anonymous_despite_inherited_credentials() {
             panic!("invalid synthetic authentication context");
         }
         let auth = Authentication::environment().unwrap();
-        assert!(matches!(&auth, Authentication::Bearer(h) if h == "Bearer fake-primary"));
+        assert!(
+            matches!(&auth, Authentication::Bearer(TokenSource::GitHubToken, h) if h == "Bearer fake-primary")
+        );
         let (base, rx) = server(vec![
             json_reply(json!(1)),
             json_reply(json!(2)),
@@ -55,9 +166,14 @@ fn mock_is_anonymous_despite_inherited_credentials() {
             json_reply(json!(5)),
         ]);
         let mock = GitHubClient::with_config(base.clone(), PathBuf::new()).unwrap();
+        assert_eq!(mock.access(), GitHubAccess::Anonymous);
         mock.json::<u64>(&base).unwrap();
         assert!(rx.recv().unwrap().1.is_none());
         let client = GitHubClient::build(base.clone(), PathBuf::new(), auth).unwrap();
+        assert_eq!(
+            client.access(),
+            GitHubAccess::Configured(TokenSource::GitHubToken)
+        );
         for path in ["one", "two"] {
             client.json::<u64>(&format!("{base}/{path}")).unwrap();
             assert!(rx.recv().unwrap().1.as_deref() == Some("Bearer fake-primary"));
@@ -142,16 +258,28 @@ fn status_and_decode_errors_are_typed_and_secret_free() {
             br#"{"message":"synthetic-credential"}"#.to_vec(),
         )]);
         let client = authenticated(base.clone());
+        let configured = GitHubAccess::Configured(TokenSource::GitHubToken);
+        assert_eq!(client.access(), configured);
         let error = client.json::<u64>(&base).unwrap_err();
+        assert_eq!(client.access(), configured);
         assert_eq!(error, expected);
-        assert!(!format!("{client:?} {error:?} {error}").contains("synthetic-credential"));
+        for secret in ["synthetic-credential", "synthetic-", "-credential"] {
+            assert!(!format!("{client:?} {error:?} {error}").contains(secret));
+        }
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),
             [("/".to_string(), Some("Bearer synthetic-credential".into()))]
         );
     }
     assert!(matches!(
-        Authentication::resolve(Some("fake\nheader".into()), Some("other".into())),
+        Authentication::from_environment(|name| Some(
+            if name == "GITHUB_TOKEN" {
+                "fake\nheader"
+            } else {
+                "other"
+            }
+            .into()
+        )),
         Err(InvalidCredential)
     ));
 }

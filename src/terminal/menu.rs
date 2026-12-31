@@ -16,7 +16,7 @@ const LOGO: &[&str] = &[
     " |  _  | | |___  | |___   / ___ \\    | |   | |___",
     " |_| |_| |_____|  \\____| /_/   \\_\\   |_|   |_____|",
 ];
-const MENU_ITEMS: [(&str, &str); 9] = [
+const MENU_ITEMS: [(&str, &str); 10] = [
     ("Start", "GitHub URL and issue number"),
     ("Inspect", "Explore a repository"),
     ("Discover", "Find contribution opportunities"),
@@ -24,6 +24,7 @@ const MENU_ITEMS: [(&str, &str); 9] = [
     ("Prepare", "Preview an isolated workspace"),
     ("Contribute", "Propose and review a patch"),
     ("Resume", "Continue or inspect previous work"),
+    ("GitHub access", "Check settings and token setup"),
     ("Help", "Commands and documentation"),
     ("Exit", "Leave HECATE"),
 ];
@@ -38,6 +39,7 @@ enum MenuAction {
     Prepare,
     Contribute,
     Resume,
+    Github,
     Help,
     Exit,
 }
@@ -254,8 +256,9 @@ fn action_for_selection(index: usize) -> Option<MenuAction> {
         4 => Some(MenuAction::Prepare),
         5 => Some(MenuAction::Contribute),
         6 => Some(MenuAction::Resume),
-        7 => Some(MenuAction::Help),
-        8 => Some(MenuAction::Exit),
+        7 => Some(MenuAction::Github),
+        8 => Some(MenuAction::Help),
+        9 => Some(MenuAction::Exit),
         _ => None,
     }
 }
@@ -266,6 +269,7 @@ fn collect_command(
     output: &mut impl Write,
 ) -> io::Result<CollectedCommand> {
     let command = match action {
+        MenuAction::Github => Command::Github,
         MenuAction::Inspect => {
             let repository = match required_value(input, output, "Repository path or owner/repo")? {
                 PromptResult::Value(value) => value,
@@ -582,7 +586,7 @@ mod tests {
                         .all(|s| measure_text_width(s) < usize::from(columns))
                 );
                 let rows = table(&MENU_ITEMS, design.width - 2);
-                assert_eq!(rows.len(), 9);
+                assert_eq!(rows.len(), 10);
                 for (row, (label, detail)) in rows.iter().zip(MENU_ITEMS) {
                     assert!(row.starts_with(label));
                     assert_eq!(row.contains(detail), columns >= 59);
@@ -638,9 +642,30 @@ mod tests {
         assert_eq!(action_for_selection(4), Some(MenuAction::Prepare));
         assert_eq!(action_for_selection(5), Some(MenuAction::Contribute));
         assert_eq!(action_for_selection(6), Some(MenuAction::Resume));
-        assert_eq!(action_for_selection(7), Some(MenuAction::Help));
-        assert_eq!(action_for_selection(8), Some(MenuAction::Exit));
-        assert_eq!(action_for_selection(9), None);
+        assert_eq!(action_for_selection(7), Some(MenuAction::Github));
+        assert_eq!(action_for_selection(8), Some(MenuAction::Help));
+        assert_eq!(action_for_selection(9), Some(MenuAction::Exit));
+        assert_eq!(action_for_selection(10), None);
+    }
+
+    #[test]
+    fn github_access_dispatches_without_input_and_returns_to_menu() {
+        assert_eq!(super::MENU_ITEMS[7].0, "GitHub access");
+        let mut selections = [MenuAction::Github, MenuAction::Exit].into_iter();
+        let mut commands = Vec::new();
+        run_loop(
+            || Ok(selections.next()),
+            |action| Ok(collect_command(action, &mut io::empty(), &mut io::sink()).unwrap()),
+            |command| {
+                commands.push(command);
+                Ok(())
+            },
+            || panic!("unexpected help"),
+            |_| panic!("unexpected error"),
+        )
+        .unwrap();
+        assert_eq!(commands, [Command::Github]);
+        assert_eq!(selections.len(), 0);
     }
 
     #[test]

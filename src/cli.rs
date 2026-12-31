@@ -30,6 +30,8 @@ struct Cli {
 
 #[derive(clap::Subcommand, Debug, PartialEq, Eq)]
 pub(crate) enum Command {
+    /// Show local GitHub access and optional token setup without contacting GitHub
+    Github,
     /// Start a guided contribution with a public GitHub URL and an open issue number
     Start {
         repository: String,
@@ -139,6 +141,48 @@ pub(crate) fn dispatch_command(command: Command) -> Result<(), String> {
 
 pub(crate) fn help_text() -> String {
     Cli::command().render_help().to_string()
+}
+
+fn github_access() -> Result<(), String> {
+    let access = github::GitHubClient::new().map(|client| client.access());
+    presentation::section_title("GitHub access");
+    match &access {
+        Ok(state) => presentation::information(&format!(
+            "{state}. Local settings only. No request was sent to GitHub."
+        )),
+        Err(_) => presentation::warning("Could not determine access. Check the settings below."),
+    }
+    presentation::line(
+        "You can inspect public repositories without a token. An optional read-only token may raise API limits. Private repositories are unsupported.",
+    );
+    presentation::line(
+        "HECATE uses GITHUB_TOKEN first, then GH_TOKEN only if the first is missing or blank. A configured token has not been verified by this command.",
+    );
+    presentation::line("GitHub access is separate from your AI provider key (HECATE_API_KEY).");
+
+    presentation::section_title("Optional setup in PowerShell 5.1");
+    presentation::line(
+        "Run these lines in PowerShell. Enter the token only at the masked prompt. Programs started from this session can read the variable.",
+    );
+    presentation::multiline_block(
+        "",
+        r#"$secureToken = Read-Host "Enter your GitHub token" -AsSecureString
+$credential = [System.Net.NetworkCredential]::new("", $secureToken)
+$env:GITHUB_TOKEN = $credential.Password
+Remove-Variable credential, secureToken"#,
+    );
+
+    presentation::section_title("Remove both tokens from this session");
+    presentation::multiline_block(
+        "",
+        "Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue\nRemove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue",
+    );
+    presentation::line(
+        "After changing settings, run hecate github again from that PowerShell session.",
+    );
+    access.map(|_| ()).map_err(|error| {
+        format!("{error} For invalid credentials, clear both variables or set a new token using the steps above.")
+    })
 }
 
 pub(crate) mod advisory;

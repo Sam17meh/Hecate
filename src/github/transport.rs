@@ -1,5 +1,5 @@
 use super::{
-    GitHubClient, MAX_GITHUB_ERROR_RESPONSE_BYTES, limits, read_response_limited,
+    GitHubClient, MAX_GITHUB_ERROR_RESPONSE_BYTES, TokenSource, limits, read_response_limited,
     select_github_token,
 };
 use reqwest::{
@@ -16,30 +16,18 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) enum Authentication {
     Anonymous,
-    Bearer(HeaderValue),
+    Bearer(TokenSource, HeaderValue),
 }
 
 impl Authentication {
     pub(super) fn environment() -> Result<Self, Error> {
-        let read = |key| match std::env::var(key) {
-            Ok(value) => Ok(Some(value)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(_) => Err(Error::InvalidCredential),
-        };
-        let primary = read("GITHUB_TOKEN")?;
-        let fallback = if primary.as_ref().is_none_or(|s| s.trim().is_empty()) {
-            read("GH_TOKEN")?
-        } else {
-            None
-        };
-        Self::resolve(primary, fallback)
+        Self::from_environment(|key| std::env::var_os(key))
     }
 
-    pub(super) fn resolve(
-        primary: Option<String>,
-        fallback: Option<String>,
+    pub(super) fn from_environment(
+        get: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self, Error> {
-        let Some(token) = select_github_token(primary, fallback) else {
+        let Some((source, token)) = select_github_token(get)? else {
             return Ok(Self::Anonymous);
         };
         if !token.bytes().all(|b| b.is_ascii_graphic()) {
@@ -48,7 +36,7 @@ impl Authentication {
         let mut header = HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| Error::InvalidCredential)?;
         header.set_sensitive(true);
-        Ok(Self::Bearer(header))
+        Ok(Self::Bearer(source, header))
     }
 }
 
@@ -157,7 +145,7 @@ impl GitHubClient {
             .get(url)
             .header(USER_AGENT, "hecate-repository-intelligence")
             .header(ACCEPT, "application/vnd.github+json");
-        if let Authentication::Bearer(token) = &self.auth {
+        if let Authentication::Bearer(_, token) = &self.auth {
             request = request.header(AUTHORIZATION, token.clone());
         }
         // The blocking client's default alone restarts its wait on each body read.
