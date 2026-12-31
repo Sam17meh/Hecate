@@ -23,4 +23,14 @@ jobs:
           components: rustfmt
       - run: cargo fmt --check
       - run: cargo check --locked
+      - name: Receipt initialization trace
+        if: matrix.os == 'windows-latest' && github.ref == 'refs/heads/diagnostic/r0-1b-windows-receipts'
+        run: cargo test --locked --bin hecate -- workspace::receipts::tests::only_fixed_canonical_records_are_accepted --exact --nocapture --test-threads=1
+      - name: Receipt group serial
+        if: "!cancelled() && matrix.os == 'windows-latest' && github.ref == 'refs/heads/diagnostic/r0-1b-windows-receipts'"
+        run: cargo test --locked --bin hecate -- workspace::receipts::tests:: --nocapture --test-threads=1
+      - name: Receipt group parallel
+        if: "!cancelled() && matrix.os == 'windows-latest' && github.ref == 'refs/heads/diagnostic/r0-1b-windows-receipts'"
+        run: cargo test --locked --bin hecate -- workspace::receipts::tests::
       - run: cargo test --locked
+        if: success() || (!cancelled() && matrix.os == 'windows-latest' && github.ref == 'refs/heads/diagnostic/r0-1b-windows-receipts')

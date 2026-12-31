@@ -1,4 +1,25 @@
 //! Private storage only. A loaded value is a candidate for resume verification, never authority.
+macro_rules! trace {
+    ($($arg:tt)*) => {{
+        #[cfg(test)]
+        eprintln!("R01B {}", format_args!($($arg)*));
+    }};
+}
+
+macro_rules! probe {
+    ($label:literal, $op:expr, $kind:ident) => {{
+        let result = $op;
+        #[cfg(test)]
+        match &result {
+            Ok(_) => trace!("{} ok", $label),
+            Err(e) => probe!(@error $kind, $label, e),
+        }
+        result
+    }};
+    (@error io, $label:expr, $e:expr) => { trace!("{} failed {:?} os={:?}", $label, $e.kind(), $e.raw_os_error()) };
+    (@error store, $label:expr, $e:expr) => { trace!("{} failed {:?}", $label, $e) };
+}
+
 #[cfg(test)]
 mod tests;
 mod windows;
@@ -28,11 +49,15 @@ struct Store {
 }
 
 fn id(dir: &Dir) -> Result<String> {
-    directory_object_identity(dir).map_err(|_| Error::Unsafe)
+    probe!(
+        "directory.identity",
+        directory_object_identity(dir).map_err(|_| Error::Unsafe),
+        store
+    )
 }
 
 fn handle(dir: &Dir) -> Result<File> {
-    dir.try_clone()
+    probe!("directory.clone", dir.try_clone(), io)
         .map(Dir::into_std_file)
         .map_err(|_| Error::Unavailable)
 }
@@ -46,15 +71,25 @@ fn walk(path: &Path) -> Result<(Dir, Vec<String>)> {
         return Err(Error::Unsafe);
     }
     let root: std::path::PathBuf = path.components().take(2).collect();
-    let mut dir =
-        Dir::open_ambient_dir(&root, ambient_authority()).map_err(|_| Error::Unavailable)?;
-    windows::fixed_drive(root.as_os_str(), &handle(&dir)?)?;
+    let mut dir = probe!(
+        "drive.open",
+        Dir::open_ambient_dir(&root, ambient_authority()),
+        io
+    )
+    .map_err(|_| Error::Unavailable)?;
+    probe!(
+        "drive.volume",
+        windows::fixed_drive(root.as_os_str(), &handle(&dir)?),
+        store
+    )?;
     let mut ids = vec![id(&dir)?];
     for component in components {
         let Component::Normal(name) = component else {
             return Err(Error::Unsafe);
         };
-        dir = open_dir_child_nofollow(&dir, name).map_err(|_| Error::Unsafe)?;
+        trace!("walk component={}", ids.len());
+        dir = probe!("walk.open", open_dir_child_nofollow(&dir, name), io)
+            .map_err(|_| Error::Unsafe)?;
         ids.push(id(&dir)?);
     }
     Ok((dir, ids))
@@ -145,36 +180,61 @@ impl Store {
     // Only tests may inject an anchor. The caller supplies the effective workspace root,
     // including any CLI override. No path comes from a manifest.
     fn at(base: &Path, root: &Path, workspace: &Path, create: bool) -> Result<Self> {
-        let (root_dir, roots) = walk(root)?;
+        trace!("Store.at create={create}");
+        let (root_dir, roots) = probe!("workspace.root", walk(root), store)?;
         let root_id = id(&root_dir)?;
-        let (_workspace, chain) = walk(workspace)?;
+        let (_workspace, chain) = probe!("workspace.issue", walk(workspace), store)?;
+        trace!(
+            "containment ok={}",
+            chain.starts_with(&roots) && chain.len() > roots.len()
+        );
         if !chain.starts_with(&roots) || chain.len() <= roots.len() {
             return Err(Error::NotBelowRoot);
         }
         let leaf = workspace.file_name().ok_or(Error::Unsafe)?;
-        let name = record_name(&chain[chain.len() - 2..], leaf)?;
-        let (mut dir, ancestry) = walk(base)?;
+        let name = probe!(
+            "record.key",
+            record_name(&chain[chain.len() - 2..], leaf),
+            store
+        )?;
+        let (mut dir, ancestry) = probe!("storage.anchor", walk(base), store)?;
+        trace!("anchor.separate ok={}", !ancestry.contains(&root_id));
         if ancestry.contains(&root_id) {
             return Err(Error::Unsafe);
         }
-        windows::check_anchor(&handle(&dir)?)?;
+        probe!(
+            "anchor.security",
+            windows::check_anchor(&handle(&dir)?),
+            store
+        )?;
         for name in ["Hecate", "state", "receipts", "v1"] {
+            trace!("component={name} create={create}");
             if create && name == "Hecate" {
-                windows::create_private(&handle(&dir)?)?;
+                probe!(
+                    "protected.create",
+                    windows::create_private(&handle(&dir)?),
+                    store
+                )?;
             } else if create
-                && let Err(e) = dir.create_dir(name)
+                && let Err(e) = probe!("child.create", dir.create_dir(name), io)
                 && e.kind() != ErrorKind::AlreadyExists
             {
                 return Err(Error::Unavailable);
             }
-            dir = open_dir_child_nofollow(&dir, name.as_ref()).map_err(|e| match e.kind() {
+            dir = probe!(
+                "child.open",
+                open_dir_child_nofollow(&dir, name.as_ref()),
+                io
+            )
+            .map_err(|e| match e.kind() {
                 ErrorKind::NotFound if !create => Error::Missing,
                 _ => Error::Unsafe,
             })?;
             if roots.contains(&id(&dir)?) {
+                trace!("child.separate failed Unsafe");
                 return Err(Error::Unsafe);
             }
-            windows::private(&handle(&dir)?)?;
+            probe!("child.security", windows::private(&handle(&dir)?), store)?;
         }
         Ok(Self { dir, name })
     }
@@ -210,8 +270,7 @@ impl Store {
             .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .share_mode(FILE_SHARE_READ);
-        self.dir
-            .open_with(name, &options)
+        probe!("stage.create", self.dir.open_with(name, &options), io)
             .map(|f| f.into_std())
             .map_err(|_| Error::Publication)
     }
@@ -228,9 +287,13 @@ impl Store {
         }
         let mut stage = self.stage()?;
         let result = (|| {
-            windows::private(&stage)?;
-            windows::single_link(&stage)?;
-            let identity = file_object_identity(&stage).map_err(|_| Error::Unsafe)?;
+            probe!("stage.security", windows::private(&stage), store)?;
+            probe!("stage.links", windows::single_link(&stage), store)?;
+            let identity = probe!(
+                "stage.identity",
+                file_object_identity(&stage).map_err(|_| Error::Unsafe),
+                store
+            )?;
             stage
                 .write_all(receipt.as_bytes())
                 .and_then(|_| stage.sync_all())

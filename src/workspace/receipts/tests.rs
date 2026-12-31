@@ -115,6 +115,28 @@ fn preparation_preserves_conflicting_and_damaged_records_even_after_manual_resum
 }
 
 #[test]
+fn diagnostic_stage_in_verified_explicitly_owned_tree() {
+    let f = Fixture::new();
+    let mut path = f.base.clone();
+    for name in ["Hecate", "state", "receipts", "v1"] {
+        path.push(name);
+        make_private(&path, "");
+    }
+    let store = Store::at(&f.base, &f.root, &f.issue, false).unwrap();
+    trace!("isolated stage begin");
+    let file = store.stage().unwrap();
+    let security = probe!("isolated.stage.security", windows::private(&file), store);
+    probe!("isolated.stage.links", windows::single_link(&file), store).unwrap();
+    probe!(
+        "isolated.stage.identity",
+        file_object_identity(&file).map_err(|_| Error::Unsafe),
+        store
+    )
+    .unwrap();
+    security.unwrap();
+}
+
+#[test]
 fn only_fixed_canonical_records_are_accepted() {
     let f = Fixture::new();
     assert!(matches!(
