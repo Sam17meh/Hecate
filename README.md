@@ -4,7 +4,7 @@
 
 ### Navigate. Understand. Improve.
 
-**An open-source repository intelligence tool for discovering meaningful software contributions.**
+**An open-source repository intelligence tool for discovering meaningful software contributions.*
 
 [![Status: Early implementation](https://img.shields.io/badge/status-early%20implementation-8b5cf6.svg)](#project-status)
 [![Language: Rust](https://img.shields.io/badge/core-Rust-orange.svg)](https://www.rust-lang.org/)
