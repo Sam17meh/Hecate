@@ -1,5 +1,21 @@
 //! Windows custody checks. Reject unfamiliar ACL forms rather than guessing effective access.
 use super::{Error, Result};
+macro_rules! win {
+    ($label:literal, $op:expr) => {{
+        let status = $op;
+        #[cfg(test)]
+        if status == 0 {
+            trace!(
+                "{} failed os={:?}",
+                $label,
+                std::io::Error::last_os_error().raw_os_error()
+            );
+        } else {
+            trace!("{} ok", $label);
+        }
+        status
+    }};
+}
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::mem::{size_of, zeroed};
@@ -46,15 +62,18 @@ pub(super) fn fixed_drive(root: &OsStr, dir: &File) -> Result<()> {
     if unsafe { GetDriveTypeW(wide.as_ptr()) } != 3
         || final_path(dir)?.parent().is_some()
         || unsafe {
-            GetVolumeInformationByHandleW(
-                dir.as_raw_handle() as _,
-                null_mut(),
-                0,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                fs.as_mut_ptr(),
-                fs.len() as u32,
+            win!(
+                "volume.query",
+                GetVolumeInformationByHandleW(
+                    dir.as_raw_handle() as _,
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    fs.as_mut_ptr(),
+                    fs.len() as u32,
+                )
             )
         } == 0
         || !fs[..5].iter().copied().eq("NTFS\0".encode_utf16())
@@ -71,16 +90,45 @@ fn with_user<T>(f: impl FnOnce(*mut std::ffi::c_void) -> Result<T>) -> Result<T>
     let mut length = 0;
     // SAFETY: aligned buffer with explicit byte capacity, only read after a successful query.
     unsafe {
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+        if win!(
+            "token.open",
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+        ) == 0
+        {
             return Err(Error::Unavailable);
         }
-        let ok = GetTokenInformation(
-            token,
-            TokenUser,
-            storage.as_mut_ptr().cast(),
-            std::mem::size_of_val(&storage) as u32,
-            &mut length,
+        let ok = win!(
+            "token.user",
+            GetTokenInformation(
+                token,
+                TokenUser,
+                storage.as_mut_ptr().cast(),
+                std::mem::size_of_val(&storage) as u32,
+                &mut length,
+            )
         );
+        #[cfg(test)]
+        if ok != 0 {
+            let mut owner = [0usize; 64];
+            if win!(
+                "token.owner",
+                GetTokenInformation(
+                    token,
+                    TokenOwner,
+                    owner.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&owner) as u32,
+                    &mut length
+                )
+            ) != 0
+            {
+                let default_owner = (*owner.as_ptr().cast::<TOKEN_OWNER>()).Owner;
+                let user = (*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+                trace!(
+                    "default_owner_matches_user={}",
+                    EqualSid(default_owner, user) != 0
+                );
+            }
+        }
         CloseHandle(token);
         if ok == 0 {
             return Err(Error::Unavailable);
@@ -104,7 +152,7 @@ fn check_acl(file: &File, anchor: bool) -> Result<()> {
         let (mut owner, mut acl, mut descriptor) = (null_mut(), null_mut(), null_mut());
         // SAFETY: all SID/ACE pointers refer to the returned descriptor until LocalFree.
         unsafe {
-            if GetSecurityInfo(
+            let status = GetSecurityInfo(
                 file.as_raw_handle() as _,
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
@@ -113,33 +161,41 @@ fn check_acl(file: &File, anchor: bool) -> Result<()> {
                 &mut acl,
                 null_mut(),
                 &mut descriptor,
-            ) != 0
-            {
+            );
+            if status != 0 {
+                trace!("security.query failed os={status}");
                 return Err(Error::Unavailable);
             }
-            let safe = !owner.is_null()
-                && EqualSid(owner, user) != 0
-                && !acl.is_null()
-                && IsValidAcl(acl) != 0
-                && (*acl).AceCount > 0
-                && (0..(*acl).AceCount).all(|i| {
-                    let mut ace = null_mut();
-                    if GetAce(acl, i.into(), &mut ace) == 0
-                        || (*ace.cast::<ACE_HEADER>()).AceType != 0
-                    {
-                        // ACCESS_ALLOWED_ACE_TYPE
-                        return false;
-                    }
-                    let sid =
-                        std::ptr::addr_of_mut!((*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast();
-                    EqualSid(sid, user) != 0
-                        || IsWellKnownSid(sid, WinLocalSystemSid) != 0
-                        || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
-                        || (anchor
-                            && (*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask
-                                & !(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)
-                                == 0)
-                });
+            let owner_ok = !owner.is_null() && EqualSid(owner, user) != 0;
+            let accepts_acl = || {
+                !acl.is_null()
+                    && IsValidAcl(acl) != 0
+                    && (*acl).AceCount > 0
+                    && (0..(*acl).AceCount).all(|i| {
+                        let mut ace = null_mut();
+                        if win!("acl.ace", GetAce(acl, i.into(), &mut ace)) == 0
+                            || (*ace.cast::<ACE_HEADER>()).AceType != 0
+                        {
+                            // ACCESS_ALLOWED_ACE_TYPE
+                            return false;
+                        }
+                        let sid =
+                            std::ptr::addr_of_mut!((*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart)
+                                .cast();
+                        EqualSid(sid, user) != 0
+                            || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+                            || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                            || (anchor
+                                && (*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask
+                                    & !(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)
+                                    == 0)
+                    })
+            };
+            let safe = owner_ok && accepts_acl();
+            trace!(
+                "security.query ok owner_matches_user={owner_ok} acl_accepted={}",
+                if owner_ok { safe } else { accepts_acl() }
+            );
             LocalFree(descriptor);
             if safe { Ok(()) } else { Err(Error::Unsafe) }
         }
@@ -154,7 +210,7 @@ fn create_directory(path: &std::path::Path, rights: &str, extra: &str) -> Result
     // SAFETY: both allocated strings/descriptors are freed after their last use.
     with_user(|user| unsafe {
         let mut sid = null_mut();
-        if ConvertSidToStringSidW(user, &mut sid) == 0 {
+        if win!("sid.convert", ConvertSidToStringSidW(user, &mut sid)) == 0 {
             return Err(Error::Unavailable);
         }
         let id = String::from_utf16(std::slice::from_raw_parts(sid, lstrlenW(sid) as usize));
@@ -165,11 +221,14 @@ fn create_directory(path: &std::path::Path, rights: &str, extra: &str) -> Result
             .chain([0])
             .collect();
         let mut descriptor = null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            null_mut(),
+        if win!(
+            "descriptor.convert",
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
         ) == 0
         {
             return Err(Error::Unavailable);
@@ -182,6 +241,11 @@ fn create_directory(path: &std::path::Path, rights: &str, extra: &str) -> Result
         let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
         let ok = CreateDirectoryW(name.as_ptr(), &attrs);
         let err = std::io::Error::last_os_error();
+        trace!(
+            "protected.mkdir ok={} os={:?}",
+            ok != 0,
+            (ok == 0).then(|| err.raw_os_error()).flatten()
+        );
         LocalFree(descriptor);
         if ok == 0 && err.kind() != std::io::ErrorKind::AlreadyExists {
             return Err(Error::Unavailable);
@@ -204,7 +268,10 @@ pub(super) fn single_link(file: &File) -> Result<()> {
     // SAFETY: the file handle stays open and the output buffer is a complete structure.
     unsafe {
         let mut info = zeroed();
-        if GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) == 0
+        if win!(
+            "file.info",
+            GetFileInformationByHandle(file.as_raw_handle() as _, &mut info)
+        ) == 0
             || info.nNumberOfLinks != 1
         {
             return Err(Error::Unsafe);
@@ -217,13 +284,17 @@ pub(super) fn final_path(file: &File) -> Result<PathBuf> {
     let mut path = vec![0u16; 32768];
     // SAFETY: the supplied length is in UTF-16 units, and the handle remains open.
     let n = unsafe {
-        GetFinalPathNameByHandleW(
-            file.as_raw_handle() as _,
-            path.as_mut_ptr(),
-            path.len() as u32,
-            VOLUME_NAME_DOS,
+        win!(
+            "final_path.query",
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle() as _,
+                path.as_mut_ptr(),
+                path.len() as u32,
+                VOLUME_NAME_DOS,
+            )
         )
     } as usize;
+    trace!("final_path valid={}", n != 0 && n < path.len());
     if n == 0 || n >= path.len() {
         return Err(Error::Unsafe);
     }

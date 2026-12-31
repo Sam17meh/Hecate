@@ -1545,6 +1545,11 @@ pub(crate) fn directory_object_identity(directory: &Dir) -> Result<String, Strin
             )
         };
         if succeeded == 0 {
+            #[cfg(test)]
+            eprintln!(
+                "R01B directory.identity failed os={:?}",
+                std::io::Error::last_os_error().raw_os_error()
+            );
             return Err("Could not determine prepared directory handle identity".into());
         }
         let info = unsafe { info.assume_init() };
