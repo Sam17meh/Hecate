@@ -2663,20 +2663,38 @@ pub(crate) mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn resume_rejects_non_utf8_git_paths_without_touching_them() {
-        use std::os::unix::ffi::OsStrExt;
-        let (root, ws, receipt) = resume_fixture();
-        let path = ws.checkout_path.join(OsStr::from_bytes(b"notes-\xff"));
-        fs::write(&path, "keep").unwrap();
+        // Exercise porcelain -z decoding even on filesystems that reject the name.
         assert!(matches!(
-            WorkspaceResult::resume(&ws.path, &receipt),
-            Err(ResumeBlock::GitUnavailable(_))
+            parse_status(b"?? notes-\xff\0"),
+            Err(ResumeBlock::GitUnavailable(GitError::Protocol))
         ));
-        assert_eq!(fs::read(&path).unwrap(), b"keep");
-        drop(ws);
-        fs::remove_dir_all(root).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let (root, ws, receipt) = resume_fixture();
+            let path = ws.checkout_path.join(OsStr::from_bytes(b"notes-\xff"));
+            let readme = ws.checkout_path.join("README.md");
+            let before = fs::read(&readme).unwrap();
+            match fs::File::create_new(&path) {
+                Ok(mut file) => {
+                    file.write_all(b"keep").unwrap();
+                    drop(file);
+                    assert!(matches!(
+                        WorkspaceResult::resume(&ws.path, &receipt),
+                        Err(ResumeBlock::GitUnavailable(GitError::Protocol))
+                    ));
+                    assert_eq!(fs::read(&path).unwrap(), b"keep");
+                }
+                Err(e) if e.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error()) => {}
+                Err(e) => panic!("unexpected invalid-name fixture error: {e}"),
+            }
+            assert_eq!(fs::read(&readme).unwrap(), before);
+            drop(ws);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
