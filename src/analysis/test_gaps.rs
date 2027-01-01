@@ -173,39 +173,26 @@ fn collect_test_calls(
     function_calls: &mut BTreeSet<String>,
     method_calls: &mut BTreeSet<String>,
 ) {
-    let mut cursor = node.walk();
-    let children: Vec<Node> = node.named_children(&mut cursor).collect();
-    let mut pending_attributes = Vec::new();
-
-    for child in children {
+    let mut stack = vec![(super::named_children(node), false)];
+    while let Some((children, pending_test)) = stack.last_mut() {
+        let Some(child) = children.next() else {
+            stack.pop();
+            continue;
+        };
         if child.kind() == "attribute_item" {
-            pending_attributes.push(child);
+            *pending_test |= child
+                .utf8_text(source.as_bytes())
+                .is_ok_and(super::symbols::is_test_attribute);
             continue;
         }
-
-        if child.kind() == "function_item" {
-            if is_test_function(&pending_attributes, source) {
-                if let Some(body) = child.child_by_field_name("body") {
-                    collect_call_expressions(body, source, function_calls, method_calls);
-                }
-            } else {
-                collect_test_calls(child, source, function_calls, method_calls);
+        if std::mem::take(pending_test) && child.kind() == "function_item" {
+            if let Some(body) = child.child_by_field_name("body") {
+                collect_call_expressions(body, source, function_calls, method_calls);
             }
-
-            pending_attributes.clear();
-            continue;
+        } else {
+            stack.push((super::named_children(child), false));
         }
-
-        pending_attributes.clear();
-        collect_test_calls(child, source, function_calls, method_calls);
     }
-}
-
-fn is_test_function(attributes: &[Node], source: &str) -> bool {
-    attributes.iter().any(|node| {
-        node.utf8_text(source.as_bytes())
-            .is_ok_and(super::symbols::is_test_attribute)
-    })
 }
 
 fn collect_call_expressions(
@@ -214,47 +201,36 @@ fn collect_call_expressions(
     function_calls: &mut BTreeSet<String>,
     method_calls: &mut BTreeSet<String>,
 ) {
-    if node.kind() == "call_expression" {
-        if let Some(function) = node.child_by_field_name("function") {
-            if function.kind() == "field_expression" {
-                if let Some(field) = function.child_by_field_name("field") {
-                    if let Some(name) = terminal_name(field, source) {
-                        method_calls.insert(name);
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        stack.extend(super::named_children(node));
+        if node.kind() == "call_expression" {
+            if let Some(function) = node.child_by_field_name("function") {
+                if function.kind() == "field_expression" {
+                    if let Some(field) = function.child_by_field_name("field") {
+                        if let Some(name) = terminal_name(field, source) {
+                            method_calls.insert(name);
+                        }
                     }
+                } else if let Some(name) = terminal_name(function, source) {
+                    function_calls.insert(name);
                 }
-            } else if let Some(name) = terminal_name(function, source) {
-                function_calls.insert(name);
             }
         }
     }
-
-    let mut cursor = node.walk();
-
-    for child in node.named_children(&mut cursor) {
-        collect_call_expressions(child, source, function_calls, method_calls);
-    }
 }
 
-fn terminal_name(node: Node, source: &str) -> Option<String> {
-    match node.kind() {
-        "identifier" | "field_identifier" => {
-            node.utf8_text(source.as_bytes()).ok().map(str::to_string)
-        }
-        "field_expression" => None,
-        "scoped_identifier" => node
-            .child_by_field_name("name")
-            .and_then(|child| terminal_name(child, source)),
-        "generic_function" => node
-            .child_by_field_name("function")
-            .and_then(|child| terminal_name(child, source)),
-        _ => {
-            let mut cursor = node.walk();
-            let children: Vec<Node> = node.named_children(&mut cursor).collect();
-
-            children
-                .last()
-                .and_then(|child| terminal_name(*child, source))
-        }
+fn terminal_name(mut node: Node, source: &str) -> Option<String> {
+    loop {
+        node = match node.kind() {
+            "identifier" | "field_identifier" => {
+                return node.utf8_text(source.as_bytes()).ok().map(str::to_string);
+            }
+            "field_expression" => return None,
+            "scoped_identifier" => node.child_by_field_name("name")?,
+            "generic_function" => node.child_by_field_name("function")?,
+            _ => super::named_children(node).next_back()?,
+        };
     }
 }
 

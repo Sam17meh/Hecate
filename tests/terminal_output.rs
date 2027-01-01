@@ -13,6 +13,65 @@ fn temp_root(label: &str) -> PathBuf {
 }
 
 #[test]
+fn inspection_completes_deep_rust_expressions_in_an_indexed_module() {
+    use std::time::{Duration, Instant};
+
+    let root = temp_root("deep-rust");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "mod deep; pub fn start() {}").unwrap();
+    let chain = ".f()".repeat(4000);
+    fs::write(
+        root.join("src/deep.rs"),
+        format!(
+            "fn ordinary() {{ x{chain}; }}
+            #[cfg(test)] mod checks {{
+                #[test] fn run() {{ crate::start(){chain}; }}
+                use crate::start;
+            }}
+            fn after() {{}}"
+        ),
+    )
+    .unwrap();
+
+    let stdout = root.join("stdout");
+    let stderr = root.join("stderr");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hecate"))
+        .args(["inspect", "."])
+        .current_dir(&root)
+        .stdout(fs::File::create(&stdout).unwrap())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            child.wait().unwrap();
+            panic!("inspect timed out");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stdout = fs::read_to_string(stdout).unwrap();
+    let stderr = fs::read_to_string(stderr).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(status.success(), "{status} {stderr}\n{stdout}");
+    for expected in [
+        "Rust modules indexed: 2",
+        "Rust symbols: 6",
+        "function after:",
+        "Imports analyzed: 1",
+        "Potential test gaps (heuristic): 0",
+        "total diagnostics: 0",
+        "Analysis is static",
+    ] {
+        assert!(stdout.contains(expected), "missing {expected}\n{stdout}");
+    }
+}
+
+#[test]
 fn cli_errors_render_terminal_controls_as_visible_text() {
     let root = temp_root("error");
     fs::create_dir_all(&root).unwrap();
