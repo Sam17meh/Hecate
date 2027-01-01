@@ -126,6 +126,7 @@ fn extract_visibility(node: Node, source_code: &str) -> Result<Option<String>, S
 
     Ok(None)
 }
+
 fn collect_symbols(
     parent_node: Node,
     source_code: &str,
@@ -134,24 +135,39 @@ fn collect_symbols(
     scope: &mut Vec<String>,
     inside_test: bool,
 ) -> Result<(), String> {
-    let mut cursor = parent_node.walk();
+    struct Frame<I> {
+        children: I,
+        restore_depth: usize,
+        inside_test: bool,
+        test_attribute: bool,
+    }
 
-    // Rust outer attributes are siblings of the item they annotate.
-    let mut test_attribute = false;
-    for node in parent_node.named_children(&mut cursor) {
+    let mut stack = vec![Frame {
+        children: super::named_children(parent_node),
+        restore_depth: scope.len(),
+        inside_test,
+        test_attribute: false,
+    }];
+    while let Some(frame) = stack.last_mut() {
+        let Some(node) = frame.children.next() else {
+            scope.truncate(frame.restore_depth);
+            stack.pop();
+            continue;
+        };
+        // Rust outer attributes are siblings of the item they annotate.
         match node.kind() {
             "attribute_item" => {
                 let attr = node
                     .utf8_text(source_code.as_bytes())
                     .map_err(|e| e.to_string())?;
-                test_attribute |= is_test_attribute(attr)
+                frame.test_attribute |= is_test_attribute(attr)
                     || attr.split_whitespace().collect::<String>() == "#[cfg(test)]";
                 continue;
             }
             "line_comment" | "block_comment" => continue,
             _ => {}
         }
-        let annotated_test = std::mem::take(&mut test_attribute);
+        let annotated_test = std::mem::take(&mut frame.test_attribute);
         let kind = match node.kind() {
             "function_item" | "function_signature_item" => Some("function"),
             "struct_item" => Some("struct"),
@@ -177,7 +193,7 @@ fn collect_symbols(
         };
 
         let is_test =
-            inside_test || annotated_test || (node.kind() == "mod_item" && name == "tests");
+            frame.inside_test || annotated_test || (node.kind() == "mod_item" && name == "tests");
 
         if let Some(kind) = kind {
             if !name.is_empty() {
@@ -196,15 +212,17 @@ fn collect_symbols(
 
         let introduces_scope = matches!(node.kind(), "mod_item" | "trait_item" | "impl_item");
 
+        let restore_depth = scope.len();
         if introduces_scope && !name.is_empty() {
             scope.push(name);
         }
 
-        collect_symbols(node, source_code, file_path, symbols, scope, is_test)?;
-
-        if introduces_scope && !scope.is_empty() {
-            scope.pop();
-        }
+        stack.push(Frame {
+            children: super::named_children(node),
+            restore_depth,
+            inside_test: is_test,
+            test_attribute: false,
+        });
     }
 
     Ok(())
@@ -291,7 +309,121 @@ impl User {
 
     #[test]
     fn reports_syntax_errors() {
-        assert!(analyze_rust_file("fn broken() { let value = ; }", "src/broken.rs").is_err());
+        assert_eq!(
+            analyze_rust_file("fn broken() { let value = ; }", "src/broken.rs").unwrap_err(),
+            "Syntax errors found in src/broken.rs"
+        );
+    }
+
+    #[test]
+    fn deep_expressions_keep_innermost_and_following_declarations() {
+        let unary = format!("fn f(){{{}0}}", "!".repeat(468));
+        assert_eq!(unary.len(), 477);
+        assert_eq!(analyze_rust_file(&unary, "x.rs").unwrap()[0].name, "f");
+
+        for expression in [
+            format!("{{fn base() {{}} x}}{}", ".f()".repeat(560)),
+            format!("{{fn base() {{}} x}}{}", ".f()".repeat(4000)),
+            format!("{{fn base() {{}} x}}; {}", "x.f();".repeat(4000)),
+        ] {
+            let source = format!(
+                "mod a {{ mod tests {{ fn run() {{ {expression}; fn end() {{}} }} }} }} fn after() {{}}"
+            );
+            let symbols = analyze_rust_file(&source, "src/lib.rs").unwrap();
+            assert_eq!(
+                symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+                ["a", "tests", "run", "base", "end", "after"]
+            );
+            assert_eq!(symbols[3].scope, ["a", "tests"]);
+            assert!(symbols[1..5].iter().all(|s| s.is_test));
+            assert!(!symbols[5].is_test);
+        }
+    }
+
+    #[test]
+    fn preserves_preorder_scopes_and_sibling_attributes() {
+        let source = r#"pub mod a {
+    mod a {
+        pub(crate) trait T {
+            fn f();
+        }
+        struct S;
+        impl T for S {
+            fn f() { fn inner() {} }
+        }
+        impl S { pub fn f() {} } impl S { pub fn f() {} }
+        #[test]
+        // keep the test attribute
+        #[allow(dead_code)]
+        /* still pending */
+        fn check() { const C: u8 = 0; }
+        #[allow(dead_code)]
+        type Alias = S;
+    }
+    #[cfg(test)]
+    mod checks { static N: u8 = 0; }
+    fn after() {}
+}
+fn after() {}"#;
+        let symbol = |name: &str,
+                      kind: &str,
+                      start_line,
+                      end_line,
+                      scope: &[&str],
+                      visibility: Option<&str>,
+                      is_test| Symbol {
+            name: name.into(),
+            kind: kind.into(),
+            file: "src/lib.rs".into(),
+            start_line,
+            end_line,
+            scope: scope.iter().map(|s| s.to_string()).collect(),
+            visibility: visibility.map(str::to_owned),
+            is_test,
+        };
+        let a = &["a", "a"];
+        let method = &["a", "a", "impl T for S"];
+        let public = Some("pub");
+        assert_eq!(
+            analyze_rust_file(source, "src/lib.rs").unwrap(),
+            vec![
+                symbol("a", "module", 1, 22, &[], public, false),
+                symbol("a", "module", 2, 18, &["a"], None, false),
+                symbol("T", "trait", 3, 5, a, Some("pub(crate)"), false),
+                symbol("f", "function", 4, 4, &["a", "a", "T"], None, false),
+                symbol("S", "struct", 6, 6, a, None, false),
+                symbol("impl T for S", "implementation", 7, 9, a, None, false),
+                symbol("f", "function", 8, 8, method, None, false),
+                symbol("inner", "function", 8, 8, method, None, false),
+                symbol("impl S", "implementation", 10, 10, a, None, false),
+                symbol(
+                    "f",
+                    "function",
+                    10,
+                    10,
+                    &["a", "a", "impl S"],
+                    public,
+                    false
+                ),
+                symbol("impl S", "implementation", 10, 10, a, None, false),
+                symbol(
+                    "f",
+                    "function",
+                    10,
+                    10,
+                    &["a", "a", "impl S"],
+                    public,
+                    false
+                ),
+                symbol("check", "function", 15, 15, a, None, true),
+                symbol("C", "constant", 15, 15, a, None, true),
+                symbol("Alias", "type", 17, 17, a, None, false),
+                symbol("checks", "module", 20, 20, &["a"], None, true),
+                symbol("N", "static", 20, 20, &["a", "checks"], None, true),
+                symbol("after", "function", 21, 21, &["a"], None, false),
+                symbol("after", "function", 23, 23, &[], None, false),
+            ]
+        );
     }
 
     #[test]

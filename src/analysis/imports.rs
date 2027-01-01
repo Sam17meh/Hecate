@@ -97,66 +97,46 @@ fn collect_imports(
     imports: &mut Vec<ImportDeclaration>,
     groups: &mut UnsupportedGroups,
 ) {
-    if node.kind() == "use_declaration" {
-        if let Some(argument) = node.child_by_field_name("argument") {
-            collect_use_tree(
-                argument,
-                "",
-                source_code,
-                file_path,
-                module_context,
-                node.start_position().row + 1,
-                imports,
-                groups,
-            );
+    let mut stack = vec![(super::named_children(node), module_context.len())];
+    while let Some((children, restore_depth)) = stack.last_mut() {
+        let Some(node) = children.next() else {
+            module_context.truncate(*restore_depth);
+            stack.pop();
+            continue;
+        };
+        if node.kind() == "use_declaration" {
+            if let Some(argument) = node.child_by_field_name("argument") {
+                collect_use_tree(
+                    argument,
+                    source_code,
+                    file_path,
+                    module_context,
+                    node.start_position().row + 1,
+                    imports,
+                    groups,
+                );
+            }
+
+            continue;
         }
 
-        return;
-    }
-
-    if node.kind() == "mod_item" {
-        if let (Some(name_node), Some(body)) = (
-            node.child_by_field_name("name"),
-            node.child_by_field_name("body"),
-        ) {
-            let module_name = node_text(name_node, source_code);
-
-            module_context.push(module_name);
-
-            collect_imports(
-                body,
-                source_code,
-                file_path,
-                module_context,
-                imports,
-                groups,
-            );
-
-            module_context.pop();
-        }
-
-        return;
-    }
-
-    for index in 0..node.named_child_count() {
-        if let Some(child) =
-            node.named_child(u32::try_from(index).expect("Tree-sitter child index exceeds u32"))
-        {
-            collect_imports(
-                child,
-                source_code,
-                file_path,
-                module_context,
-                imports,
-                groups,
-            );
+        let depth = module_context.len();
+        if node.kind() == "mod_item" {
+            if let (Some(name), Some(body)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("body"),
+            ) {
+                module_context.push(node_text(name, source_code));
+                stack.push((super::named_children(body), depth));
+            }
+        } else {
+            stack.push((super::named_children(node), depth));
         }
     }
 }
 
 fn collect_use_tree(
     node: Node,
-    prefix: &str,
     source_code: &str,
     file_path: &str,
     module_context: &[String],
@@ -164,96 +144,60 @@ fn collect_use_tree(
     imports: &mut Vec<ImportDeclaration>,
     groups: &mut UnsupportedGroups,
 ) {
-    match node.kind() {
-        "scoped_use_list" => {
-            if let Some(path_node) = node.child_by_field_name("path") {
-                let path = node_text(path_node, source_code);
-                let combined = combine_path(prefix, &path);
-
-                if let Some(list) = node.child_by_field_name("list") {
-                    collect_use_tree(
-                        list,
-                        &combined,
-                        source_code,
-                        file_path,
-                        module_context,
-                        line,
-                        imports,
-                        groups,
-                    );
+    // DFS keeps each pending sibling's prefix intact at the start of the path.
+    let mut path = String::new();
+    let mut stack = vec![(node, 0)];
+    while let Some((node, prefix_len)) = stack.pop() {
+        path.truncate(prefix_len);
+        let (leaf, alias) = match node.kind() {
+            "scoped_use_list" => {
+                if let Some(prefix) = node.child_by_field_name("path") {
+                    if let Some(list) = node.child_by_field_name("list") {
+                        append_path(&mut path, &source_code[prefix.byte_range()]);
+                        stack.push((list, path.len()));
+                    }
+                } else {
+                    // Absolute groups (:: {...}) have no supported leading qualifier.
+                    groups.record(file_path, module_context, line, None);
                 }
-            } else {
-                // Absolute groups (:: {...}) have no supported leading qualifier.
-                groups.record(file_path, module_context, line, None);
+                continue;
             }
-        }
-
-        "use_list" => {
-            for index in 0..node.named_child_count() {
-                if let Some(child) = node
-                    .named_child(u32::try_from(index).expect("Tree-sitter child index exceeds u32"))
-                {
-                    collect_use_tree(
-                        child,
-                        prefix,
-                        source_code,
-                        file_path,
-                        module_context,
-                        line,
-                        imports,
-                        groups,
-                    );
-                }
+            "use_list" => {
+                stack.extend(
+                    super::named_children(node)
+                        .rev()
+                        .map(|child| (child, path.len())),
+                );
+                continue;
             }
-        }
-
-        "use_as_clause" => {
-            if let Some(path_node) = node.child_by_field_name("path") {
-                let path = node_text(path_node, source_code);
-
-                let alias = node
-                    .child_by_field_name("alias")
-                    .map(|alias_node| node_text(alias_node, source_code));
-
-                imports.push(ImportDeclaration {
-                    source: file_path.to_string(),
-                    module_context: module_context.to_vec(),
-                    path: combine_path(prefix, &path),
-                    alias,
-                    is_glob: false,
-                    line,
-                });
+            "use_as_clause" => {
+                let Some(target) = node.child_by_field_name("path") else {
+                    continue;
+                };
+                (
+                    target,
+                    node.child_by_field_name("alias")
+                        .map(|alias| node_text(alias, source_code)),
+                )
             }
-        }
-
-        "use_wildcard" => {
-            // A bare star inside a use list inherits the enclosing path.
-            let Some(child) = node.named_child(0) else {
-                groups.record(file_path, module_context, line, Some(prefix));
-                return;
-            };
-            imports.push(ImportDeclaration {
-                source: file_path.to_string(),
-                module_context: module_context.to_vec(),
-                path: combine_path(prefix, &source_code[child.byte_range()]),
-                alias: None,
-                is_glob: true,
-                line,
-            });
-        }
-
-        _ => {
-            let path = node_text(node, source_code);
-
-            imports.push(ImportDeclaration {
-                source: file_path.to_string(),
-                module_context: module_context.to_vec(),
-                path: combine_path(prefix, &path),
-                alias: None,
-                is_glob: false,
-                line,
-            });
-        }
+            "use_wildcard" => {
+                let Some(target) = node.named_child(0) else {
+                    groups.record(file_path, module_context, line, Some(&path));
+                    continue;
+                };
+                (target, None)
+            }
+            _ => (node, None),
+        };
+        append_path(&mut path, &source_code[leaf.byte_range()]);
+        imports.push(ImportDeclaration {
+            source: file_path.to_string(),
+            module_context: module_context.to_vec(),
+            path: path.clone(),
+            alias,
+            is_glob: node.kind() == "use_wildcard",
+            line,
+        });
     }
 }
 
@@ -261,14 +205,11 @@ fn node_text(node: Node, source_code: &str) -> String {
     source_code[node.byte_range()].to_string()
 }
 
-fn combine_path(prefix: &str, path: &str) -> String {
-    if prefix.is_empty() {
-        path.to_string()
-    } else if path.is_empty() {
-        prefix.to_string()
-    } else {
-        format!("{prefix}::{path}")
+fn append_path(prefix: &mut String, path: &str) {
+    if !prefix.is_empty() && !path.is_empty() {
+        prefix.push_str("::");
     }
+    prefix.push_str(path);
 }
 
 #[cfg(test)]
@@ -307,6 +248,73 @@ mod tests {
                 ["crate::first", "crate::last"]
             );
         }
+    }
+
+    #[test]
+    fn grouped_imports_restore_prefixes_and_module_context_in_source_order() {
+        let source = "mod outer {
+            mod inner {
+                use crate::{First, a::{B as C, sub::*, *, D}, Last};
+                use ::{ignored, other::Thing};
+            }
+            mod external;
+            use super::Parent;
+        }
+        use root::End;";
+        let mut groups = UnsupportedGroups::default();
+        let imports = super::extract_imports(source, "src/lib.rs", &mut groups).unwrap();
+        let inner = &["outer", "inner"][..];
+        let expected = [
+            ("crate::First", None, false, inner, 3),
+            ("crate::a::B", Some("C"), false, inner, 3),
+            ("crate::a::sub", None, true, inner, 3),
+            ("crate::a::D", None, false, inner, 3),
+            ("crate::Last", None, false, inner, 3),
+            ("super::Parent", None, false, &["outer"][..], 7),
+            ("root::End", None, false, &[][..], 9),
+        ];
+        assert_eq!(imports.len(), expected.len());
+        for (item, (path, alias, glob, context, line)) in imports.iter().zip(expected) {
+            assert_eq!(item.source, "src/lib.rs");
+            assert_eq!(item.module_context, context);
+            assert_eq!(item.line, line);
+            assert_eq!(item.path, path);
+            assert_eq!(item.alias.as_deref(), alias);
+            assert_eq!(item.is_glob, glob);
+        }
+        assert!(!groups.incomplete);
+        assert_eq!(groups.records.len(), 2);
+        for (record, (line, prefix)) in groups
+            .records
+            .iter()
+            .zip([(3, Some("crate::a")), (4, None)])
+        {
+            assert_eq!(record.source, "src/lib.rs");
+            assert_eq!(record.module_context, inner);
+            assert_eq!(record.line, line);
+            assert_eq!(record.inherited_glob.as_deref(), prefix);
+        }
+    }
+
+    #[test]
+    fn deeply_nested_groups_preserve_complete_paths_and_siblings() {
+        let source = format!(
+            "use crate::{{First, {}{}X as Alias, Y{}, Middle{}, Last}};",
+            "a::{".repeat(2000),
+            "b::{".repeat(2000),
+            "}".repeat(2000),
+            "}".repeat(2000),
+        );
+        let imports = extract_imports(&source, "src/lib.rs").unwrap();
+        let middle = format!("crate::{}", "a::".repeat(2000));
+        let deepest = format!("{middle}{}", "b::".repeat(2000));
+        assert_eq!(imports.len(), 5);
+        assert_eq!(imports[0].path, "crate::First");
+        assert_eq!(imports[1].path, format!("{deepest}X"));
+        assert_eq!(imports[1].alias.as_deref(), Some("Alias"));
+        assert_eq!(imports[2].path, format!("{deepest}Y"));
+        assert_eq!(imports[3].path, format!("{middle}Middle"));
+        assert_eq!(imports[4].path, "crate::Last");
     }
 
     #[test]

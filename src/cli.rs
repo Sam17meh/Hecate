@@ -52,11 +52,13 @@ pub(crate) enum Command {
     /// Investigate a discovered issue and prepare an evidence-backed contribution plan
     Plan {
         repository: String,
+        #[arg(value_parser = clap::value_parser!(u64).range(1..))]
         issue_number: u64,
     },
     /// Review an issue plan, request confirmation, and create an isolated local Git clone
     Prepare {
         repository: String,
+        #[arg(value_parser = clap::value_parser!(u64).range(1..))]
         issue_number: u64,
         /// Override the HECATE-managed workspace root (also configurable via HECATE_WORKSPACE_DIR)
         #[arg(long)]
@@ -107,9 +109,17 @@ pub(crate) fn run() {
         args.insert(1, "start".into());
     }
     let cli = Cli::parse_from(args);
-    if let Err(error) = dispatch::dispatch(cli.command) {
-        terminal::presentation::error(&error);
-        std::process::exit(1);
+    finish_command(dispatch::dispatch(cli.command));
+}
+
+fn finish_command(result: Result<dispatch::Outcome, String>) {
+    match result {
+        Ok(dispatch::Outcome::Completed) => {}
+        Ok(dispatch::Outcome::Cancelled) => std::process::exit(3),
+        Err(error) => {
+            terminal::presentation::error(&error);
+            std::process::exit(1);
+        }
     }
 }
 
@@ -135,7 +145,8 @@ pub(crate) fn dispatch_command(command: Command) -> Result<(), String> {
     // Only the interactive home menu enters a browsing session.
     match command {
         Command::Discover { repository } => discover::run(&dispatch::fetch_discovery(&repository)?),
-        other => dispatch::dispatch(other),
+        // A declined preparation has already explained cancellation. Return to the menu.
+        other => dispatch::dispatch(other).map(|_| ()),
     }
 }
 
@@ -202,6 +213,93 @@ pub(crate) fn blocked_resume_without_prompt(path: &Path, receipt: &str) -> Strin
 #[cfg(test)]
 mod startup_tests {
     use super::{StartupMode, startup_mode};
+
+    #[test]
+    fn positive_issue_numbers_parse_without_dispatch() {
+        use super::{Cli, Command};
+        use clap::Parser;
+
+        for command in ["start", "plan", "prepare"] {
+            for number in [1, 123, u64::MAX] {
+                let cli =
+                    Cli::try_parse_from(["hecate", command, "owner/repo", &number.to_string()])
+                        .unwrap();
+                match cli.command {
+                    Command::Start { issue_number, .. }
+                    | Command::Plan { issue_number, .. }
+                    | Command::Prepare { issue_number, .. } => assert_eq!(issue_number, number),
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_prepare_requires_each_terminal_before_investigation() {
+        for (input, output) in [(false, true), (true, false), (false, false)] {
+            let result = super::standalone_prepare::<()>(input, output, || {
+                panic!("redirected preparation reached workspace or receipt creation")
+            });
+            assert!(result.unwrap_err().contains("interactive stdin and stdout"));
+        }
+    }
+
+    #[test]
+    fn standalone_prepare_process_status_distinguishes_refusal_success_and_error() {
+        // Exercise the actual confirmation reader and process exit without GitHub or a real store.
+        if let Some(case) = std::env::args().find(|arg| arg.starts_with("prepare-fixture-")) {
+            let mut answer = if case == "prepare-fixture-decline" {
+                &b"no\n"[..]
+            } else {
+                &b"yes\n"[..]
+            };
+            let mut created = false;
+            let result = super::standalone_prepare(true, true, || {
+                crate::contribution_cli::confirm_and_create_workspace(
+                    &mut answer,
+                    &mut std::io::stdout(),
+                    || {
+                        if case == "prepare-fixture-error" {
+                            return Err("fixture preparation failed".to_string());
+                        }
+                        created = true;
+                        Ok(())
+                    },
+                )
+            });
+            assert_eq!(created, case == "prepare-fixture-accept");
+            super::finish_command(result);
+            return;
+        }
+        for (case, code) in [("decline", 3), ("accept", 0), ("error", 1)] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cli::startup_tests::standalone_prepare_process_status_distinguishes_refusal_success_and_error",
+                    "--nocapture",
+                    "--skip",
+                    &format!("prepare-fixture-{case}"),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(code));
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.contains("Create this workspace?"));
+            assert_eq!(
+                stdout
+                    .matches("Cancelled. No workspace files were created.")
+                    .count(),
+                usize::from(case == "decline")
+            );
+            if case == "error" {
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("fixture preparation failed")
+                );
+            } else {
+                assert!(output.stderr.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn only_no_argument_invocations_with_both_terminals_enter_menu() {
@@ -1282,14 +1380,33 @@ fn prepare_workspace(
     repository_input: &str,
     issue_number: u64,
     workspace_root: Option<&Path>,
-) -> Result<(), String> {
-    prepare_workspace_with_proposal(
-        repository_input,
-        issue_number,
-        workspace_root,
-        Preparation::Only,
+) -> Result<dispatch::Outcome, String> {
+    standalone_prepare(
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        || {
+            prepare_workspace_with_proposal(
+                repository_input,
+                issue_number,
+                workspace_root,
+                Preparation::Only,
+            )
+        },
     )
-    .map(|_| ())
+}
+
+fn standalone_prepare<T>(
+    stdin_terminal: bool,
+    stdout_terminal: bool,
+    prepare: impl FnOnce() -> Result<Option<T>, String>,
+) -> Result<dispatch::Outcome, String> {
+    if !stdin_terminal || !stdout_terminal {
+        return Err("The prepare workflow requires interactive stdin and stdout terminals; no workspace was created".into());
+    }
+    match prepare()? {
+        Some(_) => Ok(dispatch::Outcome::Completed),
+        None => Ok(dispatch::Outcome::Cancelled),
+    }
 }
 
 struct PreparedContribution {

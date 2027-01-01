@@ -1,11 +1,17 @@
 use crate::cli::Command;
 use std::path::{Path, PathBuf};
 
-pub(crate) fn dispatch(command: Command) -> Result<(), String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Completed,
+    Cancelled,
+}
+
+pub(super) fn dispatch(command: Command) -> Result<Outcome, String> {
     dispatch_with(command, &mut CliExecutor)
 }
 
-fn dispatch_with(command: Command, executor: &mut impl CommandExecutor) -> Result<(), String> {
+fn dispatch_with(command: Command, executor: &mut impl CommandExecutor) -> Result<Outcome, String> {
     match command {
         Command::Github => super::github_access(),
         Command::Start {
@@ -26,7 +32,7 @@ fn dispatch_with(command: Command, executor: &mut impl CommandExecutor) -> Resul
             repository,
             issue_number,
             workspace_dir,
-        } => executor.prepare(repository, issue_number, workspace_dir),
+        } => return executor.prepare(repository, issue_number, workspace_dir),
         Command::Contribute {
             repository,
             issue_number,
@@ -34,7 +40,8 @@ fn dispatch_with(command: Command, executor: &mut impl CommandExecutor) -> Resul
             generate,
             workspace_dir,
         } => executor.contribute(repository, issue_number, proposal, generate, workspace_dir),
-    }
+    }?;
+    Ok(Outcome::Completed)
 }
 
 trait CommandExecutor {
@@ -48,7 +55,7 @@ trait CommandExecutor {
         repository: String,
         issue_number: u64,
         workspace_dir: Option<PathBuf>,
-    ) -> Result<(), String>;
+    ) -> Result<Outcome, String>;
     fn contribute(
         &mut self,
         repository: String,
@@ -111,7 +118,7 @@ impl CommandExecutor for CliExecutor {
         repository: String,
         issue_number: u64,
         workspace_dir: Option<PathBuf>,
-    ) -> Result<(), String> {
+    ) -> Result<Outcome, String> {
         super::prepare_workspace(&repository, issue_number, workspace_dir.as_deref())
     }
 
@@ -136,7 +143,7 @@ impl CommandExecutor for CliExecutor {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommandExecutor, dispatch_with};
+    use super::{CommandExecutor, Outcome, dispatch_with};
     use crate::cli::Command;
     use std::path::PathBuf;
 
@@ -183,10 +190,10 @@ mod tests {
             repository: String,
             issue_number: u64,
             workspace_dir: Option<PathBuf>,
-        ) -> Result<(), String> {
+        ) -> Result<Outcome, String> {
             self.0
                 .push(Invocation::Prepare(repository, issue_number, workspace_dir));
-            Ok(())
+            Ok(Outcome::Cancelled)
         }
 
         fn contribute(
@@ -254,7 +261,12 @@ mod tests {
         ];
 
         for command in commands {
-            dispatch_with(command, &mut executor).unwrap();
+            let expected = if matches!(command, Command::Prepare { .. }) {
+                Outcome::Cancelled
+            } else {
+                Outcome::Completed
+            };
+            assert_eq!(dispatch_with(command, &mut executor).unwrap(), expected);
         }
 
         assert_eq!(
@@ -297,7 +309,12 @@ mod tests {
             fn plan(&mut self, _: String, _: u64) -> Result<(), String> {
                 unreachable!()
             }
-            fn prepare(&mut self, _: String, _: u64, _: Option<PathBuf>) -> Result<(), String> {
+            fn prepare(
+                &mut self,
+                _: String,
+                _: u64,
+                _: Option<PathBuf>,
+            ) -> Result<Outcome, String> {
                 unreachable!()
             }
             fn contribute(

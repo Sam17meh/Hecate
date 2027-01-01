@@ -188,28 +188,53 @@ fn collect_module_declarations(
     module_context: &mut Vec<String>,
     dependencies: &mut Vec<ModuleDeclaration>,
 ) -> Result<(), String> {
-    let mut cursor = parent_node.walk();
+    struct Frame<'tree> {
+        children: Vec<tree_sitter::Node<'tree>>,
+        next_child: usize,
+        inherited_path: bool,
+        path_attribute: bool,
+        restore_context_depth: usize,
+    }
 
-    let mut path_attribute = false;
-    for node in parent_node.named_children(&mut cursor) {
+    let mut stack = vec![Frame {
+        children: super::named_children(parent_node).collect(),
+        next_child: 0,
+        inherited_path,
+        path_attribute: false,
+        restore_context_depth: module_context.len(),
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        if frame.next_child == frame.children.len() {
+            let restore_depth = frame.restore_context_depth;
+            stack.pop();
+            module_context.truncate(restore_depth);
+            continue;
+        }
+
+        let node = frame.children[frame.next_child];
+        frame.next_child += 1;
+
         match node.kind() {
             "attribute_item" => {
-                // Conditional attributes can also override the module path.
                 if let Some(attribute) = node.named_child(0) {
-                    let mut children = attribute.walk();
-                    path_attribute |= attribute
-                        .named_children(&mut children)
-                        .find(|n| !n.is_extra())
-                        .is_none_or(|n| {
-                            matches!(&source_code[n.byte_range()], "path" | "r#path" | "cfg_attr")
+                    let is_path_attribute = super::named_children(attribute)
+                        .find(|child| !child.is_extra())
+                        .is_none_or(|child| {
+                            matches!(
+                                &source_code[child.byte_range()],
+                                "path" | "r#path" | "cfg_attr"
+                            )
                         });
+                    frame.path_attribute |= is_path_attribute;
                 }
                 continue;
             }
             "line_comment" | "block_comment" => continue,
             _ => {}
         }
-        let custom_path = std::mem::take(&mut path_attribute) || inherited_path;
+
+        let custom_path = std::mem::take(&mut frame.path_attribute) || frame.inherited_path;
         if node.kind() != "mod_item" {
             continue;
         }
@@ -217,28 +242,22 @@ fn collect_module_declarations(
         let Some(name_node) = node.child_by_field_name("name") else {
             continue;
         };
-
         let module_name = name_node
             .utf8_text(source_code.as_bytes())
             .map_err(|error| error.to_string())?
             .to_string();
 
-        // An inline module has a body.
         if let Some(body) = node.child_by_field_name("body") {
+            let restore_context_depth = module_context.len();
             module_context.push(module_name);
-
-            collect_module_declarations(
-                body,
-                source_code,
-                file_path,
-                custom_path,
-                module_context,
-                dependencies,
-            )?;
-
-            module_context.pop();
+            stack.push(Frame {
+                children: super::named_children(body).collect(),
+                next_child: 0,
+                inherited_path: custom_path,
+                path_attribute: false,
+                restore_context_depth,
+            });
         } else {
-            // An out-of-line module refers to another source file.
             dependencies.push(ModuleDeclaration {
                 custom_path,
                 source: file_path.to_string(),
@@ -250,7 +269,6 @@ fn collect_module_declarations(
 
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,5 +625,57 @@ mod tests {
         assert!(graph.unresolved_modules.is_empty());
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn extracts_module_declaration_from_deeply_nested_inline_modules() {
+        let depth = 4_000;
+        let mut source = String::new();
+        for index in 0..depth {
+            source.push_str(&format!("mod m{index} {{\n"));
+        }
+        source.push_str("pub mod deepest_leaf;\n");
+        for _ in 0..depth {
+            source.push_str("}\n");
+        }
+
+        let declarations =
+            extract_module_declarations(&source, "src/lib.rs").expect("Extraction should succeed");
+        assert_eq!(declarations.len(), 1);
+        assert_eq!(declarations[0].module_name, "deepest_leaf");
+        assert!(!declarations[0].custom_path);
+        assert_eq!(declarations[0].source, "src/lib.rs");
+        assert_eq!(declarations[0].module_context.len(), depth);
+        for (index, module) in declarations[0].module_context.iter().enumerate() {
+            assert_eq!(module, &format!("m{index}"));
+        }
+    }
+
+    #[test]
+    fn preserves_path_attributes_and_sibling_declaration_order() {
+        let source = r#"
+            #[path = "outer.rs"]
+            mod outer {
+                mod first;
+                mod second;
+            }
+
+            mod ordinary {
+                mod third;
+            }
+        "#;
+
+        let declarations =
+            extract_module_declarations(source, "src/lib.rs").expect("Extraction should succeed");
+        assert_eq!(declarations.len(), 3);
+        assert_eq!(declarations[0].module_name, "first");
+        assert_eq!(declarations[0].module_context, vec!["outer"]);
+        assert!(declarations[0].custom_path);
+        assert_eq!(declarations[1].module_name, "second");
+        assert_eq!(declarations[1].module_context, vec!["outer"]);
+        assert!(declarations[1].custom_path);
+        assert_eq!(declarations[2].module_name, "third");
+        assert_eq!(declarations[2].module_context, vec!["ordinary"]);
+        assert!(!declarations[2].custom_path);
     }
 }
