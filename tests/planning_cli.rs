@@ -46,15 +46,25 @@ fn plan_command_help_describes_repository_and_issue_selection() {
 }
 
 #[test]
-fn plan_command_rejects_a_non_numeric_issue_selection() {
-    let output = Command::new(env!("CARGO_BIN_EXE_hecate"))
-        .args(["plan", "owner/repo", "not-a-number"])
-        .output()
-        .expect("HECATE binary should start");
+fn invalid_issue_numbers_fail_before_dispatch() {
+    for command in ["start", "plan", "prepare"] {
+        for number in ["0", "not-a-number"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_hecate"))
+                .args([command, "owner/repo", number])
+                .env_remove("GITHUB_TOKEN")
+                .env_remove("GH_TOKEN")
+                .output()
+                .expect("HECATE binary should start");
 
-    assert!(!output.status.success());
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("invalid value"));
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{command} {number}: {error}");
+            assert!(
+                error.contains("invalid value") && error.contains("ISSUE_NUMBER"),
+                "{error}"
+            );
+            assert!(output.stdout.is_empty());
+        }
+    }
 }
 
 #[test]

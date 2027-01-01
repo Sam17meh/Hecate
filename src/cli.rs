@@ -52,11 +52,13 @@ pub(crate) enum Command {
     /// Investigate a discovered issue and prepare an evidence-backed contribution plan
     Plan {
         repository: String,
+        #[arg(value_parser = clap::value_parser!(u64).range(1..))]
         issue_number: u64,
     },
     /// Review an issue plan, request confirmation, and create an isolated local Git clone
     Prepare {
         repository: String,
+        #[arg(value_parser = clap::value_parser!(u64).range(1..))]
         issue_number: u64,
         /// Override the HECATE-managed workspace root (also configurable via HECATE_WORKSPACE_DIR)
         #[arg(long)]
@@ -211,6 +213,26 @@ pub(crate) fn blocked_resume_without_prompt(path: &Path, receipt: &str) -> Strin
 #[cfg(test)]
 mod startup_tests {
     use super::{StartupMode, startup_mode};
+
+    #[test]
+    fn positive_issue_numbers_parse_without_dispatch() {
+        use super::{Cli, Command};
+        use clap::Parser;
+
+        for command in ["start", "plan", "prepare"] {
+            for number in [1, 123, u64::MAX] {
+                let cli =
+                    Cli::try_parse_from(["hecate", command, "owner/repo", &number.to_string()])
+                        .unwrap();
+                match cli.command {
+                    Command::Start { issue_number, .. }
+                    | Command::Plan { issue_number, .. }
+                    | Command::Prepare { issue_number, .. } => assert_eq!(issue_number, number),
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }
+        }
+    }
 
     #[test]
     fn standalone_prepare_requires_each_terminal_before_investigation() {
