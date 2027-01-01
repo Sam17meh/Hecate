@@ -209,7 +209,7 @@ Planning retrieves the same cached repository snapshot and current open issues, 
 
 Both `plan` and eligible `prepare` reviews show the advisory after the change justification map. Labels such as `Opportunity/F1` and `BasePlan/F1` refer to separate findings in this review. Missing evidence, omitted results and unresolved conflicts limit what you can conclude. You still decide whether to create the workspace.
 
-After reviewing a plan, prepare an isolated local clone for that issue. HECATE retrieves/analyzes the repository first (which may populate its source cache), then shows the target and asks for explicit confirmation before creating the contribution workspace:
+Run `hecate prepare` in an interactive terminal with neither input nor output redirected. HECATE retrieves and analyzes the repository (which may populate its source cache), then shows the target and asks for explicit confirmation before creating the contribution workspace. The command exits with code `0` after preparation, `3` if you decline (no workspace or receipt created), `1` for operational errors, and `2` for invalid command-line arguments.
 
 ```bash
 hecate prepare owner/repo 123
