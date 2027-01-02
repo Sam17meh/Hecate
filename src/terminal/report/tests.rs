@@ -1,6 +1,101 @@
 use super::*;
 use dialoguer::console::strip_ansi_codes;
 
+#[test]
+fn hard_wrap_keeps_visible_escapes_whole_at_each_boundary() {
+    for escape in [
+        r"\n",
+        r"\r",
+        r"\t",
+        r"\x1b",
+        r"\x20",
+        r"\xAF",
+        r"\u{7}",
+        r"\u{202e}",
+        r"\u{10ffff}",
+        r"\\",
+        "\\\"",
+    ] {
+        for remaining in 1..=escape.len() + 1 {
+            let prefix = "a".repeat(12 - remaining);
+            let lines = wrap(&format!("{prefix}{escape}XY"), 12);
+            let expected = if remaining < escape.len() {
+                vec![prefix, format!("{escape}XY")]
+            } else if remaining == escape.len() {
+                vec![format!("{prefix}{escape}"), "XY".into()]
+            } else {
+                vec![format!("{prefix}{escape}X"), "Y".into()]
+            };
+            assert_eq!(lines, expected, "{escape} with {remaining} cells left");
+        }
+    }
+}
+
+#[test]
+fn hard_wrap_handles_adjacent_overlapping_and_oversized_escapes() {
+    assert_eq!(
+        wrap(&single_line("界\x1b\r\tZ"), 5),
+        ["界", r"\x1b", r"\r\tZ"]
+    );
+    assert_eq!(
+        wrap(&single_line("abcd\\\x1bZ"), 5),
+        ["abcd", r"\\x1b", "Z"]
+    );
+    assert_eq!(wrap(&single_line("\\\x1bZ"), 4), [r"\", r"\x1b", "Z"]);
+    for width in 1..10 {
+        let lines = wrap(r"\u{10ffff}Z", width);
+        if width == 1 {
+            assert_eq!(lines, ["…", "Z"]);
+        } else {
+            assert_eq!(lines, ["…Z"]);
+        }
+    }
+    assert_eq!(wrap(r"a\x1b\r\u{202e}Z", 2), ["a…", r"\r", "…Z"]);
+}
+
+#[test]
+fn adjacent_controls_omit_only_escapes_wider_than_the_line() {
+    let text = single_line("\x1b\u{202e}Z");
+    let expected: &[&[&str]] = &[
+        &["…", "…", "Z"],
+        &["……", "Z"],
+        &["……Z"],
+        &[r"\x1b", "…Z"],
+        &[r"\x1b…", "Z"],
+        &[r"\x1b…Z"],
+        &[r"\x1b…Z"],
+        &[r"\x1b", r"\u{202e}", "Z"],
+        &[r"\x1b", r"\u{202e}Z"],
+        &[r"\x1b", r"\u{202e}Z"],
+    ];
+    for (index, lines) in expected.iter().enumerate() {
+        let width = index + 1;
+        assert_eq!(wrap(&text, width), *lines, "width {width}");
+    }
+}
+
+#[test]
+fn malformed_escapes_remain_ordinary_text() {
+    for text in [
+        r"\",
+        r"\x",
+        r"\x0",
+        r"\xZZ",
+        r"\u{}",
+        r"\u{1",
+        r"\u{d800}",
+        r"\u{110000}",
+        r"\u{0000000}",
+        r"\u{é}",
+        r"\q",
+    ] {
+        assert_eq!(
+            wrap(text, 1),
+            text.chars().map(|c| c.to_string()).collect::<Vec<_>>()
+        );
+    }
+}
+
 fn fits(text: &str, columns: u16) {
     for line in text.lines() {
         assert!(
@@ -137,10 +232,14 @@ fn narrow_tables_stack_and_escape_controls_before_layout() {
         if width == 25 {
             assert!(table.contains("Repository:") && table.contains("Classification:"));
             assert!(
-                table
-                    .split_whitespace()
-                    .collect::<String>()
-                    .contains(r"hostile\x1b[2J\r\n\u{202e}text")
+                table.ends_with(concat!(
+                    r"Comment: hostile\x1b[2J",
+                    "\n",
+                    r"         \r\n\u{202e}tex",
+                    "\n",
+                    "         t"
+                )),
+                "{table}"
             );
         }
     }

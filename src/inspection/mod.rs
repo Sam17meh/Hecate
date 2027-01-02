@@ -1383,9 +1383,11 @@ mod tests {
         let outside = Fixture::new();
         outside.put("secret.rs", "fn hidden() {}\n");
         let link = fixture.0.join("linked");
-        if symlink_dir(&outside.0, &link).is_err() {
-            // Symlink creation can require Developer Mode or a privileged test account.
-            return;
+        if let Err(e) = symlink_dir(&outside.0, &link) {
+            if e.raw_os_error() == Some(1314) {
+                panic!("Directory symlink requires Developer Mode or symlink privilege: {e}");
+            }
+            panic!("Failed to create directory symlink: {e}");
         }
         let info = inspect_local(&fixture.0).unwrap();
         assert!(

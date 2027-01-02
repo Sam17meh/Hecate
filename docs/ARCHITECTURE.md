@@ -6,7 +6,7 @@ HECATE is a modular Rust CLI application. Deterministic repository access and an
 
 `src/cli/guided.rs` handles the two-argument shortcut and `start`. The home menu dispatches the same command. One discovery report supplies the selected PlanReview, its opportunity assessment and the plan transferred to workspace creation. The brief and technical views use the same evidence. The activity and relevance checks run before any new workspace preview.
 
-Start offers receipt-verified resume for a matching issue scope and base commit. Resume keeps the approved plan and checks current readiness through `guided_issue` before sending data for generation and before interactive approval of either proposal type. The fresh assessment does not replace the saved plan or reconstruct its original live provenance. Changes to timestamps, comments or labels alone do not invalidate a workspace. The current decision, repository and issue identity, title, full issue description, interpretation, locations, change justifications and revision must still support continuing. The saved plan binds the complete description with SHA-256 even though it displays only an excerpt. Older plans without this digest require fresh preparation in a separate directory. Guided and resumed generation require typing `generate` after the disclosure. The existing explicit `contribute --generate` command retains its combined preparation and disclosure prompt. Both presentation modes share the same validator, plan scope check, complete preview, one-use approval, application and verification.
+Start offers receipt-verified resume for a matching issue scope and base commit. Resume keeps the approved plan and checks current readiness through `guided_issue` before sending data for generation and before interactive approval of either proposal type. The fresh assessment does not replace the saved plan or reconstruct its original live provenance. Changes to timestamps, comments or labels alone do not invalidate a workspace. The current decision, repository and issue identity, title, full issue description, interpretation, locations, change justifications and revision must still support continuing. The saved plan binds the complete description with SHA-256 even though it displays only an excerpt. Older plans without this digest require fresh preparation in a separate directory. Guided and resumed generation require typing `generate` after the disclosure. For new work, the home menu’s Contribute → Generate route and `contribute --generate` combine disclosure with preparation confirmation. Both presentation modes share the same validator, plan scope check, complete preview, one-use approval, application and verification.
 
 ## Activity and relevance checks
 
@@ -105,7 +105,7 @@ The complete capability matrix, including detection-only Go, is:
 | R | Supported | Partial | Unsupported |
 | Go | Supported | Unsupported | Unsupported |
 
-The CLI reports these three statuses separately for inventory languages. A registered grammar is not a claim of complete language understanding: `Partial` means a bounded syntax projection with known gaps. Rust's repository-intelligence status is `Partial` because its Rust-specific dependency/import analysis and discovery/test-gap evidence are implemented but incomplete and partly heuristic. Repository intelligence is `Unsupported` for Python and the fifteen additional analyzers. Issue matching, import resolution, test discovery, type checking, and call graphs are not implemented for those languages.
+The CLI reports these three statuses separately for inventory languages. A registered grammar is not a claim of complete language understanding: `Partial` means a bounded syntax projection with known gaps. Rust's repository-intelligence status is `Partial` because its Rust-specific dependency/import analysis and discovery/test-gap evidence are implemented but incomplete and partly heuristic. Repository intelligence is `Unsupported` for Python and the fifteen additional analyzers. Discovery can still match issue references to indexed paths and declarations across languages. This bounded structural evidence adds no language-specific import resolution, test discovery, type checking or call graphs. Go is detection-only.
 
 The added grammar crates are pinned through `Cargo.lock`, use the existing Tree-sitter runtime (no second runtime was introduced), and report MIT license metadata. The Kotlin grammar crate is `tree-sitter-kt`; its maintained-scope and dialect coverage are limited, so Kotlin remains partial. No grammar crate executes repository source. Dependency licenses are inventory metadata, not a legal compatibility determination.
 
@@ -201,7 +201,7 @@ The [planner](../src/planning.rs) uses retained analysis and reads local documen
 
 The [advisory formatter](../src/cli/advisory.rs) presents one outcome and at most one primary check. Discover shares one Opportunity evaluation per displayed issue with the detailed renderer. Plan and Prepare borrow the original assessments through the [scoped adapter](../src/intelligence/plan/assembly/chain/synthesis/advisory.rs). Prepare releases those borrows before workspace confirmation.
 
-Contribute moves the assessment-bearing input into the workspace. After validation, controlled capture evaluates correspondence once for an eligible review. The Contribute analysis and [Patch Intelligence](../src/contribution_cli/patch_review.rs) borrow that same assessment. If assembly fails, only the retained original can supply standalone detail. The complete preview and interactive approval follow independently.
+Fresh contributions move the assessment-bearing input into the workspace. After validation, controlled capture evaluates correspondence once for an eligible review. The Contribute analysis and [Patch Intelligence](../src/contribution_cli/patch_review.rs) borrow that same assessment. If assembly fails, only the retained original can supply standalone detail. Resume has no original assessment binding. When comparison is unavailable, the contributor must check the diff against the verified saved plan manually. The complete preview and interactive approval follow independently.
 
 Labels identify original report members within one review. A Patch citation ordinal can differ from the sorted detail number, preview operation number and zero-based plan index. The formatter distinguishes acquisition, producer coverage and truncation, pair processing, retention omissions and display omissions. See [9D](MILESTONE_9D.md#limits-and-terminal-safety) for display budgets.
 
@@ -212,13 +212,16 @@ covers native x64 MSVC. It includes the corrected Windows job-accounting
 fixture and an elevated reparse-point exclusion check. Only the focused exclusion
 check required elevation on the validation host. Advisory output cannot grant
 approval. Workspace path races and non-atomic multi-file recovery remain
-limitations. Linux x64 and Apple silicon macOS await future native validation.
+limitations. Linux x64 and Apple silicon macOS were deferred for that review. Later [CI results](ROADMAP.md#milestone-9--windows-first-acceptance-review) are separate from formal platform acceptance.
 
 ## CLI data flow
 
 ```mermaid
 flowchart LR
-    CLI["CLI: start / inspect / discover / plan / prepare / contribute / resume"] --> APP["application.rs"]
+    CLI["CLI: start / inspect / discover / plan / prepare / contribute"] --> APP["application.rs"]
+    GHACCESS["github"] --> SETTINGS["Local access settings"]
+    RESUME["resume or Start with an existing workspace"] --> VERIFY["Verify receipt, saved plan and clean checkout"]
+    VERIFY --> PROPOSAL
     APP --> GH["GitHub client and commit-pinned source cache"]
     APP --> INSPECT["local repository inventory"]
     INSPECT --> ANALYSIS["Rust legacy analysis + shared multi-language structural records"]
@@ -242,7 +245,7 @@ Quota state remains process-wide. Separating quotas by authentication context is
 
 ## Native agent data flow
 
-The agent subsystem is currently a library-like internal module in the binary, not a user-facing agent workflow:
+Start, Resume and Contribute invoke the internal agent subsystem for proposal generation. It has no standalone command.
 
 1. An `AgentSession` is initialized with repository/issue context, a plan reference marked approved, and initial messages.
 2. `AgentRuntime` sends typed messages and the tool registry's definitions to a `ModelProvider`.

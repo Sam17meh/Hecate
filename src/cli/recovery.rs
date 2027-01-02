@@ -152,7 +152,7 @@ pub(super) fn report_block(block: workspace::ResumeBlock) -> String {
             presentation::information("The original preparation receipt, branch and base commit matched. Git reports these local changes, excluding ignored files.");
             presentation::line(r"Staged means selected for the next commit. In filenames, \x20 means a space.");
             for line in change_summary(&changes) {
-                presentation::item(Mark::Info, &line);
+                presentation::item(Mark::RecoveryPath, &line);
             }
             "Resume stopped because this workspace has local changes. HECATE did not edit or discard your work. Inspect the repository folder manually or prepare a fresh workspace in a different location.".into()
         }
@@ -385,14 +385,56 @@ mod tests {
     }
 
     #[test]
+    fn narrow_recovery_paths_preserve_quoted_escape_boundaries() {
+        let check = |path: &str, width: u16, expected: &[&str]| {
+            // One reserved column. At these widths the marker stacks above the path.
+            let report = presentation::Report::sample(width + 1, false, false);
+            let output = report.item(Mark::RecoveryPath, "", &recovery_path(path), 0);
+            let mut lines = output.lines();
+            assert_eq!(lines.next(), Some("-"));
+            assert_eq!(lines.collect::<Vec<_>>(), expected, "{path:?} at {width}");
+        };
+
+        check(r"ab\x20b", 3, &[r#""ab"#, r"\\x", "20b", "\""]);
+        check(r"ab\x20b", 4, &[r#""ab"#, r"\\x2", "0b\""]);
+        check(r"ab\x20b", 5, &[r#""ab\\"#, "x20b\""]);
+        check(r"abcdef\u{202e}Z", 7, &[r#""abcdef"#, r"\\u{202", "e}Z\""]);
+        check(r"abcdef\u{202d}Z", 7, &[r#""abcdef"#, r"\\u{202", "d}Z\""]);
+        check(r"abcdef\u{202e}Z", 8, &[r#""abcdef"#, r"\\u{202e", "}Z\""]);
+        check(r"abcdef\u{202e}Z", 9, &[r#""abcdef\\"#, "u{202e}Z\""]);
+
+        check("\\\x1b", 3, &[r#""\\"#, "…\""]);
+        check("\\\x1b", 4, &[r#""\\"#, r"\x1b", "\""]);
+        check("\\\x1b", 5, &[r#""\\"#, r#"\x1b""#]);
+        check("\\\u{202e}", 7, &[r#""\\…""#]);
+        check("\\\u{202e}", 8, &[r#""\\"#, r"\u{202e}", "\""]);
+        check("\\\u{202e}", 9, &[r#""\\"#, r#"\u{202e}""#]);
+        check("\\\"", 1, &["\"", "…", "…", "\""]);
+        check("\\\"", 2, &["\"", r"\\", r#"\""#, "\""]);
+        check("\\\"", 3, &[r#""\\"#, r#"\"""#]);
+    }
+
+    #[test]
     fn wrapped_report_preserves_whitespace_and_literal_escapes() {
         use dialoguer::console::strip_ansi_codes;
         for width in [24, 80] {
             for color in [false, true] {
                 let report = presentation::Report::sample(width, color, false);
+                // Leave one cell before the encoded space or literal backslash.
+                let prefix = "a".repeat(usize::from(width) - 5);
+                for (suffix, expected) in [
+                    (r" C:\new\temp", r"\x20C:\\new\\temp"),
+                    ("\\\x1b", r"\\\x1b"),
+                ] {
+                    let path = format!("{prefix}{suffix}");
+                    let rows = change_summary(&[entry('?', '?', &path)]);
+                    let output = report.item(Mark::RecoveryPath, "", &rows[0], 0);
+                    let plain = strip_ansi_codes(&output);
+                    assert!(plain.lines().any(|line| line.contains(expected)), "{plain}");
+                }
                 let render = |path: &str| {
                     let row = change_summary(&[entry('?', '?', path)]);
-                    let output = report.item(Mark::Info, "", &row[0], 0);
+                    let output = report.item(Mark::RecoveryPath, "", &row[0], 0);
                     strip_ansi_codes(&output)
                         .split_whitespace()
                         .collect::<String>()

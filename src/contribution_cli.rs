@@ -1091,8 +1091,11 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&fixture.prepared.plan_path, &link).unwrap();
         #[cfg(windows)]
-        if std::os::windows::fs::symlink_file(&fixture.prepared.plan_path, &link).is_err() {
-            return;
+        if let Err(e) = std::os::windows::fs::symlink_file(&fixture.prepared.plan_path, &link) {
+            if e.raw_os_error() == Some(1314) {
+                panic!("Proposal symlink requires Developer Mode or symlink privilege: {e}");
+            }
+            panic!("Failed to create proposal symlink: {e}");
         }
         assert!(load_proposal(&link).unwrap_err().contains("non-symlink"));
     }

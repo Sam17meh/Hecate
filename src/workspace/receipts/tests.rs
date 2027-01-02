@@ -369,17 +369,15 @@ fn junctions_and_symbolic_links_cannot_redirect_the_store() {
     let store = f.open();
     let outside = f.base.join("target/value");
     fs::write(&outside, [b'a'; 64]).unwrap();
-    match std::os::windows::fs::symlink_file(&outside, f.path(&store)) {
-        Ok(()) => {
-            assert!(store.load().is_err());
-            assert!(store.retain(&"b".repeat(64)).is_err());
-            assert_eq!(fs::read(outside).unwrap(), [b'a'; 64]);
+    if let Err(e) = std::os::windows::fs::symlink_file(&outside, f.path(&store)) {
+        if e.raw_os_error() == Some(1314) {
+            panic!("Receipt symlink requires Developer Mode or symlink privilege: {e}");
         }
-        Err(e) if e.raw_os_error() == Some(1314) => {
-            eprintln!("Symbolic link privilege unavailable")
-        }
-        Err(e) => panic!("{e}"),
+        panic!("Failed to create receipt symlink: {e}");
     }
+    assert!(store.load().is_err());
+    assert!(store.retain(&"b".repeat(64)).is_err());
+    assert_eq!(fs::read(outside).unwrap(), [b'a'; 64]);
 }
 
 #[test]

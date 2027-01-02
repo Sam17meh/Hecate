@@ -10,6 +10,7 @@ use dialoguer::console::{Term, measure_text_width as cells};
 #[derive(Clone, Copy)]
 pub(crate) enum Mark {
     Info,
+    RecoveryPath,
     Success,
     Warning,
     Error,
@@ -28,7 +29,27 @@ pub(crate) enum Column {
 
 pub(crate) struct Report(Design);
 
+fn escape_len(text: &str) -> Option<usize> {
+    match text.as_bytes() {
+        [b'\\', b'n' | b'r' | b't' | b'"' | b'\\', ..] => Some(2),
+        [b'\\', b'x', a, b, ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() => Some(4),
+        [b'\\', b'u', b'{', rest @ ..] => {
+            let end = rest.iter().take(7).position(|b| !b.is_ascii_hexdigit())?;
+            if rest[end] != b'}' {
+                return None;
+            }
+            char::from_u32(u32::from_str_radix(&text[3..3 + end], 16).ok()?)?;
+            Some(4 + end)
+        }
+        _ => None,
+    }
+}
+
 fn wrap(text: &str, width: usize) -> Vec<String> {
+    wrap_words(text, width, false)
+}
+
+fn wrap_words(text: &str, width: usize, doubled_backslashes: bool) -> Vec<String> {
     let width = width.max(1);
     let mut lines = Vec::new();
     let mut current = String::new();
@@ -41,14 +62,32 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
             used = 0;
         }
         if len > width {
-            for ch in word.chars() {
-                let w = cells(ch.encode_utf8(&mut [0; 4]));
+            let mut rest = word;
+            while let Some(ch) = rest.chars().next() {
+                let mut len = escape_len(rest);
+                // Recovery doubles literal backslashes, so each pair is already a
+                // complete unit. Elsewhere a literal slash can precede a control.
+                if !doubled_backslashes
+                    && rest.starts_with(r"\\")
+                    && !rest.starts_with(r"\\\")
+                    && let Some(next) = escape_len(&rest[1..])
+                {
+                    len = (next < width).then_some(next + 1);
+                }
+                let (unit, tail) = rest.split_at(len.unwrap_or(ch.len_utf8()));
+                rest = tail;
+                let unit = if len.is_some_and(|n| n > width) {
+                    "…"
+                } else {
+                    unit
+                };
+                let w = cells(unit);
                 if used > 0 && used + w > width {
                     lines.push(std::mem::take(&mut current));
                     used = 0;
                 }
-                if ch != ' ' || used > 0 {
-                    current.push(ch);
+                if unit != " " || used > 0 {
+                    current.push_str(unit);
                     used += w;
                 }
             }
@@ -135,7 +174,14 @@ impl Report {
         self.item(mark, &label, text, 0)
     }
 
-    fn hanging(&self, prefix: &str, tone: Tone, text: &str, indent: usize) -> String {
+    fn hanging(
+        &self,
+        prefix: &str,
+        tone: Tone,
+        text: &str,
+        indent: usize,
+        doubled_backslashes: bool,
+    ) -> String {
         let width = self.0.width.clamp(1, 96);
         let indent = indent.min(width / 4);
         let pad = " ".repeat(indent);
@@ -148,7 +194,8 @@ impl Report {
             }
         }
         let offset = if stack { indent } else { lead };
-        for (i, line) in wrap(text, width - offset).into_iter().enumerate() {
+        let body = wrap_words(text, width - offset, doubled_backslashes);
+        for (i, line) in body.into_iter().enumerate() {
             let content = self.inline(&line);
             if i == 0 && !stack {
                 lines.push(format!("{pad}{} {content}", self.0.paint(tone, prefix)));
@@ -161,7 +208,7 @@ impl Report {
 
     pub fn item(&self, mark: Mark, label: &str, text: &str, indent: usize) -> String {
         let (tone, ascii, unicode) = match mark {
-            Mark::Info => (Tone::Navigation, "-", "•"),
+            Mark::Info | Mark::RecoveryPath => (Tone::Navigation, "-", "•"),
             Mark::Success => (Tone::Success, "+", "✓"),
             Mark::Warning => (Tone::Warning, "!", "!"),
             Mark::Error => (Tone::Error, "x", "×"),
@@ -174,7 +221,13 @@ impl Report {
             prefix.push(' ');
             prefix.push_str(&single_line(label));
         }
-        self.hanging(&prefix, tone, &single_line(text), indent)
+        self.hanging(
+            &prefix,
+            tone,
+            &single_line(text),
+            indent,
+            matches!(mark, Mark::RecoveryPath),
+        )
     }
 
     pub fn line(&self, text: &str) -> String {
@@ -195,7 +248,7 @@ impl Report {
                 "Evidence" | "Relationship" | "Observed" | "Hypothesis" => Tone::Hypothesis,
                 _ => Tone::Navigation,
             };
-            return self.hanging(&format!("{label}:"), tone, value, indent);
+            return self.hanging(&format!("{label}:"), tone, value, indent, false);
         }
         if body.ends_with(':') {
             return self
@@ -227,7 +280,7 @@ impl Report {
                 } else {
                     single_line(v)
                 };
-                self.hanging(&label, Tone::Navigation, &value, 0)
+                self.hanging(&label, Tone::Navigation, &value, 0, false)
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -308,7 +361,13 @@ impl Report {
                     row.iter()
                         .enumerate()
                         .map(|(i, v)| {
-                            self.hanging(&format!("{}:", headings[i]), Tone::Navigation, v, 0)
+                            self.hanging(
+                                &format!("{}:", headings[i]),
+                                Tone::Navigation,
+                                v,
+                                0,
+                                false,
+                            )
                         })
                         .collect::<Vec<_>>()
                         .join("\n")

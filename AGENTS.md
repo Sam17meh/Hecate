@@ -2,13 +2,13 @@
 
 ## Project
 
-HECATE is a Rust CLI for repository intelligence and open-source contribution assistance. It inspects repositories, maps public GitHub issues to possible code locations, creates evidence-backed plans, prepares isolated local clones, and can generate or accept a patch proposal before explicit terminal approval and controlled application. The native model-agent runtime is exposed only as the `contribute --generate` proposal stage, not as a general interactive agent workflow.
+HECATE is a Rust CLI for repository intelligence and open-source contribution assistance. It inspects repositories, maps public GitHub issues to possible code locations, creates evidence-backed plans, prepares isolated local clones, and can generate or accept a patch proposal before explicit terminal approval and controlled application. The native runtime generates proposals in Start, Resume and Contribute. There is no general interactive agent command.
 
 Use [the architecture guide](docs/ARCHITECTURE.md), [runtime guide](docs/AGENT_RUNTIME.md), [security guide](docs/SECURITY.md), [provider guide](docs/PROVIDERS.md), and [roadmap](docs/ROADMAP.md) as the canonical implementation documentation. `docs/MVP.md` is an earlier product specification; treat it as design history where it differs from source or the canonical roadmap.
 
 ## Architecture and source map
 
-This is a modular Rust binary crate. `src/main.rs` parses the CLI and renders output; `src/application.rs` coordinates workflows. Keep orchestration out of analysis modules and keep `main.rs` focused on CLI concerns.
+`src/main.rs` delegates to `src/cli.rs` for parsing, prompts and rendering. `src/cli/dispatch.rs` routes commands. `src/terminal/menu.rs` handles the home menu. `src/cli/guided.rs`, `src/cli/discover.rs` and `src/cli/recovery.rs` handle guided investigation, browsing and recovery. `src/application.rs` coordinates analysis and planning. `src/contribution_cli.rs` coordinates proposal review, approval and application. Keep orchestration out of analysis modules.
 
 - `src/inspection/`: local repository inventory and language/file discovery.
 - `src/analysis/`: Rust module, dependency, symbol, import, architecture, test-gap, and finding analysis. Tree-sitter is used for Rust syntax-aware analysis.
@@ -18,7 +18,7 @@ This is a modular Rust binary crate. `src/main.rs` parses the CLI and renders ou
 - `src/agent/`: provider contract, deterministic mock and OpenAI-compatible HTTP provider, runtime loop, versioned session context, permission-aware tool registry, six read-only prepared-workspace tools, and untrusted patch proposal generation.
 - `tests/`: CLI integration tests. Most behavior tests are colocated with their modules.
 
-Current commands are `inspect`, `discover`, `plan`, `prepare`, and `contribute`. `contribute --proposal FILE` accepts a bounded user-supplied JSON patch; `contribute --generate` uses the native runtime and configured provider with six read-only repository tools to produce an untrusted proposal. Both paths validate and preview changes, require full-hash interactive approval, and apply in the same process. There is no general agent-run command, MCP integration, shell tool, or repository-code/test runner. Model-generated content must never bypass `PatchValidator`, `patch_approval`, or `patch_application`.
+Current commands are `github`, `start`, `resume`, `inspect`, `discover`, `plan`, `prepare` and `contribute`. `contribute --proposal FILE` accepts a bounded user-supplied JSON patch. `contribute --generate` uses the native runtime and configured provider with six read-only repository tools to produce an untrusted proposal. All contribution routes validate and preview changes, require full-hash interactive approval, and apply in the same process. There is no general agent-run command, MCP integration, shell tool, or repository-code/test runner. Model-generated content must never bypass `PatchValidator`, `patch_approval`, or `patch_application`.
 
 ## Agent runtime and approvals
 
@@ -32,7 +32,7 @@ Sessions carry repository, issue, and approved plan-reference context. Repositor
 
 Workspace preparation is bounded local-CLI protection, not an adversarial filesystem boundary: creation and Git operations use paths, with identity checks before and after operations. These checks detect many substitutions but cannot prevent every concurrent replacement. A malicious same-user process with write access to the selected workspace parent is outside the current threat model. Capability-relative patch validation protects reads after capabilities are established; it does not retroactively secure preparation. Do not describe preparation as race-free or the workspace as an OS sandbox. Windows ordinal path comparison is not a universal filesystem-equivalence guarantee. See [SECURITY.md](docs/SECURITY.md).
 
-`contribute --generate` sends the contribution plan, registered tool definitions, and repository excerpts returned by tools to the configured provider. Configure only a provider trusted with that repository data. Workspace approval does not provide a separate provider data-disclosure consent step. Exact configured-key redaction reduces accidental exposure but is not complete secret detection or a substitute for secret management.
+Generation sends the contribution plan, registered tool definitions, and repository excerpts returned by tools to the configured provider. Configure only a provider trusted with that repository data. Start and Resume require `generate` after disclosure. Direct `contribute --generate` and the home menu’s Contribute → Generate route for a new workspace combine disclosure with workspace confirmation. Patch approval is always separate. Exact configured-key redaction reduces accidental exposure but is not complete secret detection or a substitute for secret management.
 
 ## Development
 
@@ -52,6 +52,8 @@ cargo run -- prepare owner/repo 123
 cargo run -- contribute owner/repo 123 --proposal ./proposal.json
 cargo run -- contribute owner/repo 123 --generate
 ```
+
+On Windows, security tests require real hard links, junctions and symbolic links. For OS error 1314, enable Developer Mode where permitted or use an account with symbolic-link creation privilege. Missing fixtures fail the tests. This requirement applies to the test fixtures.
 
 Add meaningful tests for behavior changes. Prefer temporary filesystem/Git fixtures and local mocked HTTP/provider responses; tests should not require live GitHub or model credentials, or mutate the HECATE checkout. Preserve existing CLI commands and tests.
 

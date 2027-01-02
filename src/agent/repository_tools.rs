@@ -1868,24 +1868,34 @@ mod tests {
         fs::write(outside_dir.join("private.txt"), "outside directory secret").unwrap();
         let junction = fixture.checkout.join("linked-dir");
         let output = Command::new("cmd.exe")
+            .arg("/D")
             .arg("/C")
             .arg("mklink")
             .arg("/J")
             .arg(&junction)
             .arg(&outside_dir)
-            .output();
-        if output.is_ok_and(|output| output.status.success()) {
-            assert!(
-                invoke(
-                    &fixture,
-                    "read_file",
-                    json!({"path":"linked-dir/private.txt"})
-                )
-                .is_err()
-            );
-            let files = invoke(&fixture, "list_files", json!({})).unwrap();
-            assert!(!files.output.to_string().contains("private.txt"));
-        }
+            .output()
+            .expect("Failed to run cmd.exe for mklink /J");
+        assert!(
+            output.status.success(),
+            "mklink /J failed ({}): stdout: {} stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(crate::workspace::is_reparse_file(
+            &fs::symlink_metadata(&junction).unwrap()
+        ));
+        assert!(
+            invoke(
+                &fixture,
+                "read_file",
+                json!({"path":"linked-dir/private.txt"})
+            )
+            .is_err()
+        );
+        let files = invoke(&fixture, "list_files", json!({})).unwrap();
+        assert!(!files.output.to_string().contains("private.txt"));
         fixture.cleanup();
     }
 

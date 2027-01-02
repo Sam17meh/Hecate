@@ -1670,7 +1670,16 @@ mod tests {
         assert!(!fixture.prepared.checkout_path.join("src/new.rs").exists());
     }
 
-    #[cfg(unix)]
+    fn assert_other_targets_unchanged(fixture: &Fixture) {
+        let src = fixture.prepared.checkout_path.join("src");
+        assert_eq!(fs::read(src.join("b.rs")).unwrap(), b"old-b\n");
+        assert_eq!(
+            fs::symlink_metadata(src.join("new.rs")).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(any(unix, windows))]
     #[test]
     fn hard_link_added_after_approval_is_rejected() {
         let fixture = Fixture::new();
@@ -1694,13 +1703,13 @@ mod tests {
             fs::read(fixture.prepared.checkout_path.join("src/a.rs")).unwrap(),
             b"old-a\n"
         );
+        assert_eq!(fs::read(&outside).unwrap(), b"old-a\n");
+        assert_other_targets_unchanged(&fixture);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn leaf_symlink_substitution_after_approval_is_rejected() {
-        use std::os::unix::fs::symlink;
-
         let fixture = Fixture::new();
         let patch = fixture.validator.validate(&fixture.proposal()).unwrap();
         let hash = patch.patch_sha256().to_string();
@@ -1717,10 +1726,21 @@ mod tests {
         let target = fixture.prepared.checkout_path.join("src/a.rs");
         let saved = fixture.root.join("original-a.rs");
         fs::rename(&target, &saved).unwrap();
-        symlink(&saved, &target).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&saved, &target).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(&saved, &target) {
+            if e.raw_os_error() == Some(1314) {
+                panic!("Leaf symlink requires Developer Mode or symlink privilege: {e}");
+            }
+            panic!("Failed to create leaf symlink: {e}");
+        }
+        let link_target = fs::read_link(&target).unwrap();
         let report = apply_approved_patch(approved);
         assert_eq!(report.status, ApplicationStatus::FailedBeforeModification);
         assert_eq!(fs::read(saved).unwrap(), b"old-a\n");
+        assert_eq!(fs::read_link(&target).unwrap(), link_target);
+        assert_other_targets_unchanged(&fixture);
     }
 
     #[test]
